@@ -26,7 +26,12 @@ import {
     CHAT_MODEL_SET_COMMAND,
     CHAT_USAGE_STATE
 } from '../contract';
-import { ComposerDeck, resizeComposerField } from './ComposerDeck';
+import {
+    ComposerDeck,
+    composerFieldScrollCapture,
+    composerFieldScrollRestore,
+    resizeComposerField
+} from './ComposerDeck';
 import { renderWithHarness, stubViewport, type HarnessSeed } from './test-harness';
 
 afterEach(() => {
@@ -47,6 +52,36 @@ const AGENTS: AgentDefinition[] = [
 
 /** The one-row outer height jsdom measures: fallback line box + no padding + 1px frame x2. */
 const ONE_ROW_HEIGHT = '24.4px';
+
+// jsdom has no layout, so a textarea's scroll box is stubbed. The scrollHeight
+// getter mirrors the browser's clamp during the transient `height: 'auto'` read:
+// that clamp is the regression (scrollTop snapping to 0) the scroll tests pin.
+type FieldScroll = { scrollTop: number; scrollHeight: number; clientHeight: number };
+const stubFieldScroll = (element: HTMLTextAreaElement, metrics: FieldScroll) => {
+    let scrollTop = metrics.scrollTop;
+    const maxScroll = (): number => Math.max(0, metrics.scrollHeight - metrics.clientHeight);
+
+    Object.defineProperty(element, 'scrollTop', {
+        configurable: true,
+        get: () => scrollTop,
+        set: (value: number) => {
+            scrollTop = Math.min(Math.max(0, value), maxScroll());
+        }
+    });
+    Object.defineProperty(element, 'scrollHeight', {
+        configurable: true,
+        get: () => {
+            if (element.style.height === 'auto') scrollTop = 0;
+            return metrics.scrollHeight;
+        }
+    });
+    Object.defineProperty(element, 'clientHeight', {
+        configurable: true,
+        get: () => metrics.clientHeight
+    });
+
+    return { metrics, read: (): number => scrollTop };
+};
 
 describe('draft typing', () => {
     it('publishes every keystroke through chat.draft.set verbatim', () => {
@@ -74,6 +109,55 @@ describe('draft typing', () => {
             view.write<string>(CHAT_DRAFT_STATE, '');
         });
         expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toBe('');
+    });
+
+    // R1/R5: the immediate handleChange resize AND the committed `[draft]` effect
+    // both run on one keystroke; the pair must be idempotent about the scroll offset.
+    it('keeps a scrolled-up draft in place through typing and the draft effect', () => {
+        renderWithHarness(<ComposerDeck />, { ...PROVIDER_SEED, draft: 'restored draft' });
+        const field = screen.getByTestId('composer-input') as HTMLTextAreaElement;
+        // maxScroll = 300; 120 is well away from the bottom edge.
+        const scroll = stubFieldScroll(field, { scrollTop: 120, scrollHeight: 400, clientHeight: 100 });
+
+        fireEvent.change(field, { target: { value: 'restored draft\nmore' } });
+
+        expect(field.value).toBe('restored draft\nmore');
+        expect(scroll.read()).toBe(120);
+    });
+
+    // R2: typing at the end while pinned. The browser brings the caret (and the
+    // field) to the new bottom before the input event reaches React; jsdom has no
+    // caret, so the stub is moved the way the browser would move it.
+    it('keeps a pinned draft at the new bottom while typing at the end', () => {
+        renderWithHarness(<ComposerDeck />, { ...PROVIDER_SEED, draft: 'restored draft' });
+        const field = screen.getByTestId('composer-input') as HTMLTextAreaElement;
+        const scroll = stubFieldScroll(field, { scrollTop: 200, scrollHeight: 300, clientHeight: 100 });
+
+        scroll.metrics.scrollHeight = 500;
+        field.scrollTop = 400; // clamps to the new bottom: 500 - 100
+
+        fireEvent.change(field, { target: { value: 'restored draft\nmore' } });
+
+        expect(field.style.height).toBe('181.2px');
+        expect(scroll.read()).toBe(400);
+    });
+
+    // R2/R5: a programmatic draft write goes through the `[draft]` effect only.
+    // A field already at its bottom edge must stay there, not jump to the top.
+    it('keeps a pinned draft at the bottom when a programmatic write resizes it', () => {
+        const view = renderWithHarness(<ComposerDeck />, { ...PROVIDER_SEED, draft: 'restored draft' });
+        const field = screen.getByTestId('composer-input') as HTMLTextAreaElement;
+        // maxScroll = 300 - 100 = 200, exactly where the reader sits: pinned.
+        const scroll = stubFieldScroll(field, { scrollTop: 200, scrollHeight: 300, clientHeight: 100 });
+
+        act(() => {
+            view.write<string>(CHAT_DRAFT_STATE, 'restored draft, rewritten');
+        });
+
+        expect(field.value).toBe('restored draft, rewritten');
+        // Pre-fix this was 0 (the auto measurement clamped it and the effect's
+        // resize never restored the edge the reader was holding).
+        expect(scroll.read()).toBe(200);
     });
 });
 
@@ -108,6 +192,88 @@ describe('resizeComposerField (the height contract, measured geometry)', () => {
         resizeComposerField(element);
         expect(element.style.height).toBe(ONE_ROW_HEIGHT);
         element.remove();
+    });
+
+    // R1: a reader scrolled up in the 8-row-capped field must stay exactly there.
+    it('keeps a scrolled-up offset across the transient auto measurement', () => {
+        const element = field();
+        // maxScroll = 300; 60 is away from the bottom edge.
+        const scroll = stubFieldScroll(element, { scrollTop: 60, scrollHeight: 400, clientHeight: 100 });
+
+        resizeComposerField(element);
+
+        expect(element.style.height).toBe('181.2px');
+        expect(scroll.read()).toBe(60);
+        element.remove();
+    });
+
+    // R2: a field pinned to the bottom survives the resize at that same bottom.
+    // The pure describe below pins the "new bottom" math for a box that changes size.
+    it('stays pinned to the bottom when the field was already there', () => {
+        const element = field();
+        // maxScroll = 300 - 100 = 200, exactly where the reader sits: pinned.
+        const scroll = stubFieldScroll(element, { scrollTop: 200, scrollHeight: 300, clientHeight: 100 });
+
+        resizeComposerField(element);
+
+        expect(element.style.height).toBe('181.2px');
+        // Pre-fix this was 0: the transient auto measurement clamped it and the
+        // final height write left the pinned field at the top.
+        expect(scroll.read()).toBe(200);
+        element.remove();
+    });
+
+    // R3: shrinking under a scrolled-up reader clamps; a box that now fits
+    // everything has no inner scrollbar, so the offset is 0 rather than stale.
+    it('clamps a shrunk range and lands on 0 when the content no longer overflows', () => {
+        const element = field();
+        // maxScroll = 300; 200 is scrolled up, away from the bottom.
+        const scroll = stubFieldScroll(element, { scrollTop: 200, scrollHeight: 400, clientHeight: 100 });
+
+        scroll.metrics.scrollHeight = 250;
+        resizeComposerField(element);
+        expect(scroll.read()).toBe(150);
+
+        scroll.metrics.clientHeight = 250;
+        resizeComposerField(element);
+        expect(scroll.read()).toBe(0);
+        element.remove();
+    });
+});
+
+// R4: the pure capture/restore pair behind the DOM behavior above. The field
+// reports its FINAL box metrics when the restore is computed; the snapshot came
+// from before the `height: 'auto'` write.
+describe('composerFieldScrollCapture / composerFieldScrollRestore', () => {
+    it('captures and restores an exact scrolled-up offset', () => {
+        const snapshot = composerFieldScrollCapture({ scrollTop: 80, scrollHeight: 400, clientHeight: 100 });
+
+        expect(snapshot).toEqual({ scrollTop: 80, atBottom: false });
+        expect(composerFieldScrollRestore(snapshot, { scrollHeight: 400, clientHeight: 100 })).toBe(80);
+    });
+
+    it('reads the bottom edge within one pixel and follows the new bottom', () => {
+        expect(
+            composerFieldScrollCapture({ scrollTop: 299, scrollHeight: 400, clientHeight: 100 })
+        ).toEqual({ scrollTop: 299, atBottom: true });
+        expect(
+            composerFieldScrollCapture({ scrollTop: 298, scrollHeight: 400, clientHeight: 100 })
+        ).toEqual({ scrollTop: 298, atBottom: false });
+
+        const pinned = composerFieldScrollCapture({ scrollTop: 300, scrollHeight: 400, clientHeight: 100 });
+        expect(composerFieldScrollRestore(pinned, { scrollHeight: 600, clientHeight: 100 })).toBe(500);
+    });
+
+    it('clamps a scrolled-up offset and never leaks a NaN offset', () => {
+        const snapshot = composerFieldScrollCapture({ scrollTop: 200, scrollHeight: 400, clientHeight: 100 });
+
+        expect(composerFieldScrollRestore(snapshot, { scrollHeight: 250, clientHeight: 100 })).toBe(150);
+        expect(
+            composerFieldScrollRestore(
+                { scrollTop: 0, atBottom: false },
+                { scrollHeight: Number.NaN, clientHeight: Number.NaN }
+            )
+        ).toBe(0);
     });
 });
 

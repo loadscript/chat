@@ -87,11 +87,76 @@ const MAX_ROWS = 8;
 const FALLBACK_LINE_HEIGHT = 22.4;
 
 /**
+ * The field's inner scroll position, captured BEFORE the transient `height: 'auto'`
+ * measurement. `resizeComposerField` clears the inline height to measure the content
+ * honestly, but that removes the inner overflow for one style pass, so the browser
+ * clamps `scrollTop` to 0; the final height write then leaves it there. Without this
+ * capture every keystroke in the mobile-mode field (the 8-row cap is where it
+ * scrolls) snapped a scrolled-up draft back to its first line.
+ */
+export type ComposerFieldScrollSnapshot = {
+    /** Offset to restore, normalized to a non-negative number. */
+    scrollTop: number;
+    /**
+     * True when the field was showing its bottom edge, matching the transcript's
+     * 1px edge tolerance (ChatStage's LIST_EDGE_EPSILON): fractional geometry must
+     * not make a pinned field look scrolled up. A pinned field follows the NEW
+     * bottom; every other field keeps its exact prior offset.
+     */
+    atBottom: boolean;
+};
+
+/** Inner travel range, normalized for hosts that report no layout (jsdom). */
+const composerFieldOverflow = (scrollHeight: number, clientHeight: number): number => {
+    const overflow = scrollHeight - clientHeight;
+
+    return Number.isFinite(overflow) && overflow > 0 ? overflow : 0;
+};
+
+/** Capture half of the scroll-preservation contract. Call BEFORE mutating height. */
+export const composerFieldScrollCapture = (metrics: {
+    scrollTop: number;
+    scrollHeight: number;
+    clientHeight: number;
+}): ComposerFieldScrollSnapshot => {
+    const top = Number.isFinite(metrics.scrollTop) && metrics.scrollTop > 0 ? metrics.scrollTop : 0;
+    const overflow = composerFieldOverflow(metrics.scrollHeight, metrics.clientHeight);
+
+    return { scrollTop: top, atBottom: overflow - top <= 1 };
+};
+
+/**
+ * Restore half: where `scrollTop` must land AFTER the final capped height is
+ * written. A pinned field follows the new bottom; otherwise the prior offset is
+ * restored exactly, clamped to the new travel range (a shrink may remove rows below
+ * the reader). No overflow means 0 — there is no inner scrollbar to place.
+ * Metrics are read from the FINAL box, not from the transient `auto` box.
+ */
+export const composerFieldScrollRestore = (
+    snapshot: ComposerFieldScrollSnapshot,
+    metrics: { scrollHeight: number; clientHeight: number }
+): number => {
+    const maxScroll = composerFieldOverflow(metrics.scrollHeight, metrics.clientHeight);
+
+    if (maxScroll === 0) return 0;
+
+    return snapshot.atBottom ? maxScroll : Math.min(snapshot.scrollTop, maxScroll);
+};
+
+/**
  * Resize the textarea from its content height, floor at one row, cap at eight.
  * Heights are OUTER (border-box): `scrollHeight + borders`, floored at the
  * one-row outer height. Port of the oracle's `resizeMessageInput`.
+ *
+ * The `auto` measurement is wrapped in the capture/restore pair above so the
+ * reader's inner scroll position survives every call. It is called from BOTH the
+ * change handler and the `[draft]` effect, so the restore is deliberately
+ * idempotent: capturing the already-restored offset and writing the same value
+ * back is a no-op in the browser.
  */
 export const resizeComposerField = (element: HTMLTextAreaElement): void => {
+    const scroll = composerFieldScrollCapture(element);
+
     element.style.height = 'auto';
     const computed = window.getComputedStyle(element);
     const lineHeight = Number.parseFloat(computed.lineHeight) || FALLBACK_LINE_HEIGHT;
@@ -101,6 +166,7 @@ export const resizeComposerField = (element: HTMLTextAreaElement): void => {
     const maxHeight = lineHeight * MAX_ROWS + verticalPadding + FIELD_VERTICAL_BORDER;
     const contentHeight = Math.max(element.scrollHeight + FIELD_VERTICAL_BORDER, oneRowHeight);
     element.style.height = `${Math.min(contentHeight, maxHeight)}px`;
+    element.scrollTop = composerFieldScrollRestore(scroll, element);
 };
 
 export function ComposerDeck() {
