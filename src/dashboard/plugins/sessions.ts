@@ -28,7 +28,7 @@
 // the settled value). They NEVER reject: a failure becomes `chat.error` plus a
 // `chat.error` event, matching the shipped banner behavior instead of throwing
 // across the command boundary.
-import type { DashboardPlugin } from '@underload/dashboard';
+import type { DashboardPlugin } from '@rightless/dashboards';
 import type { ChatMessage } from '../../api/conversation';
 import {
     CHAT_ACTIVITY_SERVICE,

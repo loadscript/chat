@@ -6,7 +6,7 @@
 // every keystroke and every model pick, but NO chat plugin registered them: the T3
 // set (plugins/chat.ts) owns the flows, and every add-on worker left these two to
 // the composition seam. Unregistered is not inert — `execute` throws
-// `unknown-command` (packages/underload/dashboard/src/extensions/registries.ts:77),
+// `unknown-command` (packages/rightless/dashboards/src/extensions/registries.ts:77),
 // so typing in the composer and picking a model both failed in the assembled app.
 //
 // WHY A PLAIN CELL WRITE IS THE WHOLE IMPLEMENTATION: state is truth in this graph,
@@ -28,7 +28,7 @@
 // NO EPOCH GUARD, NO ACTIVITY SLOT: both are synchronous, local and cancellation is
 // meaningless (the in-flight request already holds its own model snapshot — the
 // oracle's `chosenModel` capture at monolith :3881).
-import type { DashboardPlugin } from '@underload/dashboard';
+import type { DashboardPlugin } from '@rightless/dashboards';
 import {
     CHAT_CELLS_SERVICE,
     CHAT_DRAFT_SET_COMMAND,

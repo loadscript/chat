@@ -1,6 +1,6 @@
 // Composition root: one dashboard() call, the plugins that make the chat UI.
 //
-// Adapted from packages/underload/dashboard/example/src/app/composition.ts.
+// Adapted from packages/rightless/dashboards/example/src/app/composition.ts.
 // T1 registered only the two skin plugins; T3 added the chat core (the whole
 // `chat.*` state graph, the session lifecycle, the streaming send pipeline, the
 // message/turn commands and the system-prompt flow); T6 filled the add-on seam
@@ -26,7 +26,7 @@
 // vocabulary and the command signatures each id must honour. The add-ons' services
 // (`chat.agentStore`, `chat.toolStore`, `chat.speech`, `chat.notices`) and the
 // `chat.agent.set` command are registered ONCE, by the plugins that own them.
-import { dashboard, type Dashboard, type DashboardPlugin } from '@underload/dashboard';
+import { dashboard, type Dashboard, type DashboardPlugin } from '@rightless/dashboards';
 // The public `baseUrl`/`providerUrl` props do NOT mean the same thing since the
 // rebuild: `baseUrl` is the HARNESS API ROOT, where '' means "automatic, same origin"
 // (api/harness.ts `configureHarnessApiRoot`), because the packaged server serves the

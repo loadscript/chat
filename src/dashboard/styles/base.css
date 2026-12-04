@@ -1,6 +1,6 @@
 /*
  * Station shell structure and shared primitives — vendored and adapted from
- * packages/underload/dashboard/example/src/styles/workstation.css.
+ * packages/rightless/dashboards/example/src/styles/workstation.css.
  *
  * What changed and why (do not re-copy the example's region hack):
  *   The example page scrolls the whole document and caps each region with

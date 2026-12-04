@@ -20,7 +20,7 @@
 // bodies below are the assertion targets, because state alone cannot show WHERE the
 // prompt landed.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Dashboard } from '@underload/dashboard';
+import type { Dashboard } from '@rightless/dashboards';
 import {
     CHAT_ACTIVE_SESSION_STATE,
     CHAT_CELLS_SERVICE,

@@ -24,7 +24,7 @@
 //   are again child-first. A synchronous dispose() in the cleanup would therefore
 //   leave the children re-subscribing to detached state cells, and a detached
 //   cell throws DashboardError('disposed') on get()/subscribe() (see
-//   packages/underload/dashboard/src/extensions/state.ts). The deferred dispose is
+//   packages/rightless/dashboards/src/extensions/state.ts). The deferred dispose is
 //   cancelled by the second setup, so the instance simply stays alive; on a real
 //   unmount no setup follows, and the microtask disposes exactly once.
 //
@@ -32,7 +32,7 @@
 // does not rebuild it (an embedder remounts by keying this component instead),
 // because rebuilding would drop every state cell mid-session.
 import { memo, useEffect, useRef } from 'react';
-import type { Dashboard } from '@underload/dashboard';
+import type { Dashboard } from '@rightless/dashboards';
 // The vendored workstation skin travels WITH this export (R15). The pre-rebuild
 // component self-styled through Emotion (`styledComponent`), so an embedder that
 // imported `ChatAssistantApp` got a styled station with no setup; the rebuild

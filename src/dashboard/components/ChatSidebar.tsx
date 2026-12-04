@@ -18,14 +18,14 @@
 // STATE / COMMAND USAGE — `chat.drawerOpen` is written DIRECTLY, and that is
 // deliberate: contract.ts registers it as state but publishes NO `chat.drawer.set`
 // command id, and the core throws `unknown-command` for anything unregistered (see
-// packages/underload/dashboard/src/extensions/registries.ts:77). Every other
+// packages/rightless/dashboards/src/extensions/registries.ts:77). Every other
 // mutation in this file goes through `instance.execute(...)` with a contract id.
 // The `writeCell` helper below is the single place to change when the core worker
 // adds that command id.
 //
 // The list chrome is shared with the registries the board still serves, so it stays
 // one presentational board (./SessionsBoard) rather than a copy per registry.
-import type { DashboardState } from '@underload/dashboard';
+import type { DashboardState } from '@rightless/dashboards';
 import {
     CHAT_ACTIVE_SESSION_STATE,
     CHAT_DRAWER_OPEN_STATE,

@@ -8,7 +8,7 @@
  * `ui.theme` / `ui.density` / `ui.motion` state cells (see
  * src/dashboard/WorkstationShell.tsx); no JS writes a colour.
  *
- * Token names are shared with packages/underload/dashboard/example/src/styles/
+ * Token names are shared with packages/rightless/dashboards/example/src/styles/
  * workstation.css so the skin can be re-synced by eye. The chat-specific tokens
  * (--user --assistant --system --danger --accent-soft) are additions this
  * distribution owns.

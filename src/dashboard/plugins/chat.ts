@@ -18,7 +18,7 @@
 //   the option-aware seam composition.ts uses; `chatPlugins` is the same set built
 //   from the deployment defaults, exported for anyone composing the default
 //   workstation.
-import type { DashboardPlugin } from '@underload/dashboard';
+import type { DashboardPlugin } from '@rightless/dashboards';
 import { createCorePlugin, corePlugin } from './core';
 import { createSessionsPlugin, sessionsPlugin } from './sessions';
 import { createSourcePlugin, sourcePlugin } from './source';

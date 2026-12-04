@@ -1,13 +1,13 @@
 // Theme plugin: operator skin preferences, as three independent state cells the
 // shell projects onto `data-*` attributes on the station root. Vendored and
-// adapted from packages/underload/dashboard/example/src/plugins/theme.ts.
+// adapted from packages/rightless/dashboards/example/src/plugins/theme.ts.
 //
 // Three separate cells (mode / density / motion) so a consumer can honour one
 // without the others. The stylesheet does everything else: styles/tokens.css
 // keys every colour and metric off `.station[data-theme|data-density|data-motion]`,
 // so this plugin owns no colour value at all (the palette is not duplicated here
 // the way the example duplicates it for its swatch panel).
-import type { DashboardPlugin, DashboardState } from '@underload/dashboard';
+import type { DashboardPlugin, DashboardState } from '@rightless/dashboards';
 import {
     PLUGIN_IDS,
     UI_DENSITY_SET_COMMAND,

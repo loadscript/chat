@@ -27,7 +27,7 @@
 //   The draft text, its editor and the collapse set are cleared on new chat, on
 //   session switch and after a completed send; those resets live with the flows
 //   that own them (plugins/sessions.ts, plugins/source.ts), not here.
-import type { DashboardPlugin } from '@underload/dashboard';
+import type { DashboardPlugin } from '@rightless/dashboards';
 import type { ChatMessage } from '../../api/conversation';
 import {
     CHAT_ACTIVITY_SERVICE,

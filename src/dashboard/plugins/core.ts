@@ -3,7 +3,7 @@
 // WHY ONE PLUGIN OWNS EVERY CELL (and why the sibling chat plugins never call
 // `api.state()` for a `chat.*` id): registration is setup-scoped AND the id space
 // is global — `duplicate-state` is thrown at the second claim, and a plugin that
-// throws during setup discards the whole dashboard (packages/underload/dashboard/
+// throws during setup discards the whole dashboard (packages/rightless/dashboards/
 // src/dashboard.ts:234-244, 'setup-failed'). So exactly one plugin may register
 // the 28 cells, and every other chat plugin reaches them through the
 // `chat.cells` service this file publishes (see CHAT_CELLS_SERVICE in
@@ -38,7 +38,7 @@
 // the same reads the pre-rebuild component performed in its mount effects
 // (components/ChatAssistantApp.tsx:2454, :2742, :2900).
 import { arrayEach } from '@presource/core';
-import type { DashboardPlugin, DashboardState } from '@underload/dashboard';
+import type { DashboardPlugin, DashboardState } from '@rightless/dashboards';
 import { readStoredAgents, type AgentDefinition, type ToolDefinition } from '../../agents';
 import { loadAssistantSettings, saveAssistantSettings } from '../../api/offline';
 import type { ConversationRecord, ConversationSummary } from '../../api/conversation';

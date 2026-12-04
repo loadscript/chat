@@ -28,7 +28,7 @@
 //      online direction is the default configuration and announces nothing).
 //
 // NO REACT, NO JSX, NO DOM. Every persisted byte goes through api/offline.ts.
-import type { DashboardPlugin } from '@underload/dashboard';
+import type { DashboardPlugin } from '@rightless/dashboards';
 import { loadAssistantSettings, saveAssistantSettings } from '../../api/offline';
 import {
     CHAT_ACTIVITY_SERVICE,

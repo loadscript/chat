@@ -29,7 +29,7 @@
 // `chat.*` cell). `chat.tools` is seeded by the core from its OWN throwaway
 // `createToolStore()` (plugins/core.ts:413-421); this plugin republishes the cell
 // from the store it registers, which is the same read through the facade.
-import type { DashboardPlugin } from '@underload/dashboard';
+import type { DashboardPlugin } from '@rightless/dashboards';
 import type { ToolDefinition, ToolLanguage } from '../../agents';
 import {
     deleteHarnessSessionTool,

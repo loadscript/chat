@@ -34,7 +34,7 @@
 // mode switch during a request leaves the edited history in the namespace that
 // edited it (it survives a reload there) while touching nothing in the new one.
 import { isString } from '@presource/core';
-import type { DashboardPlugin } from '@underload/dashboard';
+import type { DashboardPlugin } from '@rightless/dashboards';
 import type { ChatMessage, ConversationRecord } from '../../api/conversation';
 import {
     CHAT_AUTOSCROLL_TOGGLE_COMMAND,

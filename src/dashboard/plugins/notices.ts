@@ -18,7 +18,7 @@
 // the value land for a view that mounts later (events are live-only, contract.ts:519),
 // and the subscription makes a failure that was ONLY announced (an add-on plugin, or
 // a future emitter) still reach the banner. Re-applying the same text is a
-// SameValueZero no-op (packages/underload/dashboard/src/types/index.ts:19-28), so
+// SameValueZero no-op (packages/rightless/dashboards/src/types/index.ts:19-28), so
 // neither path double-writes and the strip never re-renders on a repeat.
 //
 // THE CLEAR RULES, ported from the oracle's banner discipline
@@ -32,7 +32,7 @@
 //   4. a namespace switch clears it (plugins/core.ts:551 already does that part).
 //
 // NO REACT, NO JSX, NO DOM.
-import type { DashboardPlugin } from '@underload/dashboard';
+import type { DashboardPlugin } from '@rightless/dashboards';
 import {
     CHAT_CELLS_SERVICE,
     CHAT_ERROR_EVENT,

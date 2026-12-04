@@ -8,8 +8,8 @@
 // view reads, which is the whole reason the subscription exists (events are live-only).
 //
 // `Date.now` is frozen so a row's `at` is an EXACT expected number rather than a range.
-import { dashboard } from '@underload/dashboard';
-import type { Dashboard } from '@underload/dashboard';
+import { dashboard } from '@rightless/dashboards';
+import type { Dashboard } from '@rightless/dashboards';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     CHAT_ERROR_EVENT,

@@ -29,7 +29,7 @@
 // read list — instead of patching the cell locally — keeps the two from diverging
 // and gives every subscriber a genuinely new reference, which the SameValueZero
 // change detection needs to notify at all (see state-hooks.ts:26-29).
-import type { DashboardPlugin } from '@underload/dashboard';
+import type { DashboardPlugin } from '@rightless/dashboards';
 import { createAgentDefinition, type AgentDefinition } from '../../agents';
 import { addHarnessSessionAgent, readHarnessAgents } from '../../api/harness';
 import { createAgentStore, type AgentStore } from '../services/registries';

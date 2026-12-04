@@ -15,8 +15,8 @@
 //   - an explicit stop keeps the partial text and never auto-sends;
 //   - a silent 'not-allowed' is re-diagnosed instead of shown as a generic label;
 //   - a mode switch mid-utterance drops the auto-send (R7) but keeps the text.
-import { dashboard } from '@underload/dashboard';
-import type { Dashboard, DashboardPlugin } from '@underload/dashboard';
+import { dashboard } from '@rightless/dashboards';
+import type { Dashboard, DashboardPlugin } from '@rightless/dashboards';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     CHAT_DRAFT_STATE,

@@ -48,7 +48,7 @@
 // NO REACT, NO JSX. Everything browser-shaped goes through the injected client, so
 // an API-less host (jsdom, Firefox, an embedded webview) fails the pre-check and
 // never touches a `SpeechRecognition` global.
-import type { DashboardPlugin } from '@underload/dashboard';
+import type { DashboardPlugin } from '@rightless/dashboards';
 import { appendTranscript, speechDeniedDetail } from '../../api/speech';
 import {
     CHAT_CELLS_SERVICE,
@@ -207,7 +207,7 @@ export function createVoicePlugin(options: VoicePluginOptions = {}): DashboardPl
                  * three things can retire a session while its engine is still talking:
                  * `dispose()` runs the plugin teardown and an engine frame still in
                  * flight would otherwise write a DETACHED cell (a disposed cell's `set`
-                 * throws 'disposed', packages/underload/dashboard/src/extensions/
+                 * throws 'disposed', packages/rightless/dashboards/src/extensions/
                  * state.ts) and dispatch `chat.message.send` against a command registry
                  * that no longer exists; an explicit stop discards the session silently;
                  * and a SEND halts the engine mid-utterance (see the
@@ -361,7 +361,7 @@ export function createVoicePlugin(options: VoicePluginOptions = {}): DashboardPl
             return () => {
                 // Teardown first flips `alive` so no late engine frame writes to a
                 // DETACHED cell (a disposed cell's `set` throws 'disposed',
-                // packages/underload/dashboard/src/extensions/state.ts). The session
+                // packages/rightless/dashboards/src/extensions/state.ts). The session
                 // then goes quietly: the component that owned the mic is gone.
                 alive = false;
                 onStreamStarted();

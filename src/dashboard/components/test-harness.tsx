@@ -10,7 +10,7 @@
 //
 // THE RULES THE HARNESS ENCODES (both are live traps in the core):
 //   1. every state id must be registered before a view reads it — `instance.state`
-//      throws `unknown-state` otherwise (see packages/underload/dashboard/src/
+//      throws `unknown-state` otherwise (see packages/rightless/dashboards/src/
 //      extensions/registries.ts);
 //   2. every command a view executes must exist — `execute` throws
 //      `unknown-command`. Handlers return the contract's documented output type so
@@ -20,8 +20,8 @@
 // Test files own their seeds; nothing here mutates a seed after registration,
 // because state change detection is SameValueZero and a mutated reference would
 // notify nobody (see src/dashboard/state-hooks.ts:26-29).
-import { dashboard } from '@underload/dashboard';
-import type { Dashboard, DashboardPlugin, DashboardState } from '@underload/dashboard';
+import { dashboard } from '@rightless/dashboards';
+import type { Dashboard, DashboardPlugin, DashboardState } from '@rightless/dashboards';
 import { render } from '@testing-library/react';
 import type { RenderResult } from '@testing-library/react';
 import type { ReactElement } from 'react';
@@ -299,7 +299,7 @@ export function createHarness(seed: HarnessSeed = {}): Harness {
             // The notice feed. In the real graph this is a SERVICE whose value is a
             // state handle (plugins/notices.ts), never a `chat.*` state cell — every
             // `chat.*` cell belongs to the chat core. The state and service registries
-            // are independent (packages/underload/dashboard/src/extensions/registries.ts),
+            // are independent (packages/rightless/dashboards/src/extensions/registries.ts),
             // so the harness registers the SAME id twice on purpose: as a cell, so a
             // test seeds and re-writes it through `write()`, and as the service the
             // view resolves. Same id, one observable, exactly the handle shape the

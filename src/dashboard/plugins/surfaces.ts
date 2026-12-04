@@ -29,7 +29,7 @@
 // strip and the stage proper) and the aside holds one of four, so ChatStageSlot and
 // ChatInspector do that composing (see their files); ChatSidebar already owns its
 // whole rail and needs no wrapper.
-import type { DashboardPlugin } from '@underload/dashboard';
+import type { DashboardPlugin } from '@rightless/dashboards';
 import {
     ASIDE_SLOT,
     CHAT_CELLS_SERVICE,

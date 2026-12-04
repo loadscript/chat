@@ -1,6 +1,6 @@
 // Layout plugin: declares the workstation shape and contributes the T1
 // placeholders. Vendored and adapted from
-// packages/underload/dashboard/example/src/plugins/layout.ts.
+// packages/rightless/dashboards/example/src/plugins/layout.ts.
 //
 // It owns no state — layout is configuration, not something the operator mutates
 // at runtime — and publishes it as two services (`layout.brand`, `layout.regions`)
@@ -11,7 +11,7 @@
 // No JSX in this file (it is a .ts on purpose: the plugin layer stays a plain
 // data module), so every placeholder is a `{ title, hint, body }` descriptor and
 // the shell renders the chrome + the string body.
-import type { DashboardPlugin } from '@underload/dashboard';
+import type { DashboardPlugin } from '@rightless/dashboards';
 import {
     ASIDE_SLOT,
     LAYOUT_ASIDE_PLACEHOLDER,

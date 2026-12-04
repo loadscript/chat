@@ -37,7 +37,7 @@
 // resolves a promise.
 import { vi } from 'vitest';
 import { createChatDashboard, type ChatDashboardOptions } from '../composition';
-import type { Dashboard } from '@underload/dashboard';
+import type { Dashboard } from '@rightless/dashboards';
 import type { StreamSocket } from '../../api/harness-stream';
 
 // ——— origins every test points the composition at ———————————————————————————————

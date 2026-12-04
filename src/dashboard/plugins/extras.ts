@@ -37,7 +37,7 @@
 // `chat.agent.set` belongs to `chat.agents` — an add-on that re-registered any of
 // these would discard the whole build with 'duplicate-service' /
 // 'duplicate-command' before a single setup() finished.
-import type { DashboardPlugin } from '@underload/dashboard';
+import type { DashboardPlugin } from '@rightless/dashboards';
 import { createAgentsPlugin } from './agents';
 import { createToolsPlugin } from './tools';
 import { createSettingsPlugin } from './settings';

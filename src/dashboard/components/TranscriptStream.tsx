@@ -16,7 +16,7 @@
 // LIVE REGION: `role="log"` + `aria-live` are declared AT MOUNT and never
 // toggled — flipping aria-live when a run starts makes the browser treat the whole
 // list as newly-live and re-announce existing entries (the review finding carried
-// over from the example's TranscriptStream, packages/underload/dashboard/example/
+// over from the example's TranscriptStream, packages/rightless/dashboards/example/
 // src/components/TranscriptStream.tsx:79-88). `aria-atomic="false"` +
 // `aria-relevant="additions text"` announce only what arrived.
 //

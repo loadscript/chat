@@ -27,7 +27,7 @@
 //
 // NO REACT, NO JSX. DOM-free: everything this file touches is the cells, the two
 // facades and the fetch layer behind them.
-import type { DashboardPlugin } from '@underload/dashboard';
+import type { DashboardPlugin } from '@rightless/dashboards';
 import { isString } from '@presource/core';
 import {
     isConversationPending,
@@ -157,7 +157,7 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
             const activity = api.getService<ChatActivity>(CHAT_ACTIVITY_SERVICE);
             // Teardown flag: every async settle checks it before touching a cell,
             // because a write to a DETACHED cell throws 'disposed'
-            // (packages/underload/dashboard/src/extensions/state.ts:42-46).
+            // (packages/rightless/dashboards/src/extensions/state.ts:42-46).
             let alive = true;
 
             // â€”â€”â€” `chat.conversations`: the mode-routing facade â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”
@@ -838,9 +838,9 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                     //     the core is scheduled first
                     //     (`requires: ['chat.core']`, composition.ts:11-22 + plugins/
                     //     chat.ts:38), the write notifies listeners synchronously
-                    //     (packages/underload/dashboard/src/extensions/state.ts:55-68) and
+                    //     (packages/rightless/dashboards/src/extensions/state.ts:55-68) and
                     //     a listener set delivers in SUBSCRIPTION order
-                    //     (packages/underload/dashboard/src/core/listeners.ts:32-61). So
+                    //     (packages/rightless/dashboards/src/core/listeners.ts:32-61). So
                     //     the `resetNamespace()` that blanked `chat.models` (core.ts:536-555,
                     //     models at :542) is always followed by the replacement attempt —
                     //     reaching this branch with `attempt === catalogSequence` cannot

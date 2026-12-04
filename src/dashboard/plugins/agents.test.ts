@@ -16,14 +16,14 @@
 // these two plugins, the test supplies them through `extraPlugins`; once it does, the
 // seam must stay EMPTY, because a second registration of `chat.agent.create` throws
 // `duplicate-command` and discards the whole dashboard
-// (packages/underload/dashboard/src/dashboard.ts:234-244). The probe reads the
+// (packages/rightless/dashboards/src/dashboard.ts:234-244). The probe reads the
 // `chat.agentStore` SERVICE — a service read has no effect on state or storage.
 // T6 ANSWERED IT: plugins/extras.ts registers both registries, so the probe is true
 // and `buildChat()` composes the shipped graph unchanged. The probe (and the import
 // of both service ids it needs) stays as the guard for a variant composition that
 // drops them again.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Dashboard } from '@underload/dashboard';
+import type { Dashboard } from '@rightless/dashboards';
 import type { AgentDefinition } from '../../agents';
 import { createChatDashboard } from '../composition';
 import {

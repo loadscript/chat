@@ -14,7 +14,7 @@
 // retired by the next successful listing, and a sentence another flow wrote is never
 // touched by that clear (plugins/sessions.ts:147-165 + :192).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Dashboard } from '@underload/dashboard';
+import type { Dashboard } from '@rightless/dashboards';
 import {
     CHAT_ACTIVE_SESSION_STATE,
     CHAT_AUTOSCROLL_STATE,

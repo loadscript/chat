@@ -1,7 +1,7 @@
 // Vendored workstation contract — every id and every view-local type the rebuilt
 // chat-assistant UI shares.
 //
-// Adapted from packages/underload/dashboard/example/src/app/contract.ts (the
+// Adapted from packages/rightless/dashboards/example/src/app/contract.ts (the
 // example is a DEV-only surface of that package: `files: ["dist","src"]` keeps it
 // out of the tarball and its resolution tests forbid importing it across package
 // boundaries, so the skin is VENDORED here instead of imported by path).
@@ -14,7 +14,7 @@
 // every consumer typechecks.
 //
 // The core vocabulary itself (`dashboard()`, Dashboard, DashboardPlugin,
-// DashboardState, DashboardContribution) comes from '@underload/dashboard' and is
+// DashboardState, DashboardContribution) comes from '@rightless/dashboards' and is
 // imported where used; this file adds only this package's own names.
 //
 // ---------------------------------------------------------------------------
@@ -96,7 +96,7 @@ import type { ComponentType, ReactNode } from 'react';
 // Type-only import of the core's cell handle: erased at build time, and it is
 // what lets `ChatCells` (below) name the exact type of every registered cell
 // without any plugin having to re-declare it.
-import type { DashboardState } from '@underload/dashboard';
+import type { DashboardState } from '@rightless/dashboards';
 // Type-only imports: erased at build time, so pulling the wire/registry types in
 // costs the dashboard bundle nothing and keeps the view model in step with the
 // server format (full parity with the pre-rebuild UI).

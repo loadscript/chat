@@ -20,7 +20,7 @@
 //   delete :3559-3601   update :3818-3853   turn :4272-4280
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { upsertLocalConversation } from '../../api/offline';
-import type { Dashboard } from '@underload/dashboard';
+import type { Dashboard } from '@rightless/dashboards';
 import {
     CHAT_ACTIVE_SESSION_STATE,
     CHAT_AUTOSCROLL_STATE,

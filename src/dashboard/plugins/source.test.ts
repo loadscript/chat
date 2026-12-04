@@ -16,7 +16,7 @@
 //   - the canonical record has no per-message model attribution (a harness transcript
 //     message is `{role, content}`), so the online transcript assertions spell that.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Dashboard } from '@underload/dashboard';
+import type { Dashboard } from '@rightless/dashboards';
 import {
     CHAT_ACTIVE_SESSION_STATE,
     CHAT_CELLS_SERVICE,

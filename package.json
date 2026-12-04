@@ -51,7 +51,7 @@
         "@loadscript/harness": "*",
         "@presource/core": "*",
         "@rightless/icons": "*",
-        "@underload/dashboard": "*",
+        "@rightless/dashboards": "*",
         "react": "^18.2.0",
         "react-dom": "^18.2.0"
     },

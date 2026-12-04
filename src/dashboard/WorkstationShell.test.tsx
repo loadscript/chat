@@ -27,7 +27,7 @@
 //      DashboardError('disposed') — @testing-library flushes passive effects inside
 //      act(), so that throw would fail this test directly.
 import { StrictMode } from 'react';
-import type { DashboardPlugin } from '@underload/dashboard';
+import type { DashboardPlugin } from '@rightless/dashboards';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as dashboardBarrel from './index';

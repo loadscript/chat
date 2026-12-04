@@ -38,7 +38,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readLocalConversations, upsertLocalConversation } from '../api/offline';
 import type { ConversationRecord } from '../api/conversation';
-import type { Dashboard } from '@underload/dashboard';
+import type { Dashboard } from '@rightless/dashboards';
 import {
     CHAT_AGENT_CREATE_COMMAND,
     CHAT_AGENT_SET_COMMAND,

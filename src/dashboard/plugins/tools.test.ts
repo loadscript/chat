@@ -11,7 +11,7 @@
 // winning". So a create lands AFTER the two runtime tools, a persisted row named
 // `web-search` can never shadow the seed, and a delete of a native id removes nothing.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Dashboard } from '@underload/dashboard';
+import type { Dashboard } from '@rightless/dashboards';
 import type { AgentDefinition, ToolDefinition } from '../../agents';
 import { createChatDashboard } from '../composition';
 import {

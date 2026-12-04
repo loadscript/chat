@@ -4,7 +4,7 @@
 // needs — `subscribe(listener) => unsubscribe`, `get() => snapshot` — so the
 // public package stays React-free and this file (host-local) is where the React
 // binding lives. Ported from
-// packages/underload/dashboard/example/src/app/state-hooks.ts.
+// packages/rightless/dashboards/example/src/app/state-hooks.ts.
 //
 // Two non-obvious details worth keeping (both are live traps, not style):
 //
@@ -28,7 +28,7 @@
 // compares equal, notifies nobody, and the UI silently freezes. Always build a
 // new array/object.
 import { useCallback, useMemo, useRef, useSyncExternalStore } from 'react';
-import type { DashboardState } from '@underload/dashboard';
+import type { DashboardState } from '@rightless/dashboards';
 import { useWorkbench } from './workbench';
 import type { Contribution } from './contract';
 

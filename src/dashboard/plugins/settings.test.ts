@@ -14,8 +14,8 @@
 //
 // Every assertion is an EXACT value: the persisted JSON byte-for-byte, the exact cell
 // values, the exact request URLs, the exact notice text.
-import { dashboard } from '@underload/dashboard';
-import type { Dashboard, DashboardPlugin } from '@underload/dashboard';
+import { dashboard } from '@rightless/dashboards';
+import type { Dashboard, DashboardPlugin } from '@rightless/dashboards';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { upsertLocalConversation } from '../../api/offline';
 import {

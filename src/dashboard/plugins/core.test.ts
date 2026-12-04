@@ -47,8 +47,8 @@ import {
     type ChatTurn,
     type PanelValue
 } from '../contract';
-import { dashboard } from '@underload/dashboard';
-import type { Dashboard, DashboardPlugin } from '@underload/dashboard';
+import { dashboard } from '@rightless/dashboards';
+import type { Dashboard, DashboardPlugin } from '@rightless/dashboards';
 import { createCorePlugin } from './core';
 import {
     jsonResponse,
@@ -155,7 +155,7 @@ describe('chat core — every contract cell, registered exactly once', () => {
         })();
         // A setup throw is wrapped ('setup-failed', the build discarded) and the
         // registry rejection rides along as `cause` — the code is the contract, the
-        // message text is not (packages/underload/dashboard/src/core/errors.ts:4-6).
+        // message text is not (packages/rightless/dashboards/src/core/errors.ts:4-6).
         expect(failure?.code).toBe('setup-failed');
         expect(failure?.cause?.code).toBe('duplicate-state');
         expect(failure?.cause?.message).toContain('chat.transcript');

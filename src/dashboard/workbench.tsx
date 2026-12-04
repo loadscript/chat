@@ -5,9 +5,9 @@
 // execute commands and consume slots). It is host-local on purpose — a different
 // styling target would provide its own context/shell and reuse the same plugins.
 //
-// Ported from packages/underload/dashboard/example/src/app/workbench.tsx.
+// Ported from packages/rightless/dashboards/example/src/app/workbench.tsx.
 import { createContext, useContext, type ReactNode } from 'react';
-import type { Dashboard } from '@underload/dashboard';
+import type { Dashboard } from '@rightless/dashboards';
 
 const WorkbenchContext = createContext<Dashboard | null>(null);
 

@@ -2,7 +2,7 @@
 // what a "workspace" looks like, and it contains no feature list at all.
 //
 // Vendored and adapted from
-// packages/underload/dashboard/example/src/app/WorkstationShell.tsx. Differences
+// packages/rightless/dashboards/example/src/app/WorkstationShell.tsx. Differences
 // are deliberate and marked below: region slots are per-column channels
 // (`layout.sidebar|stage|aside`) with a winner-takes-region rule instead of one
 // shared panel channel with a `region` field, and the grid is viewport-locked
@@ -23,7 +23,7 @@
 //
 // Registering another capability adds a surface with no edit to this file.
 import type { ComponentType } from 'react';
-import type { Dashboard } from '@underload/dashboard';
+import type { Dashboard } from '@rightless/dashboards';
 import {
     ASIDE_SLOT,
     isPanelComponent,
