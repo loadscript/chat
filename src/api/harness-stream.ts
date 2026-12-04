@@ -49,8 +49,6 @@
 // `isAnswerSection` applies to the REST read) reach `onText`. Reasoning
 // deltas go to a separate buffer so a future surface can show them without the
 // answer mixing them in.
-import type { AgentRank } from '@underload/harness';
-
 import { isAnswerSection, readHarnessTurnText } from './harness';
 
 // ---------------------------------------------------------------------------
@@ -101,6 +99,40 @@ type WsSubscriptionState = {
     publishes?: string[];
     replayed_frames?: number;
 };
+
+/**
+ * `AgentRank` (`'A'`–`'Z'`, A highest; packages/underload/harness/src/engine/
+ * types/index.ts:1666) — re-declared here because this UI package must not
+ * import the unpublished `@underload/harness`. `TurnSection.rank` carries it as
+ * display data; this client never groups by it (see `WsDisplayOp`).
+ */
+type AgentRank =
+    | 'A'
+    | 'B'
+    | 'C'
+    | 'D'
+    | 'E'
+    | 'F'
+    | 'G'
+    | 'H'
+    | 'I'
+    | 'J'
+    | 'K'
+    | 'L'
+    | 'M'
+    | 'N'
+    | 'O'
+    | 'P'
+    | 'Q'
+    | 'R'
+    | 'S'
+    | 'T'
+    | 'U'
+    | 'V'
+    | 'W'
+    | 'X'
+    | 'Y'
+    | 'Z';
 
 /**
  * `TurnDisplayOp` (harness-stream.ts:141) — one addressed display mutation.
