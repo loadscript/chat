@@ -27,6 +27,35 @@ jobs:
               with:
                   node-version: 24
 
+            # Three dependencies are monorepo-only and not on npm yet:
+            # `@loadscript/harness`, `@underload/dashboard` and
+            # `@presource/test`. Check their repositories out and point THIS
+            # run's package.json at the checkouts. The committed `"*"` ranges
+            # stay untouched so the noobscript workspace keeps linking locals.
+            - name: Checkout @loadscript/harness
+              uses: actions/checkout@v5
+              with:
+                  repository: loadscript/harness
+                  path: .deps/harness
+
+            - name: Checkout @underload/dashboard
+              uses: actions/checkout@v5
+              with:
+                  repository: underloadjs/dashboard
+                  path: .deps/dashboard
+
+            - name: Checkout @presource/test
+              uses: actions/checkout@v5
+              with:
+                  repository: presource/test
+                  path: .deps/presource-test
+
+            - name: Link unpublished dependencies
+              run: |
+                  npm pkg set 'dependencies.@loadscript/harness=file:.deps/harness'
+                  npm pkg set 'dependencies.@underload/dashboard=file:.deps/dashboard'
+                  npm pkg set 'devDependencies.@presource/test=file:.deps/presource-test'
+
             # No lockfile is committed, so `npm install` rather than `npm ci`.
             - name: Install dependencies
               run: npm install
