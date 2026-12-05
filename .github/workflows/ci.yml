@@ -1,8 +1,13 @@
-# Typecheck, test, and build the chat UI.
+# Typecheck, test, and build the chat UI; on a push to main, publish the built
+# `dist/` to GitHub Pages.
 #
 # The reusable harness client lives in `@loadscript/harness`; this package is the
 # chat application layer on top of it. The companion server lives in
 # `@underload/chat`.
+#
+# ONE-TIME REPO SETTING (required, not per-deploy): Settings → Pages → Build and
+# deployment → Source: "GitHub Actions". Without that flip the artifact upload
+# and deploy jobs have no Pages site to publish to.
 
 name: CI
 
@@ -12,8 +17,11 @@ on:
     pull_request:
     workflow_dispatch:
 
+# `deploy-pages` needs id-token (OIDC) + pages write; checkout needs read.
 permissions:
     contents: read
+    pages: write
+    id-token: write
 
 jobs:
     build:
@@ -68,3 +76,32 @@ jobs:
 
             - name: Build UI
               run: npm run build
+
+            # Pages publishing runs only for the branch that may deploy (pushes
+            # to main and manual dispatches on main), so pull requests stop at
+            # the CI checks above.
+            - name: Configure Pages
+              if: github.ref == 'refs/heads/main'
+              uses: actions/configure-pages@v5
+
+            - name: Upload Pages artifact
+              if: github.ref == 'refs/heads/main'
+              uses: actions/upload-pages-artifact@v3
+              with:
+                  path: dist
+
+    deploy:
+        if: github.ref == 'refs/heads/main'
+        runs-on: ubuntu-latest
+        needs: build
+        # One deploy at a time; new pushes cancel in-flight deploys.
+        concurrency:
+            group: pages
+            cancel-in-progress: true
+        environment:
+            name: github-pages
+            url: ${{ steps.deployment.outputs.page_url }}
+        steps:
+            - name: Deploy to GitHub Pages
+              id: deployment
+              uses: actions/deploy-pages@v4
