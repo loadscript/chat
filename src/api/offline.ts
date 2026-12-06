@@ -41,6 +41,7 @@ import type {
     ConversationRecord,
     ConversationSummary
 } from './conversation';
+import { copyChatAttachment, isChatAttachment } from './conversation';
 
 // The two assistant modes: 'online' (default — the existing application
 // server + private provider relay behavior, unchanged) and 'offline' (no
@@ -243,6 +244,11 @@ const isLocalChatRole = (value: unknown): value is ChatMessage['role'] =>
 // Message validation mirrored from the server's parseMessages: role +
 // non-blank string content are required; an optional model attribution must
 // be a non-blank string. Content and model are trimmed on persistence.
+//
+// Attachments (R4) are USER-only and must all be valid seven-field records; a
+// history rewrite round-trips them unchanged so an offline record that somehow
+// carries attachments (a seeded fixture, a future import) never loses them on an
+// edit. The transport itself still refuses to SEND attachments offline.
 const localParseMessages = (value: unknown): ChatMessage[] | null => {
     if (!Array.isArray(value)) return null;
     const messages: ChatMessage[] = [];
@@ -253,10 +259,19 @@ const localParseMessages = (value: unknown): ChatMessage[] | null => {
         if (!isLocalChatRole(role) || typeof content !== 'string' || content.trim().length === 0) return null;
         const model = (candidate as ChatMessage).model;
         if (model !== undefined && (typeof model !== 'string' || model.trim().length === 0)) return null;
+        const rawAttachments = (candidate as ChatMessage).attachments;
+        if (rawAttachments !== undefined) {
+            if (role !== 'user' || !Array.isArray(rawAttachments) || !rawAttachments.every(isChatAttachment)) {
+                return null;
+            }
+        }
         messages.push({
             role,
             content: content.trim(),
-            ...(model !== undefined ? { model: model.trim() } : {})
+            ...(model !== undefined ? { model: model.trim() } : {}),
+            ...(rawAttachments === undefined || rawAttachments.length === 0
+                ? {}
+                : { attachments: rawAttachments.map(copyChatAttachment) })
         });
     }
     return messages;

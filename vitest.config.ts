@@ -1,13 +1,15 @@
 // Vitest configuration uses jsdom because the package contains a React chat UI.
 import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vitest/config';
+import { formatBuildStamp } from './src/build-label.ts';
 
-// Mirror vite.config.ts's `__APP_VERSION__` define so the tests resolve the
-// application version from the same single source (this package's package.json)
-// the shipped bundle does — see src/version.ts. A plain global define is used
-// (not `import.meta.env.APP_VERSION`) because vitest's runtime materializes
-// `import.meta.env` and swallows env-scoped defines in test runs.
+// Mirror vite.config.ts's `__APP_VERSION__` / `__APP_BUILD_STAMP__` defines so
+// the tests resolve the application version and the build identity from the
+// same sources the shipped bundle does — see src/version.ts. A plain global
+// define is used (not `import.meta.env.APP_VERSION`) because vitest's runtime
+// materializes `import.meta.env` and swallows env-scoped defines in test runs.
 const APP_VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf-8')).version as string;
+const BUILD_STAMP = formatBuildStamp(new Date());
 
 // Keep test discovery scoped to this package.
 export default defineConfig({
@@ -22,7 +24,8 @@ export default defineConfig({
         }
     },
     define: {
-        __APP_VERSION__: JSON.stringify(APP_VERSION)
+        __APP_VERSION__: JSON.stringify(APP_VERSION),
+        __APP_BUILD_STAMP__: JSON.stringify(BUILD_STAMP)
     },
     test: {
         environment: 'jsdom',

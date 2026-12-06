@@ -3,7 +3,10 @@
 // BEHAVIOR ORACLE (read-only): src/components/ChatAssistantApp.tsx
 //   `renderMessages` 2007-2310 is the source of every rule reproduced here:
 //   - the attribution label in the row ABOVE the bubble IS the collapse toggle
-//     ("no chevron glyph ever renders"), and for an assistant turn its text NAMES THE
+//     ("no chevron glyph ever renders"), and the rest of that header row is the
+//     same target: a click on the blank space between the label and the delete
+//     cross folds the turn, while a click on any control keeps its own action;
+//     and for an assistant turn its text NAMES THE
 //     MODEL that produced the reply — the recorded producing model, falling back to the
 //     model the surface is set to when the record carries none — rather than the generic
 //     "assistant" the role alone would give. Only a user/system row (or an assistant row
@@ -32,6 +35,23 @@
 // styles/markdown.css. Either way the EDITOR and the controls carry the raw text: the
 // contentEditable edit always opens on the source, which is what keeps the round-trip
 // lossless when a reply contains markup.
+//
+// T2 CODE COPY (R2/R3): after `markdownHtml`, `decorateCodeBlocks` wraps each
+// sanitized fence in `.msg__code` and appends a trusted copy button (the sanitizer
+// still runs first; see components/markdown-code.ts). Clicks and their keyboard
+// parity are delegated from `.msg__markdown` and consumed before they can reach
+// this bubble's click-to-edit affordance. The message strip and the injected
+// buttons share `useCopyFeedback`/`COPY_FEEDBACK_MS`: only a truthful copy result
+// paints the check, held for one second.
+//
+// T2b ACCESSIBILITY: the view bubble is a labelled, focusable `role="group"`, NOT
+// `role="button"`. An ARIA button makes all its descendants presentational, which
+// hid the injected Copy code buttons — and any Markdown link or GFM task checkbox —
+// from assistive technology. The body keeps its click-to-edit and its Enter/Space
+// shortcut while `canEdit`; keys pressed on an interactive DESCENDANT are ignored
+// here so the link/button keeps its own native activation. Copy buttons carry
+// explicit `aria-label`s, and their Enter/Space activation is delegated from the
+// Markdown wrapper (markdown-code.ts: `handleCodeCopyKey`).
 //
 // EDIT STATE IS LIFTED, exactly like the oracle's `MessageListOptions`
 // (1806-1856): the parent (TranscriptStream) owns `editingIndex`, because "one
@@ -67,7 +87,17 @@ import {
 import { useDashboardValue } from '../state-hooks';
 import { useWorkbench } from '../workbench';
 import { InlineEdit, caretOffsetFromPoint } from './InlineEdit';
-import { ChevronDownIcon, ChevronUpIcon, CloseIcon, CopyIcon, ForkIcon, SwitchIcon } from '../../icons';
+import { ChatAttachmentChips } from './ChatAttachmentChips';
+import { ChevronDownIcon, ChevronUpIcon, CheckIcon, CloseIcon, CopyIcon, ForkIcon, SwitchIcon } from '../../icons';
+import {
+    decorateCodeBlocks,
+    clearCodeCopyFeedback,
+    handleCodeCopyClick,
+    handleCodeCopyKey,
+    registerCodeSources,
+    releaseCodeSources
+} from './markdown-code';
+import { useCopyFeedback } from './useCopyFeedback';
 
 /**
  * Half-pixel tolerance for sub-pixel scroll geometry (browser zoom,
@@ -249,15 +279,55 @@ export function MessageTurn({
     // (marked → DOMPurify → highlight.js) should run when the TEXT changed, not when
     // the controls strip floated.
     const formatted = role === 'assistant';
-    const bodyHtml = useMemo(
+    // R3: the message strip and the injected fenced-block buttons share this hook's
+    // truthfulness rules (tick only on a `true` copy result, hold 1000 ms, cancel on
+    // repeat/unmount). The hook is called for every turn, but a user/system row never
+    // mounts code controls, so its timer is paid only when its copy button is used.
+    const messageCopy = useCopyFeedback();
+    const body = useMemo(
         // marked ends every block it emits with a newline, so the sanitized string
         // carries a trailing whitespace text node. Trimming is the only edit made to
         // the HTML: it lands OUTSIDE every tag (blocks, never inline runs), and it
         // keeps the bubble's text exactly the reply's text — no phantom line for a
         // selection, a screen reader or a text assertion to trip over.
-        () => (formatted && expanded && !editing ? markdownHtml(message.content).trim() : ''),
-        [formatted, expanded, editing, message.content]
+        //
+        // T2 adds a SECOND, POST-SANITIZE step: `decorateCodeBlocks` wraps every
+        // sanitized <pre class="code-block"> in `.msg__code` and appends the trusted
+        // copy button. The sanitizer is not bypassed or weakened — it still runs on
+        // the model text first, and the decorator only inserts markup this package
+        // owns (see components/markdown-code.ts).
+        //
+        // T2b passes the RAW Markdown alongside the sanitized HTML: the rendered
+        // <code> is capped at 40k highlighted chars, so the decorator re-tokenizes
+        // the source to recover each fence's full payload for the copy button. The
+        // result is `{ html, sources }`; the sources are registered against the live
+        // Markdown node in the effect below (no module state is written in render).
+        () =>
+            formatted && expanded && !editing
+                ? decorateCodeBlocks({
+                      html: markdownHtml(message.content).trim(),
+                      markdown: message.content,
+                      turnIndex: index
+                  })
+                : null,
+        [formatted, expanded, editing, message.content, index]
     );
+
+    // The injected code-copy buttons are not React children. This effect binds the
+    // CURRENT body's full-source table to the live Markdown node (T2b) and clears
+    // the 1000 ms holds when that body is replaced or the turn unmounts (R3: no
+    // timer touches a dead row). Registration happens post-commit, so a discarded
+    // concurrent render can never swap the payload under the committed DOM.
+    const markdownRef = useRef<HTMLDivElement | null>(null);
+    useEffect(() => {
+        const node = markdownRef.current;
+        if (node === null || body === null) return;
+        registerCodeSources(node, body.sources);
+        return () => {
+            clearCodeCopyFeedback(node);
+            releaseCodeSources(node);
+        };
+    }, [body]);
     // A collapsed row previews the content's first line. In a Markdown reply the
     // markers of that line (`**`, backticks, table pipes) are noise in a one-line
     // label, so they come off; the raw text is what the editor and the copy control
@@ -275,13 +345,54 @@ export function MessageTurn({
     // ——— actions ——————————————————————————————————————————————————————————
     const toggle = () => instance.execute<number>(CHAT_TURN_TOGGLE_COMMAND, index);
 
+    // The header row is one click target, not just the label: the blank space
+    // between the attribution and the delete cross folds/unfolds the turn. A
+    // click that lands on a control is that control's (the label and preview
+    // toggle themselves, the switch swaps the role, the cross deletes), so it is
+    // ignored here and can never fire twice through bubbling.
+    const toggleFromHeader = (event: MouseEvent<HTMLDivElement>) => {
+        if (toggleDisabled) return;
+        const target = event.target;
+        if (target instanceof Element && target.closest('button') !== null) return;
+        toggle();
+    };
+
     const openEditor = (event: MouseEvent<HTMLElement>) => {
         if (!canEdit) return;
+        // Clicks on interactive Markdown content belong to that control: a link
+        // (mouse click or the click a browser synthesizes from Enter) must open its
+        // target, not remount the bubble into an editor; the injected Copy code
+        // button and any GFM task checkbox have their own activation as well. The
+        // copy click handler stops propagation first, but this guard also covers
+        // the link/checkbox cases it never sees.
+        const target = event.target;
+        if (
+            target instanceof Element &&
+            target.closest('a[href], button, input, select, textarea, summary') !== null
+        ) {
+            return;
+        }
         // The click POINT becomes a character offset BEFORE the remount: the
         // bubble only turns contentEditable after the click, so the browser never
         // places the caret natively (oracle 2087-2098).
         const offset = caretOffsetFromPoint(event.clientX, event.clientY, event.currentTarget);
         onEditStart?.(index, offset);
+    };
+
+    // R2: fenced-code copy controls are INJECTED DOM inside this bubble, so they are
+    // handled by delegation on the Markdown wrapper. The helper consumes its own
+    // click (preventDefault + stopPropagation) before any clipboard work, which is
+    // what keeps `openEditor` above from ever receiving it.
+    const clickMarkdown = (event: MouseEvent<HTMLDivElement>) => {
+        handleCodeCopyClick(event);
+    };
+
+    // Keyboard activation is delegated for the same reason clicks are: the injected
+    // button is serialized into `dangerouslySetInnerHTML`, so node-level listeners do
+    // not survive. Enter/Space are consumed here (preventDefault suppresses the
+    // browser's synthetic click; stopPropagation keeps them away from the editor).
+    const keyMarkdown = (event: KeyboardEvent<HTMLDivElement>) => {
+        handleCodeCopyKey(event);
     };
 
     const commit = (text: string) => {
@@ -320,8 +431,10 @@ export function MessageTurn({
             data-testid={`message-turn-${index}`}
         >
             {/* Header row: ALWAYS rendered (even while edited), and always the
-                turn's FIRST child — the sticky gate measures its bottom edge. */}
-            <div className="msg__head">
+                turn's FIRST child — the sticky gate measures its bottom edge.
+                Clicking its empty space is the collapse toggle (see
+                `toggleFromHeader`). */}
+            <div className="msg__head" onClick={toggleFromHeader}>
                 <div className="msg__lead" data-align={alignRight ? 'right' : 'left'}>
                     <button
                         type="button"
@@ -415,10 +528,17 @@ export function MessageTurn({
                         onCancel={onEditEnd ?? (() => {})}
                     />
                 ) : (
+                    // GROUP, not BUTTON: a button role would flatten every
+                    // descendant to presentational in the accessibility tree,
+                    // hiding the injected code-copy controls and Markdown links
+                    // (and task checkboxes). The group is named, and while it
+                    // can edit it is focusable and advertises its keys.
                     <div
                         key="view"
                         className="msg__text"
-                        role={canEdit ? 'button' : undefined}
+                        role="group"
+                        aria-label="Message body"
+                        aria-keyshortcuts={canEdit ? 'Enter Space' : undefined}
                         tabIndex={canEdit ? 0 : undefined}
                         title={canEdit ? 'Click to edit' : undefined}
                         data-editable={canEdit ? 'true' : 'false'}
@@ -426,9 +546,14 @@ export function MessageTurn({
                         onClick={openEditor}
                         onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
                             // Keyboard parity for the click-to-edit affordance.
+                            // ONLY the body itself is the edit target: Enter on a
+                            // focused link, Copy code button or any other interactive
+                            // descendant must keep its native meaning (and must not be
+                            // preventDefault-ed into the editor).
+                            if (event.target !== event.currentTarget || !canEdit) return;
                             if (event.key !== 'Enter' && event.key !== ' ') return;
                             event.preventDefault();
-                            if (canEdit) onEditStart?.(index, null);
+                            onEditStart?.(index, null);
                         }}
                     >
                         {/* The sanitized HTML goes in a child of the SAME bubble, so the
@@ -439,14 +564,32 @@ export function MessageTurn({
                             markup between tags must not paint as blank lines. */}
                         {formatted ? (
                             <div
+                                ref={markdownRef}
                                 className="msg__markdown"
-                                dangerouslySetInnerHTML={{ __html: bodyHtml }}
+                                onClick={clickMarkdown}
+                                onKeyDown={keyMarkdown}
+                                dangerouslySetInnerHTML={{ __html: body?.html ?? '' }}
                             />
                         ) : (
                             message.content
                         )}
                     </div>
                 )
+            ) : null}
+
+            {/* R4: recorded USER attachments render as read-only chips under the
+                bubble. The marker text stays in place (it is the model-facing
+                prompt and what the copy control carries); the chips add the
+                filename/thumbnail the marker alone cannot show. They contain no
+                button, and the strip stops its own clicks, so a chip can never
+                start this row's click-to-edit. */}
+            {expanded && role === 'user' ? (
+                <ChatAttachmentChips
+                    attachments={message.attachments ?? []}
+                    testId={`message-attachments-${index}`}
+                    label="Message attachments"
+                    variant="message"
+                />
             ) : null}
 
             {/* Trailing controls: the section chevrons (left edge) and copy/fork
@@ -493,12 +636,17 @@ export function MessageTurn({
                             type="button"
                             className="msg__ghost"
                             disabled={greyed}
-                            aria-label="Copy message"
-                            title="Copy message"
+                            aria-label={messageCopy.copied ? 'Copied' : 'Copy message'}
+                            title={messageCopy.copied ? 'Copied' : 'Copy message'}
+                            data-copied={messageCopy.copied ? 'true' : 'false'}
                             data-testid={`copy-message-${index}`}
-                            onClick={() => instance.execute<number>(CHAT_MESSAGE_COPY_COMMAND, index)}
+                            onClick={() =>
+                                messageCopy.run(() =>
+                                    instance.execute<number, Promise<boolean>>(CHAT_MESSAGE_COPY_COMMAND, index)
+                                )
+                            }
                         >
-                            <CopyIcon size={14} />
+                            {messageCopy.copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
                         </button>
                         {/* Forking spans the persisted interval from this message;
                             a system prompt has no interval to fork.

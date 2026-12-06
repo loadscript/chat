@@ -7,6 +7,12 @@
         "module": "ESNext",
         "target": "ESNext",
         "moduleResolution": "bundler",
+        // `vite.config.ts` / `vitest.config.ts` are loaded natively by Vite, which
+        // requires explicit extensions; they import `./src/build-label.ts`. The
+        // package publishes TypeScript source, so this config never emits — the
+        // only mode is the `tsc --noEmit` type check, and the option below
+        // requires that.
+        "allowImportingTsExtensions": true,
         "jsx": "react-jsx",
         "skipLibCheck": true,
         "allowJs": true,

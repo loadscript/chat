@@ -23,6 +23,74 @@
 // api/harness.ts — never in a plugin or component — so the surface code has one
 // shape to know.
 
+/**
+ * One USER attachment, in the EXACT seven-field shape the harness wire accepts
+ * and returns (`SubmitTaskRequest.attachments` / `HarnessMessage.attachments`).
+ *
+ * `data` is canonical RAW base64 (no `data:` prefix, no whitespace). This type is
+ * the single owner for both directions: it is assigned to `submitTask` (so a
+ * missing/extra field is a typecheck error) and projected out of transcript rows
+ * by api/harness.ts.
+ *
+ * Deliberately NO UI-only fields (`previewUrl`, transient `reading` state): those
+ * live on `ChatDraftAttachment` in ../dashboard/contract.ts and must never reach
+ * the wire or persisted history.
+ */
+export type ChatAttachment = {
+    /** Stable, unique within one turn. */
+    id: string;
+    kind: 'image' | 'video' | 'audio' | 'pdf' | 'file';
+    /** The exact marker inserted in the prompt, e.g. `[Image 1]`. */
+    marker: string;
+    /** Plain file name only (no path, no URL). */
+    name: string;
+    /** Lowercase MIME type without parameters. */
+    mime: string;
+    /** DECODED byte length of `data`. */
+    size: number;
+    /** Raw canonical base64 bytes. */
+    data: string;
+};
+
+/**
+ * Structural guard for transcript rows and the offline store. It checks only the
+ * SHAPE (the server owns full validation); a malformed attachment is dropped
+ * rather than allowed to become a chip whose `data` is not a string.
+ */
+export const isChatAttachment = (value: unknown): value is ChatAttachment => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+    const candidate = value as Record<string, unknown>;
+
+    if (typeof candidate.id !== 'string' || candidate.id.length === 0) return false;
+    if (
+        candidate.kind !== 'image' &&
+        candidate.kind !== 'video' &&
+        candidate.kind !== 'audio' &&
+        candidate.kind !== 'pdf' &&
+        candidate.kind !== 'file'
+    ) {
+        return false;
+    }
+    if (typeof candidate.marker !== 'string' || candidate.marker.length === 0) return false;
+    if (typeof candidate.name !== 'string' || candidate.name.length === 0) return false;
+    if (typeof candidate.mime !== 'string' || candidate.mime.length === 0) return false;
+    if (typeof candidate.size !== 'number' || !Number.isFinite(candidate.size) || candidate.size < 1) return false;
+    if (typeof candidate.data !== 'string' || candidate.data.length === 0) return false;
+
+    return true;
+};
+
+/** Detached copy of one validated record (exactly the seven wire fields). */
+export const copyChatAttachment = (attachment: ChatAttachment): ChatAttachment => ({
+    id: attachment.id,
+    kind: attachment.kind,
+    marker: attachment.marker,
+    name: attachment.name,
+    mime: attachment.mime,
+    size: attachment.size,
+    data: attachment.data
+});
+
 // The only roles the UI stores and renders. The harness transcript also carries
 // `tool` entries; a tool-less chat preset produces none, and api/harness.ts
 // drops any that appear (the surface has no renderer for a tool result row).
@@ -32,10 +100,16 @@
 // is a CLIENT-side field — the harness attributes models per turn section
 // (`TurnSection.model` on `GET .../turns/{id}/display`), not per transcript
 // entry, so online records leave it unset (see MISSING-FEATURES.md).
+//
+// `attachments` is USER-only (the harness message contract puts it on the user
+// variant): the composer's marker text stays the model-facing prompt, while the
+// records travel beside it so both transports and history rewrites can render
+// chips without ever parsing base64 out of the text.
 export type ChatMessage = {
     role: 'system' | 'user' | 'assistant';
     content: string;
     model?: string;
+    attachments?: ChatAttachment[];
 };
 
 // 'pending'  -> a turn is still in flight (the R14 poller follows it; OFFLINE only),

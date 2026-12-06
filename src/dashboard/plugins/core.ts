@@ -5,7 +5,7 @@
 // is global — `duplicate-state` is thrown at the second claim, and a plugin that
 // throws during setup discards the whole dashboard (packages/rightless/dashboards/
 // src/dashboard.ts:234-244, 'setup-failed'). So exactly one plugin may register
-// the 28 cells, and every other chat plugin reaches them through the
+// the 29 cells, and every other chat plugin reaches them through the
 // `chat.cells` service this file publishes (see CHAT_CELLS_SERVICE in
 // ../contract.ts for why a service is the only available seam: the plugin API has
 // no state READER).
@@ -51,6 +51,7 @@ import {
     CHAT_ACTIVE_SESSION_STATE,
     CHAT_ACTIVE_TOOL_STATE,
     CHAT_ASIDE_OPEN_STATE,
+    CHAT_ATTACHMENTS_STATE,
     CHAT_AUTOSCROLL_STATE,
     CHAT_CELLS_SERVICE,
     CHAT_COLLAPSED_TURNS_STATE,
@@ -77,6 +78,7 @@ import {
     CHAT_USAGE_STATE,
     PLUGIN_IDS,
     type ChatCells,
+    type ChatDraftAttachment,
     type ChatMode,
     type ChatPendingTurn,
     type ChatRole,
@@ -388,6 +390,11 @@ export function createCorePlugin(options: ChatPluginOptions = {}): DashboardPlug
             );
             const error: DashboardState<string> = api.state<string>(CHAT_ERROR_STATE, '');
             const draft: DashboardState<string> = api.state<string>(CHAT_DRAFT_STATE, '');
+            // R4: composer attachment drafts. Empty until a paste/drop; cleared by
+            // a successful send (plugins/source.ts) and by a namespace switch below.
+            const attachments: DashboardState<readonly ChatDraftAttachment[]> = api.state<
+                readonly ChatDraftAttachment[]
+            >(CHAT_ATTACHMENTS_STATE, Object.freeze([]));
             const model: DashboardState<string> = api.state<string>(
                 CHAT_MODEL_STATE,
                 readStoredModel()
@@ -478,6 +485,7 @@ export function createCorePlugin(options: ChatPluginOptions = {}): DashboardPlug
                 status,
                 error,
                 draft,
+                attachments,
                 model,
                 models,
                 agent,
@@ -544,6 +552,11 @@ export function createCorePlugin(options: ChatPluginOptions = {}): DashboardPlug
                 systemDraft.set('');
                 editingSystem.set(false);
                 editingIndex.set(null);
+                // Staged attachments deliberately SURVIVE the namespace switch,
+                // like the composer text: clearing them here would silently discard
+                // a file the user pasted before flipping the mode. Offline mode
+                // rejects the SEND with an explicit banner instead (plugins/source.ts),
+                // and the user may switch back online or remove the chips.
                 // The busy flags belong to the namespace being left (switchMode's
                 // transient-flag reset, :3405-3412), so the tracker drops every
                 // count instead of writing one label.

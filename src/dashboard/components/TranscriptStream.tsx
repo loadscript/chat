@@ -23,34 +23,40 @@
 // NO MARKDOWN: every body is one text node; the streaming text is the provider's
 // accumulated snapshot rendered the same way.
 import { useCallback, useRef, useState } from 'react';
-import type { RefObject } from 'react';
+import type { MouseEvent, RefObject } from 'react';
 import type { ChatTurn } from '../contract';
 import {
+    CHAT_COLLAPSED_TURNS_STATE,
     CHAT_EDITING_INDEX_STATE,
     CHAT_EDITING_SYSTEM_STATE,
     CHAT_MODEL_STATE,
+    CHAT_MESSAGE_COPY_COMMAND,
     CHAT_PENDING_STATE,
     CHAT_STATUS_STATE,
     CHAT_STREAMING_STATE,
+    CHAT_STREAMING_TURN_SENTINEL,
     CHAT_SYSTEM_BEGIN_COMMAND,
     CHAT_SYSTEM_CANCEL_COMMAND,
     CHAT_SYSTEM_DRAFT_STATE,
     CHAT_SYSTEM_SAVE_COMMAND,
+    CHAT_TURN_TOGGLE_COMMAND,
     CHAT_TURNS_STATE,
+    type ChatPendingTurn,
     type ChatStatus
 } from '../contract';
 import { useDashboardValue } from '../state-hooks';
 import { useWorkbench } from '../workbench';
+import { ChatAttachmentChips } from './ChatAttachmentChips';
 import { MessageTurn, useStickyStrip } from './MessageTurn';
 import { InlineEdit } from './InlineEdit';
 import { useModelLabels } from './ModelPicker';
-import { CopyIcon } from '../../icons';
+import { CheckIcon, CopyIcon } from '../../icons';
+import { useCopyFeedback } from './useCopyFeedback';
 
-/** `chat.pending` as the domain plugin publishes it (null = nothing in flight). */
-type PendingValue = { text: string; at: number } | null;
-
-/** Stable empty list: `useSyncExternalStore` compares snapshots by reference. */
+// Stable empty list: `useSyncExternalStore` compares snapshots by reference.
 const NO_TURNS: readonly ChatTurn[] = [];
+/** Same, for the fold set the live streaming row reads its own sentinel from. */
+const NO_COLLAPSED_TURNS: readonly number[] = [];
 
 export type TranscriptStreamProps = {
     /** The stage's ref to the `[data-testid="transcript"]` scroll container. */
@@ -68,13 +74,24 @@ export type TranscriptStreamProps = {
 export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: TranscriptStreamProps) {
     const instance = useWorkbench();
     const turns = useDashboardValue<readonly ChatTurn[]>(CHAT_TURNS_STATE) ?? NO_TURNS;
-    const pending = useDashboardValue<PendingValue>(CHAT_PENDING_STATE);
+    const pending = useDashboardValue<ChatPendingTurn | null>(CHAT_PENDING_STATE);
     const streaming = useDashboardValue<string>(CHAT_STREAMING_STATE);
     const status = useDashboardValue<ChatStatus>(CHAT_STATUS_STATE);
     const systemDraft = useDashboardValue<string>(CHAT_SYSTEM_DRAFT_STATE);
     const editingSystem = useDashboardValue<boolean>(CHAT_EDITING_SYSTEM_STATE);
     const model = useDashboardValue<string>(CHAT_MODEL_STATE);
+    // The live assistant row is not a transcript turn (its index does not exist
+    // until the send settles), so its fold flag rides the same cell under the
+    // streaming sentinel — see contract.ts `CHAT_STREAMING_TURN_SENTINEL`.
+    const collapsedTurns =
+        useDashboardValue<readonly number[]>(CHAT_COLLAPSED_TURNS_STATE) ?? NO_COLLAPSED_TURNS;
+    const streamingCollapsed = collapsedTurns.includes(CHAT_STREAMING_TURN_SENTINEL);
     const { labelFor } = useModelLabels();
+    // R3: the draft prompt's copy button shares the message strip's tick contract.
+    // The clipboard work runs through `chat.message.copy` at the -1 sentinel, so
+    // failures keep the plugin's existing error-banner reporting and the tick is
+    // shown only for a `true` result.
+    const systemCopy = useCopyFeedback();
 
     const pendingText = pending === null ? '' : pending.text;
     // A reply is in flight while the user's text is un-answered, while any partial
@@ -108,6 +125,17 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
         setCaretOffset(null);
         instance.state<number | null>(CHAT_EDITING_INDEX_STATE).set(null);
     }, [instance]);
+
+    // Collapse is never restricted by the run: the live reply folds/unfolds
+    // through the same command a persisted turn uses, on its sentinel index.
+    const toggleStreaming = () => instance.execute<number>(CHAT_TURN_TOGGLE_COMMAND, CHAT_STREAMING_TURN_SENTINEL);
+    // Blank header space is the toggle too (same rule as MessageTurn): a click on
+    // a control keeps that control's action and never toggles twice.
+    const toggleStreamingFromHeader = (event: MouseEvent<HTMLDivElement>) => {
+        const target = event.target;
+        if (target instanceof Element && target.closest('button') !== null) return;
+        toggleStreaming();
+    };
 
     const anyEditing = editingIndex !== null || editingSystem || turns.some((turn) => turn.editing);
 
@@ -230,23 +258,29 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
                                     type="button"
                                     className="msg__ghost"
                                     disabled={editingSystem}
-                                    aria-label="Copy system prompt"
-                                    title="Copy system prompt"
+                                    aria-label={systemCopy.copied ? 'Copied' : 'Copy system prompt'}
+                                    title={systemCopy.copied ? 'Copied' : 'Copy system prompt'}
+                                    data-copied={systemCopy.copied ? 'true' : 'false'}
                                     data-testid="copy-system-prompt"
                                     // Copying is a PURE CLIENT-SIDE action in the
                                     // oracle (3659-3680): the raw text goes to the
-                                    // clipboard and storage is never touched, so
-                                    // there is no command id for it — the message
-                                    // copy command is index-based and a DRAFT has
-                                    // no index. The clipboard API is optional here:
-                                    // an unavailable one is a silent no-op rather
-                                    // than an error banner.
-                                    onClick={() => {
-                                        if (typeof navigator === 'undefined' || !navigator.clipboard) return;
-                                        void navigator.clipboard.writeText(systemDraft);
-                                    }}
+                                    // clipboard and storage is never touched. The
+                                    // message copy command already resolves the draft
+                                    // at its -1 sentinel, so the draft reuses that
+                                    // clipboard seam (alias fallback, failure banner)
+                                    // instead of calling navigator.clipboard directly.
+                                    // `useCopyFeedback` shows the tick only when the
+                                    // command resolves true, for 1000 ms.
+                                    onClick={() =>
+                                        systemCopy.run(() =>
+                                            instance.execute<number, Promise<boolean>>(
+                                                CHAT_MESSAGE_COPY_COMMAND,
+                                                -1
+                                            )
+                                        )
+                                    }
                                 >
-                                    <CopyIcon size={14} />
+                                    {systemCopy.copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
                                 </button>
                             </span>
                         </div>
@@ -274,9 +308,11 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
 
             {/* ——— the in-flight user bubble ——————————————————————————————— */}
             {/* In-flight turns carry the SAME top-left attribution label as
-                persisted ones (a plain span — they cannot collapse yet), so the
-                turn chrome does not jump on completion; they carry NO controls
-                panel, hence no section chevrons either (oracle 5027-5043). */}
+                persisted ones, so the turn chrome does not jump on completion;
+                they carry NO controls panel, hence no section chevrons either
+                (oracle 5027-5043). The pending USER row is a plain label; the
+                streaming ASSISTANT row is a real collapse handle — hiding a
+                growing reply must never be restricted by the run. */}
             {pendingText !== '' ? (
                 <li className="msg msg--user" data-phase="pending" data-testid="pending-user-turn">
                     <div className="msg__head">
@@ -289,29 +325,71 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
                     <div className="msg__text" data-testid="pending-user-message">
                         {pendingText}
                     </div>
+                    {/* R4: the in-flight bubble shows the sent chips read-only, so
+                        the UI does not regress to marker-only text between send and
+                        settle. No remove control: the turn is already on its way. */}
+                    <ChatAttachmentChips
+                        attachments={pending?.attachments ?? []}
+                        testId="pending-attachments"
+                        label="Pending attachments"
+                        variant="pending"
+                    />
                 </li>
             ) : null}
 
             {/* ——— the streaming assistant turn ———————————————————————————— */}
             {inFlight ? (
-                <li className="msg msg--assistant" data-phase="streaming" data-testid="streaming-turn">
-                    <div className="msg__head">
+                <li
+                    className="msg msg--assistant"
+                    data-phase="streaming"
+                    data-collapsed={streamingCollapsed ? 'true' : 'false'}
+                    data-testid="streaming-turn"
+                >
+                    <div className="msg__head" onClick={toggleStreamingFromHeader}>
                         <div className="msg__lead" data-align="left">
                             {/* The in-flight row is marked with the model PRODUCING
                                 it — the send's model. The contract exposes only the
                                 selected `chat.model`, which is the same value while
-                                the send owns the surface (oracle 5044-5051). */}
-                            <span className="msg__role" data-testid="streaming-message-model">
-                                {labelFor(model)}
-                            </span>
+                                the send owns the surface (oracle 5044-5051). The
+                                label is the collapse toggle, exactly as on a settled
+                                row, so the reply can be folded at any moment. */}
+                            <button
+                                type="button"
+                                className="msg__label"
+                                aria-expanded={!streamingCollapsed}
+                                aria-label={streamingCollapsed ? 'Expand message' : 'Collapse message'}
+                                title={streamingCollapsed ? 'Expand message' : 'Collapse message'}
+                                data-testid="collapse-streaming-message"
+                                onClick={toggleStreaming}
+                            >
+                                <span className="msg__role" data-testid="streaming-message-model">
+                                    {labelFor(model)}
+                                </span>
+                            </button>
+                            {streamingCollapsed && streaming !== '' ? (
+                                // Collapsed live row: the first line so far, on the
+                                // label's line, exactly like a settled folded turn.
+                                <button
+                                    type="button"
+                                    className="msg__preview"
+                                    data-align="left"
+                                    title="Expand message"
+                                    data-testid="streaming-message-preview"
+                                    onClick={toggleStreaming}
+                                >
+                                    {streaming.split('\n')[0]}
+                                </button>
+                            ) : null}
                         </div>
                     </div>
-                    {/* LOADING STATE: before the provider delivers its first token
-                        `chat.streaming` is '' and the bubble would render as a
-                        featureless blank box. The three-dot pulse fills that phase,
-                        and the FIRST token swaps it for the live text — the two
-                        states never render together (oracle 2552-2561). */}
-                    {streaming === '' ? (
+                    {/* A collapsed reply paints no bubble — that is the point of
+                        folding it while it streams. LOADING STATE: before the
+                        provider delivers its first token `chat.streaming` is ''
+                        and the bubble would render as a featureless blank box. The
+                        three-dot pulse fills that phase, and the FIRST token swaps
+                        it for the live text — the two states never render together
+                        (oracle 2552-2561). */}
+                    {streamingCollapsed ? null : streaming === '' ? (
                         <div className="msg__loading" role="status" data-testid="streaming-loading">
                             {/* Three dots; the stagger is CSS (`.msg__dot:nth-child`),
                                 not an inline animation-delay, so the reduced-motion

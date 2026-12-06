@@ -65,7 +65,7 @@ import {
     type StreamScheduler,
     type StreamSocketFactory
 } from '../../api/harness-stream';
-import type { ChatMessage, ConversationRecord } from '../../api/conversation';
+import type { ChatAttachment, ChatMessage, ConversationRecord } from '../../api/conversation';
 
 // Token accounting reported by a completion. Derived from the wire type rather
 // than redeclared, so it can never drift from what storage persists
@@ -82,6 +82,13 @@ export interface ProviderStreamRequest {
     messages: ChatMessage[];
     sessionId?: string;
     signal?: AbortSignal;
+    /**
+     * ONLINE-ONLY turn attachments (R4): the exact seven-field harness records.
+     * OFFLINE has no attachment channel, so a request carrying any rejects with
+     * `OFFLINE_ATTACHMENTS_UNSUPPORTED` instead of silently dropping the bytes.
+     * Absent/empty keeps every text-only request byte-identical.
+     */
+    attachments?: ChatAttachment[];
     // Receives the ACCUMULATED assistant text after every content delta — the
     // exact snapshot contract of api/provider.ts's `onSnapshot`.
     onDelta: (accumulated: string) => void;
@@ -116,6 +123,13 @@ export const PROVIDER_BASE_REQUIRED =
 // bug rather than a configuration problem, and it says so.
 export const SESSION_REQUIRED =
     'This conversation was not created before the reply was requested, so the harness server has nothing to run the turn in.';
+
+// The offline transport is the OpenAI-compatible SSE route, which carries
+// messages only. An attachment reaching it is a plumbing bug (the source plugin
+// rejects the send first); failing loudly here guarantees the bytes can never be
+// dropped silently by ANY caller of the provider facade.
+export const OFFLINE_ATTACHMENTS_UNSUPPORTED =
+    'The offline provider transport cannot carry file attachments. Switch to online mode to send images or documents.';
 
 // Canonical base form: trimmed and stripped of trailing slashes (the same
 // normalization api/offline.ts and api/provider.ts apply, so the derived routes
@@ -223,6 +237,10 @@ export function createProviderClient(baseUrl: string): ProviderClient {
         stream: async (request: ProviderStreamRequest): Promise<ProviderStreamResult> => {
             // An already-cancelled signal never reaches the network at all.
             if (request.signal?.aborted) return { content: '', aborted: true };
+            // The SSE route has no attachment part. Never pretend otherwise.
+            if (request.attachments !== undefined && request.attachments.length > 0) {
+                throw new Error(OFFLINE_ATTACHMENTS_UNSUPPORTED);
+            }
             requireBase();
 
             // The api client hands out ACCUMULATED snapshots; keeping the last
@@ -452,7 +470,12 @@ export function createHarnessProviderClient(options: HarnessProviderOptions = {}
             }
 
             try {
-                const receipt = await submitHarnessTask(sessionId, input, threadId);
+                const receipt = await submitHarnessTask(
+                    sessionId,
+                    input,
+                    threadId,
+                    request.attachments
+                );
 
                 turnId = receipt.turn_id;
                 threads.set(sessionId, receipt.thread_id);

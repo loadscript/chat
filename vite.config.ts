@@ -10,6 +10,7 @@
 import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { formatBuildStamp } from './src/build-label.ts';
 
 // Application version: read once from this package's package.json and injected
 // as the `__APP_VERSION__` define so the UI (src/version.ts) never carries a
@@ -20,6 +21,12 @@ import react from '@vitejs/plugin-react';
 // vite build, the dev server, and vitest.
 const APP_VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf-8')).version as string;
 
+// Build identity for the station bar: "Chat <MM.DD.HHMMSS>". Composed HERE,
+// once per build, because the label must name the artifact that was produced —
+// a clock read in the browser would show the visitor's time instead. See
+// src/build-label.ts for the format and why it is not computed in the UI.
+const BUILD_STAMP = formatBuildStamp(new Date());
+
 // The dev proxy target: the chat server this UI talks to
 // (`yarn workspace @underload/chat start`, default port 5181). Kept in sync
 // with DEFAULT_HOST/DEFAULT_PORT in @underload/chat's server config, and
@@ -29,11 +36,12 @@ const DEV_API_TARGET = process.env.HARNESS_DEV_TARGET ?? 'http://127.0.0.1:5181'
 
 export default defineConfig({
     plugins: [react()],
-    // Pin the package.json version into the bundle (see the APP_VERSION note
-    // above) — mirrors the define in vitest.config.ts so tests assert the same
-    // value the shipped UI renders.
+    // Pin the package.json version and the build stamp into the bundle (see the
+    // APP_VERSION / BUILD_STAMP notes above) — mirrors the defines in
+    // vitest.config.ts so tests assert the same values the shipped UI renders.
     define: {
-        __APP_VERSION__: JSON.stringify(APP_VERSION)
+        __APP_VERSION__: JSON.stringify(APP_VERSION),
+        __APP_BUILD_STAMP__: JSON.stringify(BUILD_STAMP)
     },
     // Relative assets keep the build servable from any path, including a host
     // that mounts the UI under a prefix.

@@ -31,6 +31,7 @@ import type { DashboardPlugin } from '@rightless/dashboards';
 import { isString } from '@presource/core';
 import {
     isConversationPending,
+    type ChatAttachment,
     type ChatMessage,
     type ConversationRecord
 } from '../../api/conversation';
@@ -48,6 +49,7 @@ import {
     CHAT_SESSION_SELECTED_EVENT,
     CHAT_STATUS_STATE,
     CHAT_STREAM_CANCELLED_EVENT,
+    CHAT_STREAMING_TURN_SENTINEL,
     CHAT_STREAM_COMPLETED_EVENT,
     CHAT_STREAM_DELTA_EVENT,
     CHAT_STREAM_STARTED_EVENT,
@@ -89,6 +91,14 @@ import {
     storeStoredModel,
     summaryFromRecord
 } from './core';
+import {
+    OFFLINE_ATTACHMENTS_MESSAGE,
+    draftAttachmentsForText,
+    duplicateAttachmentMarkerMessage,
+    hasAttachmentReads,
+    readyAttachmentPayload,
+    releaseDraftAttachmentPreviews
+} from '../attachments';
 import { describeChatOptions, type ChatConfig, type ChatPluginOptions } from './options';
 
 // A readable, actionable explanation for an unconfigured OFFLINE provider base,
@@ -375,7 +385,8 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
              * the example turns.
              */
             const buildHistory = (
-                text: string
+                text: string,
+                attachments: readonly ChatAttachment[] = []
             ): {
                 history: ChatMessage[];
                 systemPrefix: ChatMessage[];
@@ -401,10 +412,19 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                         : prompt
                             ? [{ role: 'system', content: prompt }]
                             : [];
+                // The outgoing user turn carries the attachment RECORDS beside its
+                // marker text. Offline never reaches here with any (the send flow
+                // rejects attachments first); online the harness reads them from the
+                // submit body, not from this history, but the object stays complete
+                // for any local consumer and for the persisted pair.
                 const history: ChatMessage[] = [
                     ...systemPrefix,
                     ...baseMessages,
-                    { role: 'user', content: text }
+                    {
+                        role: 'user',
+                        content: text,
+                        ...(attachments.length > 0 ? { attachments: [...attachments] } : {})
+                    }
                 ];
                 return { history, systemPrefix, baseMessages };
             };
@@ -419,6 +439,17 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                 inflight = null;
                 cells.pending.set(null);
                 cells.streaming.set('');
+                // The live row unmounts with those two clears, and no stream is
+                // running any more: its collapse sentinel goes with it. A normal
+                // completion has already folded the settled turn it produced; this
+                // covers stop, failure and any superseding settle.
+                cells.collapsedTurns.set((previous) =>
+                    previous.includes(CHAT_STREAMING_TURN_SENTINEL)
+                        ? Object.freeze(
+                              previous.filter((index) => index !== CHAT_STREAMING_TURN_SENTINEL)
+                          )
+                        : previous
+                );
                 activity.end('sending');
                 // The send no longer owns the watch, so the state-derived rule gets
                 // the last word: a row that is STILL 'pending' (a failed rollback
@@ -485,7 +516,8 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                 // the provider round-trip. See `haltVoiceSession` for why this is a call
                 // and not only the `chat.stream.started` event.
                 haltVoiceSession();
-                const text = cells.draft.get().trim();
+                const draftText = cells.draft.get();
+                const text = draftText.trim();
                 const chosenModel = cells.model.get();
                 // A blank draft or an unselected model never reaches the network, a
                 // second send cannot interleave into a running stream, and a prompt
@@ -495,11 +527,74 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                 if (!text || !chosenModel) return;
                 if (inflight !== null || activity.isBusy('saving')) return;
 
+                const mode: ChatMode = cells.mode.get() === 'offline' ? 'offline' : 'online';
+
+                // ——— R4: freeze the attachment half of the draft —————————————
+                // A read still in flight would submit a turn whose marker is in the
+                // text but whose bytes are not: refuse it. The composer already
+                // disables send; this is the programmatic-command guard.
+                const draftAttachments = cells.attachments.get();
+                if (hasAttachmentReads(draftAttachments)) {
+                    const message = 'Wait for the attachments to finish reading before sending.';
+                    if (alive) {
+                        cells.error.set(message);
+                        api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
+                    }
+                    return;
+                }
+                // A marker the user deleted by hand must not leave an orphan payload
+                // behind. Reconcile BEFORE building records, and tell the composer
+                // (the cell write removes the chip too).
+                //
+                // EXACTLY-ONCE RULE: a marker duplicated in the text cannot map to
+                // one record on the harness transport. Refuse the whole send with a
+                // local reason and leave the draft/chips untouched, so the user can
+                // remove the duplicate and press send again. Silently dropping the
+                // record here would submit text that looks attached but is not.
+                const reconciled = draftAttachmentsForText(draftText, draftAttachments);
+                if (reconciled.duplicates.length > 0) {
+                    const message = duplicateAttachmentMarkerMessage(reconciled.duplicates);
+                    if (alive) {
+                        cells.error.set(message);
+                        api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
+                    }
+                    return;
+                }
+                if (reconciled.removed.length > 0) {
+                    releaseDraftAttachmentPreviews(reconciled.removed);
+                    cells.attachments.set(Object.freeze(reconciled.kept));
+                }
+                const sentAttachments = reconciled.kept;
+                let attachmentRecords: ChatAttachment[];
+                try {
+                    // `readyAttachmentPayload` projects the EXACT seven wire fields;
+                    // preview URLs and every other UI-only member stay behind.
+                    attachmentRecords = readyAttachmentPayload(sentAttachments);
+                } catch (reason) {
+                    const message = readableFailure(reason);
+                    if (alive) {
+                        cells.error.set(message);
+                        api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
+                    }
+                    return;
+                }
+                // OFFLINE has no attachment channel. Reject BEFORE the draft/pending
+                // cells are cleared: nothing is sent, nothing is persisted, and the
+                // composer keeps both text and attachments for an online retry.
+                if (mode === 'offline' && attachmentRecords.length > 0) {
+                    if (alive) {
+                        cells.error.set(OFFLINE_ATTACHMENTS_MESSAGE);
+                        api.emit(CHAT_ERROR_EVENT, {
+                            message: OFFLINE_ATTACHMENTS_MESSAGE
+                        } satisfies NoticeEvent);
+                    }
+                    return;
+                }
+
                 // Snapshot BEFORE the first await: the namespace the writes land
                 // in, the surface the reply belongs to, and the staleness guard.
                 const guard = epoch.capture();
                 const startSessionId = cells.activeSessionId.get();
-                const mode: ChatMode = cells.mode.get() === 'offline' ? 'offline' : 'online';
                 const providerBase = cells.providerBase.get();
                 const store = namespaceStore(config, mode, providerBase);
                 const client = streamClientFor(mode, providerBase);
@@ -516,18 +611,49 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                     cancelled: false
                 };
 
-                const { history, systemPrefix, baseMessages } = buildHistory(text);
+                const { history, systemPrefix, baseMessages } = buildHistory(text, attachmentRecords);
 
                 activity.begin('sending');
                 cells.error.set('');
-                // Hand the composer text to the pending bubble, then clear the
-                // draft: the in-flight turn renders live, BEFORE persistence
+                // Hand the composer text + attachments to the pending bubble, then
+                // clear both: the in-flight turn renders live, BEFORE persistence
                 // (:3915-3918). `at` is the wall-clock submission instant the
-                // loading affordance reports.
-                const pendingTurn: ChatPendingTurn = Object.freeze({ text, at: Date.now() });
+                // loading affordance reports. Preview URLs stay ALIVE until the
+                // settle, because a failure/cancel may restore this exact snapshot.
+                const pendingTurn: ChatPendingTurn = Object.freeze({
+                    text,
+                    at: Date.now(),
+                    ...(attachmentRecords.length > 0
+                        ? { attachments: Object.freeze([...attachmentRecords]) }
+                        : {})
+                });
                 cells.pending.set(pendingTurn);
                 cells.streaming.set('');
                 cells.draft.set('');
+                cells.attachments.set(Object.freeze([]));
+
+                /**
+                 * Restore the sent composer snapshot after a failure/cancel — but
+                 * ONLY while the composer is still untouched. A draft or attachment
+                 * the user added while the reply was in flight is newer truth and
+                 * must never be overwritten by the stale attempt. When restoring is
+                 * not safe the snapshot's object URLs are released so they cannot
+                 * leak for the rest of the page's life.
+                 */
+                const restoreComposerSnapshot = (): void => {
+                    if (!alive || !epoch.surfaceCurrent(guard)) {
+                        releaseDraftAttachmentPreviews(sentAttachments);
+                        return;
+                    }
+                    const currentDraft = cells.draft.get();
+                    const currentAttachments = cells.attachments.get();
+                    if (currentDraft.length > 0 || currentAttachments.length > 0) {
+                        releaseDraftAttachmentPreviews(sentAttachments);
+                        return;
+                    }
+                    cells.draft.set(text);
+                    cells.attachments.set(Object.freeze([...sentAttachments]));
+                };
 
                 // ONLINE new chat: create the record BEFORE generating, marked
                 // 'pending', so the id exists (and is tracked) for the whole
@@ -597,6 +723,9 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                         // this request: the transport needs the id it submits into
                         // (created just above on a first send). OFFLINE ignores it.
                         sessionId: announcedId,
+                        // ONLINE-ONLY turn payload; empty is omitted so a text-only
+                        // request stays byte-identical to the pre-R4 shape.
+                        ...(attachmentRecords.length > 0 ? { attachments: attachmentRecords } : {}),
                         ...(controller ? { signal: controller.signal } : {}),
                         onDelta: (accumulated: string): void => {
                             if (!alive || !epoch.surfaceCurrent(guard)) return;
@@ -623,7 +752,11 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                                 text: result.content
                             };
                             api.emit(CHAT_STREAM_CANCELLED_EVENT, cancelled);
-                            cells.draft.set(text);
+                            restoreComposerSnapshot();
+                        } else {
+                            // Detached surface/namespace: the snapshot cannot be
+                            // restored anywhere, so its preview URLs are released.
+                            releaseDraftAttachmentPreviews(sentAttachments);
                         }
                         releaseBuffers(requestId);
                         return;
@@ -639,7 +772,13 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                         content: result.content,
                         model: chosenModel
                     };
-                    const userMessage: ChatMessage = { role: 'user', content: text };
+                    const userMessage: ChatMessage = {
+                        role: 'user',
+                        content: text,
+                        ...(attachmentRecords.length > 0
+                            ? { attachments: [...attachmentRecords] }
+                            : {})
+                    };
                     const usageInput = result.usage ? { usage: result.usage } : {};
 
                     let conversationId = startSessionId;
@@ -720,7 +859,25 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                     if (alive && epoch.surfaceCurrent(guard)) {
                         const messages: readonly ChatMessage[] = Object.freeze([...settled.messages]);
                         cells.transcript.set(messages);
-                        cells.collapsedTurns.set(defaultCollapsedIndices(messages));
+                        // The default fold keeps every turn but the newest assistant
+                        // reply folded. A reply the operator folded WHILE it streamed
+                        // keeps that fold now that it is a real row: the live row's
+                        // sentinel is translated to the settled assistant index, and
+                        // `releaseBuffers` drops the sentinel afterwards.
+                        const settledFold = defaultCollapsedIndices(messages);
+                        const newestIndex = messages.length - 1;
+                        const streamWasFolded = cells.collapsedTurns
+                            .get()
+                            .includes(CHAT_STREAMING_TURN_SENTINEL);
+                        cells.collapsedTurns.set(
+                            streamWasFolded && messages[newestIndex]?.role === 'assistant'
+                                ? Object.freeze(
+                                      [...new Set([...settledFold, newestIndex])].sort(
+                                          (left, right) => left - right
+                                      )
+                                  )
+                                : settledFold
+                        );
                         cells.usage.set(settled.usage ?? null);
                         // The draft prompt is now persisted (or was never needed):
                         // clear it and its editor, returning the system turn to the
@@ -743,6 +900,10 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                     }
 
                     releaseBuffers(requestId);
+                    // The turn is committed: the draft snapshot's object URLs have
+                    // no reader anywhere (the composer was cleared, history renders
+                    // recorded bytes via data URLs), so release them now.
+                    releaseDraftAttachmentPreviews(sentAttachments);
                     const completed: StreamCompletedEvent = {
                         sessionId: announcedId,
                         requestId,
@@ -771,10 +932,22 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                         cells.error.set(message);
                         const failure: NoticeEvent = { message };
                         api.emit(CHAT_ERROR_EVENT, failure);
-                        // Restore the draft so a failed stream can be retried
-                        // without retyping â€” only on the surface that sent it: a
-                        // navigated-away chat owns its own composer.
-                        if (epoch.surfaceCurrent(guard)) cells.draft.set(text);
+                        // Restore the draft + attachments so a failed stream can be
+                        // retried without re-attaching — only on the surface that
+                        // sent it, and only while that composer is still untouched
+                        // (see `restoreComposerSnapshot`). Detached settle paths
+                        // release the snapshot's preview URLs instead.
+                        if (epoch.surfaceCurrent(guard)) restoreComposerSnapshot();
+                        else releaseDraftAttachmentPreviews(sentAttachments);
+                    } else {
+                        // The namespace switched (or the dashboard was disposed)
+                        // while the request ran: the composer cell that was cleared
+                        // at send time belongs to the OTHER namespace now and must
+                        // not receive this snapshot. Nothing can reach these object
+                        // URLs any more, so release them HERE — the pre-fix path only
+                        // released inside `senderStillCurrent`, leaking every preview
+                        // of a request that failed after a mode switch.
+                        releaseDraftAttachmentPreviews(sentAttachments);
                     }
                     releaseBuffers(requestId);
                 }
@@ -973,5 +1146,5 @@ export const sourcePlugin: DashboardPlugin = createSourcePlugin();
 // writes are exactly the ones the composer and the status chip read.
 export type SendWrittenCells = Pick<
     ChatCells,
-    'status' | 'error' | 'draft' | 'pending' | 'streaming' | 'transcript'
+    'status' | 'error' | 'draft' | 'attachments' | 'pending' | 'streaming' | 'transcript'
 >;

@@ -50,7 +50,7 @@ import {
     type DashboardTheme,
     type PanelValue
 } from './contract';
-import { APP_VERSION } from '../version';
+import { BUILD_STAMP, UI_LABEL } from '../version';
 import { createChatDashboard } from './composition';
 import { ChatAssistantApp } from './ChatAssistantApp';
 import { WorkstationShell } from './WorkstationShell';
@@ -267,25 +267,25 @@ describe('WorkstationShell', () => {
         expect(screen.getByTestId('region-sidebar').querySelector('[data-testid="sidebar"]')).not.toBeNull();
         expect(screen.getByTestId('region-stage').querySelector('[data-testid="stage"]')).not.toBeNull();
         expect(screen.getByTestId('region-aside').querySelector('[data-testid="aside-panel"]')).not.toBeNull();
-        // R1: the bar's ONE text is the versioned title — no tagline, no notice and no
-        // second copy of the version in a chip, so the bar's whole text content is the
-        // title itself.
-        expect(screen.getByTestId('station-bar').textContent).toBe(`Chat v${APP_VERSION}`);
+        // R1: the bar's ONE text is the build-stamped title — no tagline, no notice and
+        // no second copy of the identity in a chip, so the bar's whole text content is
+        // the title itself.
+        expect(screen.getByTestId('station-bar').textContent).toBe(UI_LABEL);
 
         instance.dispose();
     });
 
-    it('says the version once, in the title, and offers no skin control (R1, R2)', () => {
+    it('says the build identity once, in the title, and offers no skin control (R1, R2)', () => {
         const instance = createChatDashboard();
         const { container } = render(<WorkstationShell instance={instance} />);
 
         // The title is one <h1> with one text node — the two-span wordmark/compact pair
         // (and the CSS that picked between them) is gone, so no layout shows a second
-        // version string.
+        // identity string.
         const title = screen.getByTestId('station-title');
         expect(title.tagName).toBe('H1');
         expect(title.className).toBe('station__brand');
-        expect(title.textContent).toBe(`Chat v${APP_VERSION}`);
+        expect(title.textContent).toBe(UI_LABEL);
         expect(title.childNodes).toHaveLength(1);
 
         // The removed chrome is absent by testid AND by class, at both layouts (CSS is
@@ -302,8 +302,8 @@ describe('WorkstationShell', () => {
         // The unused brand fields stay PUBLISHED (BrandSpec is a contract) while the bar
         // renders only `compact`, so a host can still read the wordmark.
         const brand = instance.service<BrandSpec>(LAYOUT_BRAND_SERVICE);
-        expect(brand.compact).toBe(`Chat v${APP_VERSION}`);
-        expect(brand.chip).toBe(`v${APP_VERSION}`);
+        expect(brand.compact).toBe(UI_LABEL);
+        expect(brand.chip).toBe(BUILD_STAMP);
         expect(brand.name).toBe('Chat Assistant');
 
         instance.dispose();

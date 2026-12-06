@@ -208,10 +208,10 @@ describe('the skin agrees with the viewport seam', () => {
 
         // THE BAR: one line, an ellipsised title, and the room for the two fixed
         // corner controls. `nowrap` is the single-line guarantee. T3 left the phone bar
-        // TWO children — the versioned title and the configuration button — so the chip
-        // row is the only child still hidden below the seam, and the title's truncation
-        // now lives on `.station__brand` itself (the name/compact span pair, and the
-        // display:none rules that used to choose between them, are gone).
+        // TWO children — the build-stamped title and the configuration button — so the
+        // chip row is the only child still hidden below the seam, and the title's
+        // truncation now lives on `.station__brand` itself (the name/compact span pair,
+        // and the display:none rules that used to choose between them, are gone).
         expect(rules['.station__bar']).toContain('flex-wrap: nowrap');
         expect(rules['.station__bar']).toContain('min-height: var(--mobile-bar)');
         expect(rules['.station__bar']).toContain('env(safe-area-inset-top');

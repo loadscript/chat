@@ -10,7 +10,7 @@
 //
 // Everything on screen comes out of the composed instance:
 //
-//   bar title          <- `layout.brand` service (ONE versioned title, `compact`)
+//   bar title          <- `layout.brand` service (ONE build-stamped title, `compact`)
 //   columns            <- `layout.regions` service (order + accessible labels)
 //   column content     <- the region slot contributions (see pickRegionOwner)
 //   bar chips          <- STATUS_SLOT contributions (nothing registers one today)
@@ -190,7 +190,7 @@ function ShellFrame() {
         >
             <header className="station__bar" data-testid="station-bar">
                 {/* THE ONE TITLE, at every width: `layout.brand.compact` is
-                    "Chat v<X.X.X>", built from the package.json version via
+                    "Chat <MM.DD.HHMMSS>", built from the build clock via
                     src/version.ts, so the bar needs no separate version chip and no
                     tagline. It is a bare <h1> with a text node — styles/base.css
                     truncates it on a phone (`.station__brand` is the
@@ -204,8 +204,8 @@ function ShellFrame() {
 
                 {/* STATUS_SLOT contributions, i.e. live chips. The row renders only
                     when something registered: the accent-bordered brand chip that used
-                    to guarantee a row of its own is gone with the version, and an empty
-                    labelled group would be announced as an empty region. */}
+                    to guarantee a row of its own is gone with the build identity, and
+                    an empty labelled group would be announced as an empty region. */}
                 {statuses.length === 0 ? null : (
                     <div className="station__chips" role="group" aria-label="Station signal">
                         {statuses.map((contribution) => {

@@ -13,6 +13,7 @@ import { render, screen } from '@testing-library/react';
 import type { ComponentType } from 'react';
 import { describe, expect, it } from 'vitest';
 import {
+    CheckIcon,
     ChevronDownIcon,
     ChevronRightIcon,
     ChevronUpIcon,
@@ -46,6 +47,10 @@ const family: ReadonlyArray<readonly [string, ComponentType<{ size?: number }>, 
         CopyIcon,
         `<rect x="9" y="9" width="13" height="13" rx="2" ${S}></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" ${S}></path>`
     ],
+    // The copy controls' success tick (R3): one angled check stroke on the same
+    // 24-grid, re-exported from the shared icon package for the message and
+    // system-prompt buttons.
+    ['check', CheckIcon, `<path d="M4 12 L10 18 L20 6" ${S}></path>`],
     // data-icon machine names follow the SHARED registry keys (camelCase) —
     // the former local family used kebab-case ('chevron-right'); the
     // re-export keeps registry name and data-icon hook in one vocabulary

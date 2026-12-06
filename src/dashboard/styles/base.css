@@ -60,12 +60,12 @@
 }
 
 .station__brand {
-    /* THE title, at every width ("Chat v<X.X.X>", `layout.brand.compact`). It is the
-       bar's only text, so it claims the free space (`flex: 1 1 auto` + the auto-margin
-       rule below no longer has to push anything) and truncates instead of wrapping
-       when the viewport is too narrow for it — which is the phone bar's one-line
-       guarantee. `text-transform` stays NONE: the title is a version string, and
-       uppercasing "v1.0.2" into "V1.0.2" would misstate it. */
+    /* THE title, at every width ("Chat <MM.DD.HHMMSS>", `layout.brand.compact`). It
+       is the bar's only text, so it claims the free space (`flex: 1 1 auto` + the
+       auto-margin rule below no longer has to push anything) and truncates instead of
+       wrapping when the viewport is too narrow for it — which is the phone bar's
+       one-line guarantee. `text-transform` stays NONE: the title is branded copy
+       ("Chat"), and uppercasing it would misstate the product name. */
     flex: 1 1 auto;
     min-width: 0;
     margin: 0;

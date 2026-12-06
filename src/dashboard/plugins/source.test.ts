@@ -37,6 +37,7 @@ import {
     CHAT_SESSIONS_STATE,
     CHAT_STATUS_STATE,
     CHAT_STREAMING_STATE,
+    CHAT_STREAMING_TURN_SENTINEL,
     CHAT_STREAM_CANCELLED_EVENT,
     CHAT_STREAM_COMPLETED_EVENT,
     CHAT_STREAM_DELTA_EVENT,
@@ -912,6 +913,46 @@ describe('chat source — the send pipeline', () => {
         expect(double.calls()).toEqual([]);
         expect(cells.draft.get()).toBe('Hello there');
         expect(cells.status.get()).toBe('idle');
+    });
+
+    it('folds a reply mid-stream and keeps the settled assistant turn folded', async () => {
+        // Collapse carries no restriction during generation: the operator folds the
+        // live row through the same command a persisted turn uses, and the intent
+        // survives the settle (the sentinel is translated to the assistant index).
+        seedSettings('offline', TEST_PROVIDER_URL);
+        const transport = installHarness({
+            records: [],
+            passthrough: [catalogRoute(), pacedCompletionRoute(['One', 'Two'])]
+        });
+        double = transport;
+        instance = createTestChat({ pollIntervalMs: 5_000 });
+        const cells = instance.service<ChatCells>(CHAT_CELLS_SERVICE);
+        await vi.waitFor(() => {
+            expect(cells.model.get()).toBe('alpha/flash');
+        });
+
+        cells.draft.set('Hello there');
+        const send = instance.execute<void, Promise<void>>(CHAT_MESSAGE_SEND_COMMAND);
+        await vi.waitFor(
+            () => {
+                expect(cells.streaming.get()).toBe('One');
+            },
+            { interval: 1, timeout: 5_000 }
+        );
+
+        // The surface writes the sentinel while the response is still arriving.
+        cells.collapsedTurns.set([CHAT_STREAMING_TURN_SENTINEL]);
+        await send;
+
+        expect(cells.transcript.get()).toEqual([
+            { role: 'user', content: 'Hello there' },
+            { role: 'assistant', content: 'OneTwo', model: 'alpha/flash' }
+        ]);
+        // The default fold takes the user turn (index 0), and the newest assistant
+        // turn (index 1) is folded on top of it; the live sentinel is gone with the
+        // row it addressed.
+        expect(cells.collapsedTurns.get()).toEqual([0, 1]);
+        expect(cells.collapsedTurns.get()).not.toContain(CHAT_STREAMING_TURN_SENTINEL);
     });
 });
 

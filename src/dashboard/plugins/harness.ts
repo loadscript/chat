@@ -39,6 +39,7 @@ import { vi } from 'vitest';
 import { createChatDashboard, type ChatDashboardOptions } from '../composition';
 import type { Dashboard } from '@rightless/dashboards';
 import type { StreamSocket } from '../../api/harness-stream';
+import type { ChatAttachment } from '../../api/conversation';
 
 // ——— origins every test points the composition at ———————————————————————————————
 
@@ -64,7 +65,18 @@ const EPOCH_MS = Date.parse('2026-11-07T00:00:00.000Z');
 // The record fixture: the shape a test seeds, in the UI's own vocabulary
 // ---------------------------------------------------------------------------
 
-export type SeedMessage = { role: 'system' | 'user' | 'assistant'; content: string; model?: string };
+/**
+ * One transcript row in the double's table. `attachments` is the harness's own
+ * user-message channel (R4): the double stores and replays it verbatim, exactly
+ * like the real server, so a send/edit round-trip cannot hide attachment loss
+ * between the request and the canonical record.
+ */
+export type SeedMessage = {
+    role: 'system' | 'user' | 'assistant';
+    content: string;
+    model?: string;
+    attachments?: ChatAttachment[];
+};
 
 export type SeedRecord = {
     conversationId: string;
@@ -828,12 +840,26 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                     if (action === 'transcript/messages') {
                         return jsonResponse(
                             200,
-                            pageOf(session.messages.map(({ role, content }) => ({ role, content })), {
-                                thread_id: threadId,
-                                agent: 'instruct',
-                                transcript_state: 'ok',
-                                total: session.messages.length
-                            })
+                            pageOf(
+                                // ATTACHMENTS ROUND-TRIP: the transcript document's
+                                // user rows carry them, so the canonical read after a
+                                // send or history rewrite exercises the same hydration
+                                // path the real server does (api/harness.ts
+                                // messagesFromTranscript).
+                                session.messages.map(({ role, content, attachments }) => ({
+                                    role,
+                                    content,
+                                    ...(attachments === undefined || attachments.length === 0
+                                        ? {}
+                                        : { attachments })
+                                })),
+                                {
+                                    thread_id: threadId,
+                                    agent: 'instruct',
+                                    transcript_state: 'ok',
+                                    total: session.messages.length
+                                }
+                            )
                         );
                     }
 
@@ -845,7 +871,14 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                         const body = respond(init);
                         const messages = Array.isArray(body.messages) ? (body.messages as SeedMessage[]) : [];
 
-                        session.messages = messages.map((message) => ({ role: message.role, content: message.content }));
+                        session.messages = messages.map((message) => ({
+                            role: message.role,
+                            content: message.content,
+                            ...(message.attachments === undefined ||
+                            message.attachments.length === 0
+                                ? {}
+                                : { attachments: message.attachments })
+                        }));
                         session.revision += 1;
 
                         const receipt = jsonResponse(200, {
@@ -1041,6 +1074,13 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                 if (suffix === 'tasks' && method === 'POST') {
                     const body = respond(init);
                     const input = String(body.input ?? '');
+                    // R4: the submit body's attachments are COMMITTED onto the
+                    // user message by the real server. The double must do the same
+                    // or the canonical read after the run silently drops the bytes
+                    // and hides a transport/record loss between request and history.
+                    const attachments = Array.isArray(body.attachments)
+                        ? (body.attachments as ChatAttachment[])
+                        : [];
 
                     turnCounter += 1;
                     const turnId = `turn-${turnCounter}`;
@@ -1048,7 +1088,15 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                     // The run commits BOTH sides of the exchange server-side, which
                     // is the semantic the store's `append` (a canonical re-read)
                     // depends on.
-                    session.messages = [...session.messages, { role: 'user', content: input }, { role: 'assistant', content: reply }];
+                    session.messages = [
+                        ...session.messages,
+                        {
+                            role: 'user',
+                            content: input,
+                            ...(attachments.length === 0 ? {} : { attachments })
+                        },
+                        { role: 'assistant', content: reply }
+                    ];
                     // A completed turn moves the ROW count too: the sidebar row the
                     // send flow merges is the projection of this field.
                     session.turn_count = session.messages.filter((message) => message.role !== 'system').length;
@@ -1270,10 +1318,13 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                 model: session.model,
                 status: session.status,
                 messageCount: session.messages.length,
-                messages: session.messages.map(({ role, content, model }) => ({
+                messages: session.messages.map(({ role, content, model, attachments }) => ({
                     role,
                     content,
-                    ...(model === undefined ? {} : { model })
+                    ...(model === undefined ? {} : { model }),
+                    ...(attachments === undefined || attachments.length === 0
+                        ? {}
+                        : { attachments })
                 })),
                 createdAt: new Date(session.created_ms).toISOString(),
                 updatedAt: new Date(session.updated_ms).toISOString(),

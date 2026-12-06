@@ -49,6 +49,8 @@ export { ChatStage, isExplicitFollowSignal, jumpEdgeTarget, shouldPinBottom } fr
 export type { FollowSnapshot, JumpEdgeInput } from './ChatStage';
 export { TranscriptStream } from './TranscriptStream';
 export type { TranscriptStreamProps } from './TranscriptStream';
+export { ChatAttachmentChips } from './ChatAttachmentChips';
+export type { ChatAttachmentChip, ChatAttachmentChipsProps } from './ChatAttachmentChips';
 export { MessageTurn, controlsShouldFloat, nextRole, useStickyStrip } from './MessageTurn';
 export type { MessageTurnProps } from './MessageTurn';
 export { InlineEdit, caretOffsetFromPoint, placeCaretAtOffset, readEditableText } from './InlineEdit';

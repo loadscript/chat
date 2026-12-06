@@ -52,6 +52,7 @@
         "@presource/core": "*",
         "@rightless/icons": "*",
         "@rightless/dashboards": "*",
+        "marked": "^18.0.12",
         "react": "^18.2.0",
         "react-dom": "^18.2.0"
     },

@@ -211,6 +211,11 @@
 
 .station .msg__label {
     display: inline-flex;
+    /* Never a shrink victim: a collapsed row's preview claims the free space, and
+       a shrunken label folded its role text into a vertical stack of letters
+       ("SYSTEM" painted as SY/ST/EM) instead of staying the attribution line it
+       is. */
+    flex: 0 0 auto;
     align-items: center;
     gap: 4px;
     max-width: 100%;
@@ -232,7 +237,10 @@
     font-weight: 700;
     letter-spacing: 0.12em;
     text-transform: uppercase;
-    overflow-wrap: anywhere;
+    /* The attribution is one line by contract: "SYSTEM", "USER" and a model label
+       such as "DS4FREE (VULTR)" are single tokens to the reader, never a stack of
+       wrapped letters. */
+    white-space: nowrap;
     text-align: left;
 }
 
@@ -247,8 +255,11 @@
 .station .msg__preview {
     /* ONE line with the label: it takes the rest of the header row rather than the
        whole row, and `min-width: 0` is what lets it shrink below its own text width
-       so the ellipsis can do its job. */
-    flex: 1 1 auto;
+       so the ellipsis can do its job. A ZERO basis is what hands it exactly the
+       leftover space: with an auto basis its content width would outweigh the
+       label's when the flex line shrinks, squeezing the attribution (see
+       `.msg__label`'s `flex: 0 0 auto`). */
+    flex: 1 1 0;
     min-width: 0;
     padding: 0;
     border: 0;
@@ -346,6 +357,22 @@
     color: var(--accent);
 }
 
+/* Copy controls hold their success tick with `data-copied='true'`, driven by
+   components/useCopyFeedback.ts (1000 ms, shared by message + system prompt).
+   The accent edge is the same one hover paints, so the tick reads as confirmation
+   rather than a new button state. */
+.station .msg__ghost[data-copied='true'] {
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
+/* Keyboard focus is explicit: a ghost control has a transparent border by default,
+   and the UA outline alone is easy to lose against the raised/bubble surfaces. */
+.station .msg__ghost:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
 .station .msg__ghost--danger:hover:not(:disabled) {
     border-color: var(--danger);
     color: var(--danger);
@@ -415,3 +442,131 @@
 /* Reduced motion is already zeroed by tokens.css's `data-motion='reduced'` and
    the prefers-reduced-motion block, which both target `.station *` — so the dot
    animation needs no rule of its own here. */
+
+/* ——— Attachment chips (R4, shared with the composer) —————————————————————
+ * The SAME `.attachment-chip` vocabulary is emitted by
+ * components/ChatAttachmentChips.tsx for staged, pending and recorded turns.
+ * Chip text (kind/marker/name) is always a text node; `img` is only ever a safe
+ * raster thumbnail (object URL while editing, data URL once recorded).
+ *
+ * A chip strip is a list, not prose: it sits BELOW the bubble so clicking it can
+ * neither start the message editor nor disturb text selection. The pending row
+ * and a recorded user row share the layout; the composer strip only changes its
+ * container wrapper (styles/composer.css).
+ */
+.station .attachments {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    margin: 2px 0 0;
+    padding: 0;
+    list-style: none;
+}
+
+.station .msg--user .attachments {
+    justify-content: flex-end;
+}
+
+.station .attachment-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    min-width: 0;
+    padding: 3px 7px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--surface) 80%, transparent);
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.4;
+}
+
+.station .attachment-chip[data-state='reading'] {
+    border-style: dashed;
+    opacity: 0.8;
+}
+
+.station .attachment-chip__thumb {
+    width: 20px;
+    height: 20px;
+    flex: 0 0 auto;
+    border-radius: 4px;
+    object-fit: cover;
+}
+
+.station .attachment-chip__badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 20px;
+    height: 20px;
+    padding: 0 3px;
+    border-radius: 4px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+
+.station .attachment-chip__text {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 5px;
+    min-width: 0;
+}
+
+.station .attachment-chip__kind {
+    color: var(--accent);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+}
+
+.station .attachment-chip__marker {
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.station .attachment-chip__name {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    color: var(--text);
+}
+
+.station .attachment-chip__state {
+    color: var(--muted);
+    font-style: italic;
+}
+
+.station .attachment-chip__remove {
+    margin: 0;
+    padding: 0 2px;
+    border: 0;
+    background: none;
+    color: var(--muted);
+    font: inherit;
+    font-size: 10px;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    cursor: pointer;
+}
+
+.station .attachment-chip__remove:hover:not(:disabled) {
+    color: var(--danger);
+}
+
+.station .attachment-chip__remove:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+}
+
+.station .attachment-chip__remove:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+    border-radius: var(--radius-sm);
+}

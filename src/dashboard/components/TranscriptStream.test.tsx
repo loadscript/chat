@@ -6,19 +6,23 @@
 // dots until the FIRST token), and the empty state. Every expectation is an exact
 // value.
 import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
     CHAT_EDITING_INDEX_STATE,
+    CHAT_MESSAGE_COPY_COMMAND,
     CHAT_STREAMING_STATE,
+    CHAT_STREAMING_TURN_SENTINEL,
     CHAT_SYSTEM_BEGIN_COMMAND,
     CHAT_TURNS_STATE,
     type ChatTurn
 } from '../contract';
+import { COPY_FEEDBACK_MS } from '../copy';
 import { TranscriptStream } from './TranscriptStream';
 import { makeTurn, renderWithHarness } from './test-harness';
 
 afterEach(() => {
     cleanup();
+    vi.useRealTimers();
 });
 
 const CATALOG = ['vultr/coder', 'modal/glm-5.3-flash'];
@@ -58,6 +62,56 @@ describe('empty state', () => {
         expect(screen.getByTestId('system-prompt-value').textContent).toBe('Be terse.');
         expect(screen.getByTestId('system-prompt-value').getAttribute('data-empty')).toBe('false');
         expect(screen.getByTestId('copy-system-prompt')).not.toBeNull();
+    });
+
+    it('copies the draft through the -1 sentinel and ticks only on success (R3)', async () => {
+        vi.useFakeTimers();
+        const view = renderWithHarness(<TranscriptStream />, {
+            ...providerSeed,
+            systemDraft: 'Be terse.'
+        });
+        const button = screen.getByTestId('copy-system-prompt');
+
+        fireEvent.click(button);
+        await act(async () => {
+            await Promise.resolve();
+        });
+
+        // The draft is the system-prompt DRAFT turn at the command's -1 sentinel,
+        // and the tick comes from the command's truthful `true`.
+        expect(view.callsOf(CHAT_MESSAGE_COPY_COMMAND)).toEqual([-1]);
+        expect(button.dataset.copied).toBe('true');
+        expect(button.getAttribute('aria-label')).toBe('Copied');
+        expect(button.querySelector('svg[data-icon="check"]')).not.toBeNull();
+
+        act(() => {
+            vi.advanceTimersByTime(COPY_FEEDBACK_MS - 1);
+        });
+        expect(button.dataset.copied).toBe('true');
+
+        act(() => {
+            vi.advanceTimersByTime(1);
+        });
+        expect(button.dataset.copied).toBe('false');
+        expect(button.getAttribute('aria-label')).toBe('Copy system prompt');
+    });
+
+    it('stays on the copy glyph when the draft copy reports failure', async () => {
+        const view = renderWithHarness(<TranscriptStream />, {
+            ...providerSeed,
+            systemDraft: 'Be terse.',
+            copyResult: false
+        });
+        const button = screen.getByTestId('copy-system-prompt');
+
+        fireEvent.click(button);
+        await act(async () => {
+            await Promise.resolve();
+        });
+
+        expect(view.callsOf(CHAT_MESSAGE_COPY_COMMAND)).toEqual([-1]);
+        expect(button.dataset.copied).toBe('false');
+        expect(button.getAttribute('aria-label')).toBe('Copy system prompt');
     });
 
     it('yields the draft row to a persisted leading system turn', () => {
@@ -188,6 +242,36 @@ describe('in-flight turns', () => {
     it('attributes the streaming row with the producing model', async () => {
         renderWithHarness(<TranscriptStream />, { ...providerSeed, status: 'sending', streaming: '' });
         await waitFor(() => expect(screen.getByTestId('streaming-message-model').textContent).toBe('coder (vultr)'));
+    });
+
+    it('offers collapse WHILE the reply is still arriving', () => {
+        // No generation-time restriction: the streaming row's label is a real
+        // toggle, addressed by the live sentinel because the turn has no index yet.
+        const view = renderWithHarness(<TranscriptStream />, {
+            ...providerSeed,
+            status: 'streaming',
+            streaming: 'partial answer'
+        });
+        const toggle = screen.getByTestId('collapse-streaming-message');
+        expect(toggle.getAttribute('aria-expanded')).toBe('true');
+        fireEvent.click(toggle);
+        expect(view.callsOf('chat.turn.toggle')).toEqual([CHAT_STREAMING_TURN_SENTINEL]);
+    });
+
+    it('folds the live reply to its label plus a one-line preview', () => {
+        const view = renderWithHarness(<TranscriptStream />, {
+            ...providerSeed,
+            status: 'streaming',
+            streaming: 'first line\nsecond line',
+            collapsedTurns: [CHAT_STREAMING_TURN_SENTINEL]
+        });
+        expect(screen.queryByTestId('streaming-message')).toBeNull();
+        expect(screen.queryByTestId('streaming-loading')).toBeNull();
+        expect(screen.getByTestId('streaming-message-preview').textContent).toBe('first line');
+        expect(screen.getByTestId('collapse-streaming-message').getAttribute('aria-expanded')).toBe('false');
+        // The preview expands it again, exactly like a settled folded turn.
+        fireEvent.click(screen.getByTestId('streaming-message-preview'));
+        expect(view.callsOf('chat.turn.toggle')).toEqual([CHAT_STREAMING_TURN_SENTINEL]);
     });
 
     it('renders neither pending nor streaming row when nothing is in flight', () => {

@@ -51,20 +51,49 @@
 // on the field — which it does — and to let the resulting focus event arm the
 // send arrow through the form's onFocus below.
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ChangeEvent, FocusEvent, FormEvent, KeyboardEvent } from 'react';
+import type {
+    ChangeEvent,
+    ClipboardEvent,
+    DragEvent,
+    FocusEvent,
+    FormEvent,
+    KeyboardEvent
+} from 'react';
 import {
     CHAT_ASIDE_OPEN_STATE,
+    CHAT_ATTACHMENTS_STATE,
     CHAT_DRAFT_SET_COMMAND,
     CHAT_DRAFT_STATE,
     CHAT_MESSAGE_CANCEL_COMMAND,
     CHAT_MESSAGE_SEND_COMMAND,
+    CHAT_MODE_STATE,
     CHAT_STATUS_STATE,
     CHAT_USAGE_STATE,
+    type ChatDraftAttachment,
+    type ChatMode,
     type ChatStatus,
     type ChatUsage
 } from '../contract';
 import { useDashboardValue } from '../state-hooks';
 import { useWorkbench } from '../workbench';
+import { ChatAttachmentChips } from './ChatAttachmentChips';
+import {
+    OFFLINE_ATTACHMENTS_MESSAGE,
+    attachmentErrorMessage,
+    clipboardFilesOf,
+    createAttachmentCounters,
+    draftAttachmentsForText,
+    duplicateAttachmentMarkerMessage,
+    finishDraftAttachmentRead,
+    hasAttachmentReads,
+    planDraftAttachmentBatch,
+    readDraftAttachmentFile,
+    releaseAttachmentPreview,
+    releaseDraftAttachmentPreviews,
+    removeDraftAttachment,
+    removeDraftAttachmentMarker,
+    type AttachmentCounters
+} from '../attachments';
 import { ModelPicker } from './ModelPicker';
 import { VoiceButton } from './VoiceButton';
 // The md gate (900px) is owned by the chat core's viewport seam, so the composer's
@@ -85,6 +114,38 @@ const MAX_ROWS = 8;
 // Fallback line box (px) when the environment reports no usable line-height
 // (jsdom's empty computed style). 14px text at the skin's 1.5 line-height.
 const FALLBACK_LINE_HEIGHT = 22.4;
+
+/** Stable empty list: `useSyncExternalStore` compares snapshots by reference. */
+const NO_ATTACHMENTS: readonly ChatDraftAttachment[] = Object.freeze([]);
+
+/**
+ * Where a file gesture inserts its markers. The live selection is used when the
+ * field has one; a field that is NOT focused and reports `0/0` falls back to the
+ * draft end (a drop onto the box must not silently prepend markers to text the
+ * user was not editing). Any other value is the browser's own stored caret.
+ */
+export const composerAttachmentSelection = (
+    field: HTMLTextAreaElement | null,
+    draft: string
+): { start: number; end: number } => {
+    if (field === null) return { start: draft.length, end: draft.length };
+
+    const rawStart = Number.isFinite(field.selectionStart) ? field.selectionStart : draft.length;
+    const rawEnd = Number.isFinite(field.selectionEnd) ? field.selectionEnd : rawStart;
+    const inactiveAtZero =
+        rawStart === 0 &&
+        rawEnd === 0 &&
+        draft.length > 0 &&
+        typeof document !== 'undefined' &&
+        document.activeElement !== field;
+
+    if (inactiveAtZero) return { start: draft.length, end: draft.length };
+
+    const start = Math.min(Math.max(rawStart, 0), draft.length);
+    const end = Math.min(Math.max(rawEnd, start), draft.length);
+
+    return { start, end };
+};
 
 /**
  * The field's inner scroll position, captured BEFORE the transient `height: 'auto'`
@@ -172,6 +233,11 @@ export const resizeComposerField = (element: HTMLTextAreaElement): void => {
 export function ComposerDeck() {
     const instance = useWorkbench();
     const draft = useDashboardValue<string>(CHAT_DRAFT_STATE);
+    // R4: the staged files. `data === undefined` means the FileReader is still
+    // encoding that entry, which gates Send (see `canSend`).
+    const attachments =
+        useDashboardValue<readonly ChatDraftAttachment[]>(CHAT_ATTACHMENTS_STATE) ?? NO_ATTACHMENTS;
+    const mode = useDashboardValue<ChatMode>(CHAT_MODE_STATE);
     const status = useDashboardValue<ChatStatus>(CHAT_STATUS_STATE);
     const usage = useDashboardValue<ChatUsage | null>(CHAT_USAGE_STATE);
     // The counter's second job (see the header note): the flag the inspector column
@@ -188,18 +254,151 @@ export function ComposerDeck() {
     // entirely, because clicking the arrow blurs the input first and would
     // otherwise unmount the button before its click lands.
     const [focused, setFocused] = useState(false);
+    // Composer-local attachment rejection/read-failure copy. Deliberately NOT the
+    // global `chat.error` banner: a rejected file never leaves the composer, and an
+    // inline `role="alert"` keeps the message beside the control that failed.
+    const [attachmentError, setAttachmentError] = useState('');
+    // The exact copy the LAST text edit installed for a duplicated marker. A later
+    // edit clears ONLY that message (correcting the duplicate also clears it),
+    // while a read failure another file reported in the meantime survives — the
+    // error lifecycle must not depend on async completion order.
+    const markerErrorRef = useRef('');
+    // Marker counters/ids live for the composer's lifetime. They only increase, so
+    // deleting `[Image 1]` never renumbers `[Image 2]`.
+    const countersRef = useRef<AttachmentCounters>(createAttachmentCounters());
+    const sequenceRef = useRef(0);
+    // Caret to restore after a marker insertion; consumed by the `[draft]` effect.
+    const caretRef = useRef<number | null>(null);
+    // Object URLs this mounted composer OWNS: every preview it created, plus any
+    // preview a restored/remounted draft already references (adopted below). A
+    // URL absent from the live cell has been handed to the send snapshot, whose
+    // owner releases it; unmount therefore never revokes it here.
+    const ownedPreviewsRef = useRef<Set<string>>(new Set());
+    // False once this component unmounts. It gates React state writes ONLY: the
+    // FileReader completion still settles the global draft cell (finding 5), and
+    // a write to a DETACHED dashboard is caught at the cell seam.
+    const mountedRef = useRef(true);
 
     const sending = status === 'sending';
-    const canSend = draft.trim().length > 0;
+    const reading = hasAttachmentReads(attachments);
+    // A duplicated marker is a local, correctable draft problem: the harness
+    // transport maps marker -> bytes one-to-one, so NO send may leave while one
+    // exists. The error below is set by the text edit that created it.
+    const duplicateMarkers = draftAttachmentsForText(draft, attachments).duplicates.length > 0;
+    // Marker insertion already makes an attachment-only draft non-empty, so the
+    // text rule stays the same; a pending read or a duplicated marker additionally
+    // blocks the send.
+    const canSend = draft.trim().length > 0 && !reading && !duplicateMarkers;
+    const sendLabel = reading ? 'Send message (attachments are still reading)' : 'Send message';
 
-    // ——— effects ——————————————————————————————————————————————————————————
+    // ——— effects ————————————————————————————————————————————————————————
     // Keep the editor in sync with programmatic writes (a send clears the draft,
     // a voice session fills it, chat switching restores it) — the change handler
     // already did the same math for typed text. Port of oracle 2905-2910.
+    //
+    // A marker insertion also parks a caret here: the controlled value updates on
+    // the next render, so the selection is applied AFTER that render (and after
+    // the resize) rather than being clobbered by the value write.
     useEffect(() => {
         const field = fieldRef.current;
-        if (field !== null) resizeComposerField(field);
+        if (field === null) return;
+        resizeComposerField(field);
+        const caret = caretRef.current;
+        if (caret !== null) {
+            caretRef.current = null;
+            try {
+                field.setSelectionRange(caret, caret);
+            } catch {
+                // A host without selection support simply leaves the caret alone.
+            }
+        }
     }, [draft]);
+
+    // Object URL lifetime: THIS composer owns every preview it created, plus any
+    // preview a restored draft left in the cell (adopted by the second effect).
+    // On unmount:
+    //   1. strip its URLs from the live draft entries, so no revoked URL stays
+    //      referenced in state (a ready entry then renders its safe data-URL
+    //      thumbnail), and
+    //   2. revoke exactly the URLs whose references it stripped.
+    // A URL that is no longer in the cell already left with the in-flight send
+    // snapshot: plugins/source.ts owns it then and releases it on
+    // success/failure/cancel, so releasing it here would revoke a URL the
+    // snapshot may still restore.
+    useEffect(
+        () => {
+            mountedRef.current = true;
+            return () => {
+                mountedRef.current = false;
+                // A FileReader completion no longer needs this component (see
+                // finishAttachmentRead): it settles the global cell after unmount,
+                // so no entry can stay 'reading' forever across a remount.
+                const releasing = new Set(ownedPreviewsRef.current);
+                ownedPreviewsRef.current.clear();
+                if (releasing.size === 0) return;
+
+                let current: readonly ChatDraftAttachment[] | null = null;
+                try {
+                    current = instance
+                        .state<readonly ChatDraftAttachment[]>(CHAT_ATTACHMENTS_STATE)
+                        .get();
+                } catch {
+                    // Detached dashboard: no live cell can reference the URL.
+                }
+
+                if (current === null) {
+                    for (const url of releasing) releaseAttachmentPreview(url);
+                    return;
+                }
+
+                const referenced = new Set(
+                    current.flatMap((attachment) =>
+                        attachment.previewUrl === undefined ? [] : [attachment.previewUrl]
+                    )
+                );
+                const next = current.map((attachment) => {
+                    if (
+                        attachment.previewUrl === undefined ||
+                        !releasing.has(attachment.previewUrl)
+                    ) {
+                        return attachment;
+                    }
+                    // Keep the record (and its bytes) intact; only the local
+                    // preview is lost, and attachmentChipThumbnail falls back to a
+                    // safe data URL for a ready raster image.
+                    const { previewUrl: _revokedPreview, ...rest } = attachment;
+
+                    return rest;
+                });
+                let stripped = true;
+                if (next.some((entry, index) => entry !== current[index])) {
+                    try {
+                        writeAttachments(next);
+                    } catch {
+                        // A failed write means the live cell still references the
+                        // URL; revoking it would leave a dead URL in state.
+                        stripped = false;
+                    }
+                }
+                for (const url of releasing) {
+                    if (referenced.has(url) && stripped) releaseAttachmentPreview(url);
+                }
+            };
+        },
+        [instance]
+    );
+
+    // Adopt preview URLs the live draft already references: a failed-send restore
+    // (plugins/source.ts) re-stages records whose URLs this instance did not
+    // create, and a remounted composer finds the previous instance's drafts. The
+    // owner that adopts them is the one that can revoke them on remove/unmount.
+    useEffect(() => {
+        for (const attachment of attachments) {
+            if (attachment.previewUrl !== undefined) {
+                ownedPreviewsRef.current.add(attachment.previewUrl);
+            }
+        }
+    }, [attachments]);
 
     // ——— mutations ——————————————————————————————————————————————————————————
     const send = useCallback(() => {
@@ -222,6 +421,224 @@ export function ComposerDeck() {
         instance.state<boolean>(CHAT_ASIDE_OPEN_STATE).set(!asideOpen);
     };
 
+    const writeAttachments = (next: readonly ChatDraftAttachment[]) => {
+        instance.state<readonly ChatDraftAttachment[]>(CHAT_ATTACHMENTS_STATE).set(
+            Object.freeze([...next])
+        );
+    };
+
+    /** Release a draft's object URL and forget it from this component's owned set. */
+    const releaseOwnedPreview = (draft: ChatDraftAttachment) => {
+        if (draft.previewUrl !== undefined) ownedPreviewsRef.current.delete(draft.previewUrl);
+        releaseDraftAttachmentPreviews([draft]);
+    };
+
+    const liveAttachments = (): readonly ChatDraftAttachment[] =>
+        instance.state<readonly ChatDraftAttachment[]>(CHAT_ATTACHMENTS_STATE).get();
+
+    const liveDraft = (): string => instance.state<string>(CHAT_DRAFT_STATE).get();
+
+    /**
+     * Finish one FileReader. The marker/chip were inserted synchronously at the
+     * gesture, so this only merges the encoded record (or removes the failed
+     * entry + its marker). A chip removed while reading is simply gone: the
+     * completion is ignored, because the draft is the truth.
+     */
+    const finishAttachmentRead = (draft: ChatDraftAttachment, result: string | Error) => {
+        // NOT gated on mountedRef: the read was accepted into the GLOBAL draft
+        // cell, so it must settle even if the composer unmounted while it ran.
+        // Otherwise a remount would inherit a `data === undefined` entry forever
+        // and Send would stay disabled. Only React state writes are mount-gated.
+        let current: readonly ChatDraftAttachment[];
+        try {
+            current = liveAttachments();
+        } catch {
+            // Detached dashboard: the draft state is gone, but the object URL this
+            // batch created is not. Release it before dropping the completion.
+            releaseDraftAttachmentPreviews([draft]);
+            return;
+        }
+        const entry = current.find((candidate) => candidate.id === draft.id);
+        if (entry === undefined) return;
+
+        /** Remove the failed entry + its first marker occurrence and report it. */
+        const fail = (message: string) => {
+            const { kept, removed } = removeDraftAttachment(current, entry.id);
+            try {
+                writeAttachments(kept);
+            } catch {
+                // Detached dashboard: no state survives; still reclaim the URL.
+                releaseDraftAttachmentPreviews([entry]);
+                return;
+            }
+            if (removed !== undefined) releaseOwnedPreview(removed);
+            else releaseDraftAttachmentPreviews([entry]);
+            try {
+                const text = liveDraft();
+                const nextText = removeDraftAttachmentMarker(text, entry.marker);
+                if (nextText !== text) instance.execute<string>(CHAT_DRAFT_SET_COMMAND, nextText);
+            } catch {
+                // Detached dashboard: the marker/text state is gone with it.
+            }
+            if (mountedRef.current) setAttachmentError(message);
+        };
+
+        if (result instanceof Error) {
+            fail(`Could not attach "${entry.name}": ${attachmentErrorMessage(result)}`);
+            return;
+        }
+
+        // Validate/merge against the LIVE entry, never the gesture-time snapshot:
+        // an unmount can have stripped its preview URL (or a newer write changed
+        // the entry) while the FileReader ran. Re-spreading the captured draft
+        // would resurrect a revoked URL and clobber newer state.
+        const outcome = finishDraftAttachmentRead(entry, result);
+        if (!outcome.ok) {
+            fail(outcome.message);
+            return;
+        }
+
+        try {
+            writeAttachments(
+                current.map((candidate) => (candidate.id === entry.id ? outcome.draft : candidate))
+            );
+        } catch {
+            releaseDraftAttachmentPreviews([entry]);
+            return;
+        }
+        // A successful read does NOT clear `attachmentError`: another file in the
+        // same batch may have failed before it, and completion order must never
+        // erase a still-true reason. A new batch/removal/user correction resets it.
+    };
+
+    /**
+     * Paste/drop file batch. The budget and generic-file gates are ATOMIC and run
+     * before any marker or read: one unsupported file rejects the whole batch with
+     * a polite inline reason, and the draft is untouched. Accepted markers are
+     * inserted SYNCHRONOUSLY at the captured selection, then each file is encoded
+     * independently.
+     */
+    const addFiles = (files: readonly File[]) => {
+        if (files.length === 0) return;
+        // A new gesture is an intentional error reset: whatever the previous batch
+        // (or a duplicated marker) reported is superseded by this attempt's result.
+        markerErrorRef.current = '';
+        if (mode === 'offline') {
+            // No attachment transport exists offline. Reject at the gesture, with
+            // a clear reason, instead of accepting a chip that can never be sent.
+            setAttachmentError(OFFLINE_ATTACHMENTS_MESSAGE);
+            return;
+        }
+
+        const existing = liveAttachments();
+        const text = liveDraft();
+        const batch = planDraftAttachmentBatch({
+            files,
+            existing,
+            text,
+            selection: composerAttachmentSelection(fieldRef.current, text),
+            counters: countersRef.current,
+            sequence: sequenceRef.current
+        });
+
+        if (!batch.ok) {
+            setAttachmentError(batch.message);
+            return;
+        }
+
+        sequenceRef.current = batch.nextSequence;
+        for (const draft of batch.drafts) {
+            if (draft.previewUrl !== undefined) ownedPreviewsRef.current.add(draft.previewUrl);
+        }
+        const nextAttachments = [...existing, ...batch.drafts];
+        writeAttachments(Object.freeze(nextAttachments));
+        caretRef.current = batch.caret;
+        instance.execute<string>(CHAT_DRAFT_SET_COMMAND, batch.text);
+
+        // A successful batch still does not fix a marker the user duplicated
+        // earlier in the SAME text: keep that reason visible (and Send blocked)
+        // until the duplicate is corrected.
+        const stillDuplicated = draftAttachmentsForText(batch.text, nextAttachments).duplicates;
+        if (stillDuplicated.length > 0) {
+            const message = duplicateAttachmentMarkerMessage(stillDuplicated);
+            markerErrorRef.current = message;
+            setAttachmentError(message);
+        } else {
+            setAttachmentError('');
+        }
+
+        batch.drafts.forEach((draft, index) => {
+            const file = files[index];
+            if (file === undefined) return;
+            void readDraftAttachmentFile(file).then(
+                (data) => finishAttachmentRead(draft, data),
+                (reason: unknown) =>
+                    finishAttachmentRead(
+                        draft,
+                        reason instanceof Error ? reason : new Error(attachmentErrorMessage(reason))
+                    )
+            );
+        });
+    };
+
+    /**
+     * Remove one staged attachment: its state entry, its FIRST marker occurrence,
+     * and its object URL. While a read is in flight its completion is ignored
+     * (the entry is no longer in the cell).
+     */
+    const removeAttachment = (draft: ChatDraftAttachment) => {
+        const current = liveAttachments();
+        const { kept, removed } = removeDraftAttachment(current, draft.id);
+        if (removed === undefined) return;
+
+        writeAttachments(kept);
+        releaseOwnedPreview(removed);
+        const text = liveDraft();
+        const nextText = removeDraftAttachmentMarker(text, draft.marker);
+        if (nextText !== text) instance.execute<string>(CHAT_DRAFT_SET_COMMAND, nextText);
+        // Removal is an intentional correction: re-evaluate the exact-once rule on
+        // the resulting text. A duplicate on ANOTHER chip must keep its reason
+        // visible (Send stays blocked); otherwise the strip is clean again.
+        const stillDuplicated = draftAttachmentsForText(nextText, kept).duplicates;
+        if (stillDuplicated.length > 0) {
+            const message = duplicateAttachmentMarkerMessage(stillDuplicated);
+            markerErrorRef.current = message;
+            setAttachmentError(message);
+        } else {
+            markerErrorRef.current = '';
+            setAttachmentError('');
+        }
+    };
+
+    // ——— file gestures ———————————————————————————————————————————————————
+    // Text-only paste is deliberately NOT intercepted: the browser keeps its
+    // native clipboard behaviour (including the controlled textarea's own edit).
+    // Only a clipboard payload with actual FILES is consumed, and then the text
+    // flavours are ignored so one gesture cannot insert both an image and its
+    // HTML/plain copy.
+    const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+        const files = clipboardFilesOf(event.clipboardData);
+        if (files.length === 0) return;
+        event.preventDefault();
+        addFiles(files);
+    };
+
+    // A file drop must never navigate the page to the file. Only file payloads are
+    // claimed; an ordinary text drop keeps the browser's native drop behaviour.
+    const handleDragOver = (event: DragEvent<HTMLFormElement>) => {
+        const types = event.dataTransfer?.types;
+        if (types === undefined || !Array.from(types).includes('Files')) return;
+        event.preventDefault();
+        if (event.dataTransfer !== null) event.dataTransfer.dropEffect = 'copy';
+    };
+
+    const handleDrop = (event: DragEvent<HTMLFormElement>) => {
+        const files = clipboardFilesOf(event.dataTransfer);
+        if (files.length === 0) return;
+        event.preventDefault();
+        addFiles(files);
+    };
+
     const submit = (event?: FormEvent<HTMLFormElement>) => {
         // The form is only a keyboard affordance: the page never navigates.
         event?.preventDefault();
@@ -232,6 +649,35 @@ export function ComposerDeck() {
     const handleChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
         const next = event.target.value;
         instance.execute<string>(CHAT_DRAFT_SET_COMMAND, next);
+        // Keep chips and text synchronized: a marker the user edited away makes
+        // its draft an orphan, which must never be submitted (and its thumbnail
+        // should not linger). This is the user-gesture half of the rule; the send
+        // flow repeats it defensively for programmatic callers.
+        const reconciled = draftAttachmentsForText(next, liveAttachments());
+        if (reconciled.duplicates.length > 0) {
+            // A duplicated marker is INVALID, not an orphan: keep every chip and
+            // report why. Pruning other orphans now would mean writing the
+            // reconciliation's `kept` list, which excludes the duplicated record,
+            // i.e. silently detaching it. The next corrected edit prunes them.
+            const message = duplicateAttachmentMarkerMessage(reconciled.duplicates);
+            markerErrorRef.current = message;
+            setAttachmentError(message);
+        } else {
+            if (reconciled.removed.length > 0) {
+                writeAttachments(reconciled.kept);
+                for (const removed of reconciled.removed) releaseOwnedPreview(removed);
+            }
+            // Correcting the duplicate clears only the copy this text edit owned;
+            // an async read failure reported by another file is still true and
+            // must survive (error lifecycle independent of completion order).
+            const previousMarkerError = markerErrorRef.current;
+            if (previousMarkerError !== '') {
+                markerErrorRef.current = '';
+                setAttachmentError((current) =>
+                    current === previousMarkerError ? '' : current
+                );
+            }
+        }
         // Grow immediately on the same keystroke, without waiting for the state
         // round-trip (oracle 5175-5178 does the same two things per change).
         resizeComposerField(event.currentTarget);
@@ -257,6 +703,8 @@ export function ComposerDeck() {
             className="composer"
             data-testid="composer"
             onSubmit={submit}
+            onDragOver={handleDragOver}
+            onDrop={handleDrop}
             onFocus={() => setFocused(true)}
             onBlur={handleBlur}
         >
@@ -291,6 +739,40 @@ export function ComposerDeck() {
                 </button>
             </div>
 
+            {/* R4 attachment strip: conditional so the no-attachment composer keeps
+                its exact two-child shape (meta line + field). It lives OUTSIDE
+                `.composer__field` because the field's child list is the input and
+                its two docked controls. */}
+            <ChatAttachmentChips
+                attachments={attachments}
+                testId="composer-attachments"
+                label="Staged attachments"
+                variant="composer"
+                onRemove={removeAttachment}
+                removeDisabled={sending}
+            />
+
+            {/* A rejected/unsupported/read-failed file is an inline, announced
+                reason — never a silent drop and never the global error banner. */}
+            {attachmentError !== '' ? (
+                <p className="composer__attachment-error" role="alert" data-testid="composer-attachment-error">
+                    {attachmentError}
+                </p>
+            ) : null}
+
+            {/* Reading is a submit gate, so it is announced and also referenced by
+                the textarea/send control when active. */}
+            {reading ? (
+                <p
+                    className="composer__attachment-status"
+                    id="composer-attachment-status"
+                    role="status"
+                    data-testid="composer-attachment-status"
+                >
+                    Reading attachments…
+                </p>
+            ) : null}
+
             <div className="composer__field">
                 {/* Voice mic: always visible (unlike the focus-gated arrow),
                     docked at the input's LEFT edge — tapping the input first
@@ -308,8 +790,10 @@ export function ComposerDeck() {
                     value={draft}
                     placeholder="Message the assistant..."
                     aria-label="Message the assistant"
+                    aria-describedby={reading ? 'composer-attachment-status' : undefined}
                     onChange={handleChange}
                     onKeyDown={handleKeyDown}
+                    onPaste={handlePaste}
                 />
 
                 {/* While a reply is in flight the arrow becomes the stop control:
@@ -331,12 +815,12 @@ export function ComposerDeck() {
                         <button
                             type="submit"
                             className="composer__send"
-                            aria-label="Send message"
-                            title="Send message"
+                            aria-label={sendLabel}
+                            title={sendLabel}
                             data-testid="send-button"
-                            // Empty draft: the affordance stays put but cannot
-                            // fire (submit()'s guard is the second line of
-                            // defence, matching the oracle's own guard).
+                            // Empty draft OR a pending attachment read: the affordance
+                            // stays put but cannot fire (submit()'s guard is the second
+                            // line of defence, matching the oracle's own guard).
                             disabled={!canSend}
                         >
                             <ChevronRightIcon size={16} />

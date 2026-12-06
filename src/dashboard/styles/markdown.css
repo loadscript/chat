@@ -4,26 +4,35 @@
  * WHAT THIS FILE OWNS: the typography and colour of sanitized Markdown produced by
  * `markdownHtml` (packages/loadscript/harness/src/frontend/ui/markdown.ts — marked
  * GFM + DOMPurify + highlight.js), which MessageTurn injects into the
- * `.msg__markdown` wrapper inside `.msg__text`. User and system turns stay plain text
- * (MessageTurn.tsx's header), so every rule here is scoped to `.msg__markdown` and
- * can never reformat a verbatim prompt or a user message.
+ * `.msg__markdown` wrapper inside `.msg__text`. T2's post-sanitize decorator
+ * (components/markdown-code.ts) wraps every `.code-block` in `.msg__code` and
+ * appends its copy control; both selectors are styled here. User and system turns
+ * stay plain text (MessageTurn.tsx's header), so every rule here is scoped to
+ * `.msg__markdown` and can never reformat a verbatim prompt or a user message.
  *
  * WHY THE MARKUP IS NOT IN THIS REPO: the model streams Markdown, and the harness
  * client already owns a hardened renderer for it (script/event-handler/`javascript:`
  * stripping, an inert task-list checkbox, link hardening, fenced-code highlighting
  * with a validated `data-language` label). Re-implementing that boundary here would
  * be a second security surface; reusing it means the vocabulary below is fixed by
- * that module fixes the vocabulary below: the wrapper's children
- * (`p|h1..h6|ul|ol|blockquote|table|hr`),
- * `.code-block[data-language] > code.hljs.language-*` and the `.hljs-*` token spans.
+ * that module: the wrapper's children (`p|h1..h6|ul|ol|blockquote|table|hr`),
+ * `.code-block[data-language] > code.hljs.language-*` and the `.hljs-*` token spans,
+ * plus the T2-owned `.msg__code > .code-block + .msg__code-copy` shell.
  *
  * COLOUR: layout colours come from tokens.css (`--text`, `--muted`, `--accent`,
- * `--line`, `--raised`), exactly like the rest of the skin. The syntax palette is
- * the one exception — highlight.js token colours have no semantic counterpart in the
- * skin's role tokens, so they are literals here, tuned to read on the code well
- * (`--surface` mixed to a deeper tone) the way the harness sheet they come from does.
- * The skin boots dark-only (`readInitialTheme` returns 'ink', see the dark-only boot
- * block in styles/skin.test.ts), so no light variant of the palette ships.
+ * `--line`, `--raised`, `--surface`, `--warn`, `--danger`), exactly like the rest
+ * of the skin. The wrapper also owns a small `--md-*` local palette (code well,
+ * syntax tokens) so the DARK base and the `.station[data-theme='slate']` light
+ * override are one declaration pair, not a second stylesheet. The syntax palette
+ * has no semantic counterpart in the skin's role tokens; the light values are
+ * darker counterparts tuned for the light code well, and the dark values are the
+ * ones the harness sheet ships.
+ *
+ * T2 CODE-COPY CONTROL: the button lives OUTSIDE the scrolling `<pre>` (the block
+ * is `overflow:auto`), floats at the well's top-right, is keyboard reachable, and
+ * swaps its copy glyph for a check via `data-copied='true'` while the shared
+ * 1000 ms hold runs. The glyphs are `aria-hidden`; the button's accessible name
+ * carries the state ("Copy code" / "Copied").
  *
  * EVERYTHING IS UNDER `.station`, like the rest of the skin, so embedding this
  * stylesheet inside a host page restyles nothing outside the station.
@@ -39,18 +48,64 @@
     white-space: normal;
     overflow-wrap: anywhere;
     font-size: 13px;
-    line-height: 1.6;
+    line-height: 1.65;
+
+    /* DARK (ink) defaults for the code well and the syntax palette. Slate overrides
+       below; every use site reads one of these variables, so a theme flip cannot
+       leave a dark code well on a light reply. */
+    --md-code-well: color-mix(in srgb, var(--surface) 58%, #000);
+    --md-code-edge: color-mix(in srgb, var(--accent) 34%, var(--line));
+    --md-code-glow: color-mix(in srgb, var(--accent) 8%, transparent);
+
+    --md-syntax-comment: var(--muted);
+    --md-syntax-punctuation: var(--assistant);
+    --md-syntax-deletion: var(--danger);
+    --md-syntax-builtin: #7fdbca;
+    --md-syntax-keyword: #c792ea;
+    --md-syntax-string: #a5d6a7;
+    --md-syntax-number: #f2b880;
+    --md-syntax-title: #82aaff;
+    --md-syntax-attr: #ffcb6b;
+    --md-syntax-meta: #9ab2be;
+}
+
+/* Slate is the light variant. These values are deliberately darker than the ink
+   palette (the code well is light now) and still use role tokens where one exists:
+   comments/muted text, deletion/danger, punctuation/assistant. */
+.station[data-theme='slate'] .msg__markdown {
+    --md-code-well: color-mix(in srgb, var(--surface) 86%, var(--line));
+    --md-code-edge: color-mix(in srgb, var(--accent) 28%, var(--line));
+    --md-code-glow: color-mix(in srgb, var(--accent) 6%, transparent);
+
+    --md-syntax-comment: var(--muted);
+    --md-syntax-punctuation: var(--assistant);
+    --md-syntax-deletion: var(--danger);
+    --md-syntax-builtin: #0f766e;
+    --md-syntax-keyword: #7c3aed;
+    --md-syntax-string: #15803d;
+    --md-syntax-number: #b45309;
+    --md-syntax-title: #1d4ed8;
+    --md-syntax-attr: #a16207;
+    --md-syntax-meta: #475569;
 }
 
 /* The first block must not add height above the bubble's own padding, and the last
    must not add it below — the transcript's density comes from `.msg`, not from the
-   reply's own margins. */
+   reply's own margins. A fenced block is the one child whose top/bottom chrome is
+   owned by the `.msg__code` wrapper below. */
 .station .msg__markdown > :first-child {
     margin-top: 0;
 }
 
 .station .msg__markdown > :last-child {
     margin-bottom: 0;
+}
+
+/* Selection follows the accent, so a copied passage reads as "this surface", not
+   as the browser default blue inside the dark well. */
+.station .msg__markdown ::selection {
+    background: color-mix(in srgb, var(--accent) 30%, transparent);
+    color: var(--text);
 }
 
 /* ——— Body text ————————————————————————————————————————————————————————— */
@@ -61,19 +116,35 @@
 .station .msg__markdown blockquote,
 .station .msg__markdown pre,
 .station .msg__markdown table {
-    margin: 0 0 10px;
+    margin: 0 0 12px;
+}
+
+.station .msg__markdown p {
+    /* Long prose gets balanced line breaks where the engine supports it; the
+       fallback is the normal greedy wrap. */
+    text-wrap: pretty;
 }
 
 .station .msg__markdown ul,
 .station .msg__markdown ol {
-    padding-left: 22px;
+    padding-left: 24px;
 }
 
 .station .msg__markdown li + li {
-    margin-top: 3px;
+    margin-top: 4px;
 }
 
 .station .msg__markdown li::marker {
+    color: var(--accent);
+    font-weight: 700;
+}
+
+/* Nested bullets are connectors, not headings: a quieter marker keeps the outer
+   list's accent as the hierarchy cue. Ordered-list numbers stay accent. */
+.station .msg__markdown ul ul li::marker,
+.station .msg__markdown ul ol li::marker,
+.station .msg__markdown ol ul li::marker,
+.station .msg__markdown ol ol li::marker {
     color: var(--muted);
 }
 
@@ -91,36 +162,49 @@
    rebuilt by the sanitizer's own hook. It is inert, so it is styled, never focused. */
 .station .msg__markdown li:has(> input[type='checkbox']) {
     list-style: none;
-    margin-left: -22px;
+    margin-left: -24px;
 }
 
 .station .msg__markdown li > input[type='checkbox'] {
-    margin: 0 6px 0 0;
+    margin: 0 7px 0 0;
     accent-color: var(--accent);
     vertical-align: middle;
 }
 
 /* ——— Headings —————————————————————————————————————————————————————————— */
 
+/* The heading scale is deliberately short (three readable steps, then a muted
+   uppercase label) because replies are prose with sections, not documentation
+   sites. The accent rules under h1/h2 are the visual hierarchy cue; no colour is
+   applied to the whole heading, so long headings stay legible. */
 .station .msg__markdown h1,
 .station .msg__markdown h2,
 .station .msg__markdown h3,
 .station .msg__markdown h4,
 .station .msg__markdown h5,
 .station .msg__markdown h6 {
-    margin: 16px 0 8px;
+    margin: 20px 0 10px;
     color: var(--text);
     font-weight: 700;
-    line-height: 1.35;
-    letter-spacing: 0.04em;
+    line-height: 1.3;
+    letter-spacing: 0.035em;
+    scroll-margin-top: 12px;
+}
+
+.station .msg__markdown h1,
+.station .msg__markdown h2 {
+    padding-bottom: 6px;
+    border-bottom: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line));
 }
 
 .station .msg__markdown h1 {
-    font-size: 16px;
+    padding-bottom: 8px;
+    border-bottom-width: 2px;
+    font-size: 18px;
 }
 
 .station .msg__markdown h2 {
-    font-size: 15px;
+    font-size: 16px;
 }
 
 .station .msg__markdown h3 {
@@ -130,8 +214,9 @@
 .station .msg__markdown h4,
 .station .msg__markdown h5,
 .station .msg__markdown h6 {
-    font-size: 13px;
+    font-size: 12px;
     color: var(--muted);
+    letter-spacing: 0.08em;
     text-transform: uppercase;
 }
 
@@ -155,38 +240,61 @@
 .station .msg__markdown del,
 .station .msg__markdown s {
     color: var(--muted);
+    text-decoration-color: color-mix(in srgb, var(--danger) 70%, var(--muted));
 }
 
-.station .msg__markdown a {
-    color: var(--accent);
-    text-decoration: underline;
-    text-underline-offset: 2px;
-}
-
-.station .msg__markdown a:hover {
+.station .msg__markdown mark {
+    padding: 0 2px;
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--warn) 32%, transparent);
     color: var(--text);
 }
 
-.station .msg__markdown a:focus-visible {
+.station .msg__markdown a {
+    padding: 0 1px;
     border-radius: 2px;
+    color: var(--accent);
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    text-underline-offset: 2px;
+    transition: background-color 120ms ease, color 120ms ease;
+}
+
+.station .msg__markdown a:hover {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    color: color-mix(in srgb, var(--accent) 78%, var(--text));
+    text-decoration-color: var(--accent);
+}
+
+.station .msg__markdown a:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
 }
 
 .station .msg__markdown hr {
     height: 1px;
-    margin: 14px 0;
+    margin: 16px 0;
     border: 0;
-    background: var(--line);
+    background: linear-gradient(
+        90deg,
+        transparent,
+        color-mix(in srgb, var(--accent) 42%, var(--line)),
+        transparent
+    );
 }
 
 .station .msg__markdown blockquote {
+    position: relative;
     margin-left: 0;
-    padding: 6px 12px;
+    padding: 9px 14px 9px 16px;
     border-left: var(--rail) solid var(--accent);
     border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
-    background: color-mix(in srgb, var(--accent) 6%, var(--surface));
-    color: var(--muted);
+    background: linear-gradient(
+        100deg,
+        color-mix(in srgb, var(--accent) 9%, var(--surface)),
+        color-mix(in srgb, var(--surface) 92%, transparent)
+    );
+    color: color-mix(in srgb, var(--text) 76%, var(--muted));
 }
 
 .station .msg__markdown blockquote > :last-child {
@@ -197,24 +305,44 @@
    the same tint twice. */
 .station .msg__markdown blockquote blockquote {
     border-left-color: var(--line);
-    background: transparent;
+    background: color-mix(in srgb, var(--surface) 82%, transparent);
 }
 
 .station .msg__markdown img {
     max-width: 100%;
+    border: 1px solid var(--line);
     border-radius: var(--radius-sm);
+    background: var(--raised);
+    box-shadow: 0 1px 0 color-mix(in srgb, #000 18%, transparent);
 }
 
-/* ——— Code ————————————————————————————————————————————————————————————— */
+.station .msg__markdown kbd {
+    padding: 1px 5px;
+    border: 1px solid var(--line);
+    border-bottom-width: 2px;
+    border-radius: 4px;
+    background: var(--raised);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 0.92em;
+}
+
+.station .msg__markdown sub,
+.station .msg__markdown sup {
+    font-size: 0.75em;
+    line-height: 0;
+}
+
+/* ——— Inline code ——————————————————————————————————————————————————————— */
 
 /* Inline code is the most common semantic span in an answer, so it gets its own
    accent rather than body colour. `:not(pre) > code` keeps these rules away from a
    fenced block, whose `.code-block` owns the container styling. */
 .station .msg__markdown :not(pre) > code {
     padding: 1px 5px;
-    border: 1px solid var(--line);
+    border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--line));
     border-radius: 4px;
-    background: var(--raised);
+    background: color-mix(in srgb, var(--accent) 10%, var(--raised));
     color: var(--accent);
     font-family: var(--font);
     font-size: 0.92em;
@@ -228,22 +356,64 @@
     color: inherit;
 }
 
+/* ——— Fenced blocks ————————————————————————————————————————————————————— */
+
+/* The T2 shell. It is the positioned ancestor for the floating copy control and
+   carries the block's outer margin, because the `<pre>` itself now scrolls. */
+.station .msg__markdown .msg__code {
+    position: relative;
+    margin: 0 0 12px;
+}
+
+.station .msg__markdown > .msg__code:last-child {
+    margin-bottom: 0;
+}
+
 /* Fenced block. `max-height` + `overflow` is what keeps a 400-line paste from
    turning one turn into a page; the language caption is generated content, so the
-   label never enters a text selection or a copy. */
+   label never enters a text selection or a copy. The right padding leaves the
+   floating copy button its own corner without covering source text. */
 .station .msg__markdown .code-block {
     max-height: 420px;
-    padding: 10px 12px;
+    margin: 0;
+    padding: 10px 46px 10px 12px;
     overflow: auto;
     border: 1px solid var(--line);
+    border-top: 2px solid var(--md-code-edge);
     border-radius: var(--radius-sm);
     /* One step deeper than the bubble, so a fence reads as a surface and not as
-       another paragraph. */
-    background: color-mix(in srgb, var(--surface) 60%, #000);
+       another paragraph. The gradient is the accent wash at the caption row. */
+    background-color: var(--md-code-well);
+    background-image: linear-gradient(180deg, var(--md-code-glow), transparent 28px);
     color: var(--text);
     font-family: var(--font);
     font-size: 12.5px;
     line-height: 1.6;
+    font-variant-ligatures: none;
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--muted) 40%, transparent) transparent;
+}
+
+.station .msg__markdown .code-block::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+}
+
+.station .msg__markdown .code-block::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.station .msg__markdown .code-block::-webkit-scrollbar-thumb {
+    border: 2px solid transparent;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--muted) 40%, transparent);
+    background-clip: padding-box;
+}
+
+/* A bare fence has no caption row, so reserve the button's height above the first
+   line; a captioned fence already spends that space on `data-language`. */
+.station .msg__markdown .msg__code .code-block:not([data-language]) {
+    padding-top: 34px;
 }
 
 .station .msg__markdown .code-block code {
@@ -258,47 +428,126 @@
     tab-size: 4;
 }
 
+/* Language caption. It stays sticky to the block's left edge while the source
+   scrolls horizontally, and is capped short of the copy button. */
 .station .msg__markdown .code-block[data-language]::before {
     content: attr(data-language);
     position: sticky;
     left: 0;
     display: block;
     width: fit-content;
-    max-width: 100%;
-    margin: 0 0 6px;
+    max-width: calc(100% - 34px);
+    margin: 0 0 7px;
     overflow: hidden;
-    color: var(--muted);
+    color: color-mix(in srgb, var(--accent) 72%, var(--muted));
     font-family: var(--font);
     font-size: 10px;
-    letter-spacing: 0.1em;
+    font-weight: 700;
+    letter-spacing: 0.12em;
     line-height: 1.6;
     text-transform: uppercase;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
 
+/* The floating copy control: sibling of the `<pre>`, so it never scrolls away or
+   gets clipped by `overflow`. Its hit area is 26px while the glyph stays 14px. */
+.station .msg__markdown .msg__code-copy {
+    position: absolute;
+    top: 6px;
+    /* Clears the block's thin vertical scrollbar (10px) so the control never sits
+       on the drag track, and matches the 46px right padding the source reserves. */
+    right: 12px;
+    z-index: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 1px solid color-mix(in srgb, var(--line) 82%, transparent);
+    border-radius: 5px;
+    background: color-mix(in srgb, var(--md-code-well) 82%, transparent);
+    color: var(--muted);
+    cursor: pointer;
+    backdrop-filter: blur(3px);
+    transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+
+.station .msg__markdown .msg__code-copy:hover {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--md-code-well) 68%, var(--accent));
+    color: var(--accent);
+}
+
+.station .msg__markdown .msg__code-copy:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+/* Success state: accent edge + check glyph, held by the shared 1000 ms timer.
+   The copy glyph stays in the DOM so the swap never changes the button's size. */
+.station .msg__markdown .msg__code-copy[data-copied='true'] {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 16%, var(--md-code-well));
+    color: var(--accent);
+}
+
+.station .msg__markdown .msg__code-copy-glyph {
+    display: inline-flex;
+}
+
+.station .msg__markdown .msg__code-copy-glyph--check,
+.station .msg__markdown .msg__code-copy[data-copied='true'] .msg__code-copy-glyph--copy {
+    display: none;
+}
+
+.station .msg__markdown .msg__code-copy[data-copied='true'] .msg__code-copy-glyph--check {
+    display: inline-flex;
+}
+
 /* ——— Tables (GFM) ————————————————————————————————————————————————————— */
 
 /* `display: block` + `overflow` is the wide-table rule: a GFM table with six columns
    scrolls inside the bubble instead of widening the transcript and pushing the grid
-   out of the viewport-locked station. */
+   out of the viewport-locked station. The sticky header is what makes that scroll
+   usable on a long table. */
 .station .msg__markdown table {
     display: block;
     max-width: 100%;
     overflow: auto;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
     border-collapse: collapse;
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--muted) 40%, transparent) transparent;
 }
 
 .station .msg__markdown th,
 .station .msg__markdown td {
-    padding: 6px 10px;
+    padding: 7px 11px;
     border: 1px solid var(--line);
     text-align: left;
     vertical-align: top;
 }
 
+/* GFM's alignment row survives marked as `align`; the base rule above is the
+   default, these two restore the author's explicit column alignment. */
+.station .msg__markdown th[align='center'],
+.station .msg__markdown td[align='center'] {
+    text-align: center;
+}
+
+.station .msg__markdown th[align='right'],
+.station .msg__markdown td[align='right'] {
+    text-align: right;
+}
+
 .station .msg__markdown th {
-    background: var(--raised);
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: color-mix(in srgb, var(--accent) 12%, var(--raised));
     color: var(--text);
     font-weight: 700;
     white-space: nowrap;
@@ -309,29 +558,34 @@
     background: color-mix(in srgb, var(--raised) 35%, transparent);
 }
 
+.station .msg__markdown tbody tr:hover {
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
 /* ——— highlight.js token palette ————————————————————————————————————————
    Decoration, never the only cue: every colour below clears 4.5:1 on the code well.
-   The four that DO have a semantic counterpart in the skin use the token, so a theme
-   switch moves them with the rest of the palette. */
+   Values are local `--md-syntax-*` variables so the slate theme can supply its own
+   (darker) palette in one place; the four that DO have a semantic counterpart in
+   the skin use the role token directly. */
 
 .station .msg__markdown .hljs-comment,
 .station .msg__markdown .hljs-quote {
-    color: var(--muted);
+    color: var(--md-syntax-comment);
     font-style: italic;
 }
 
 .station .msg__markdown .hljs-punctuation {
-    color: var(--assistant);
+    color: var(--md-syntax-punctuation);
 }
 
 .station .msg__markdown .hljs-deletion {
-    color: var(--danger);
+    color: var(--md-syntax-deletion);
 }
 
 .station .msg__markdown .hljs-built_in,
 .station .msg__markdown .hljs-title.class_,
 .station .msg__markdown .hljs-type {
-    color: #7fdbca;
+    color: var(--md-syntax-builtin);
 }
 
 .station .msg__markdown .hljs-keyword,
@@ -339,14 +593,14 @@
 .station .msg__markdown .hljs-literal,
 .station .msg__markdown .hljs-doctag,
 .station .msg__markdown .hljs-name {
-    color: #c792ea;
+    color: var(--md-syntax-keyword);
 }
 
 .station .msg__markdown .hljs-string,
 .station .msg__markdown .hljs-regexp,
 .station .msg__markdown .hljs-addition,
 .station .msg__markdown .hljs-attribute {
-    color: #a5d6a7;
+    color: var(--md-syntax-string);
 }
 
 .station .msg__markdown .hljs-number,
@@ -355,13 +609,13 @@
 .station .msg__markdown .hljs-variable,
 .station .msg__markdown .hljs-template-variable,
 .station .msg__markdown .hljs-link {
-    color: #f2b880;
+    color: var(--md-syntax-number);
 }
 
 .station .msg__markdown .hljs-title,
 .station .msg__markdown .hljs-section,
 .station .msg__markdown .hljs-title.function_ {
-    color: #82aaff;
+    color: var(--md-syntax-title);
 }
 
 .station .msg__markdown .hljs-attr,
@@ -369,11 +623,11 @@
 .station .msg__markdown .hljs-selector-pseudo,
 .station .msg__markdown .hljs-property,
 .station .msg__markdown .hljs-params {
-    color: #ffcb6b;
+    color: var(--md-syntax-attr);
 }
 
 .station .msg__markdown .hljs-meta {
-    color: #9ab2be;
+    color: var(--md-syntax-meta);
 }
 
 .station .msg__markdown .hljs-emphasis {

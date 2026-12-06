@@ -72,7 +72,10 @@ import {
 import type { Page } from '@loadscript/harness';
 
 import {
+    copyChatAttachment,
     deriveConversationTitle,
+    isChatAttachment,
+    type ChatAttachment,
     type ChatMessage,
     type ConversationRecord,
     type ConversationStatus,
@@ -89,6 +92,13 @@ export type HarnessCreateSessionInput = Parameters<typeof createSession>[0];
 export type HarnessTranscriptMessage = Awaited<ReturnType<typeof listTranscriptMessages>>['items'][number];
 export type HarnessThreadRow = Awaited<ReturnType<typeof listThreads>>['items'][number];
 export type HarnessTaskReceipt = Awaited<ReturnType<typeof submitTask>>;
+// The harness WIRE attachment record, derived from the submit contract instead of
+// re-declared. `ChatAttachment` (./conversation.ts) is structurally identical and
+// is what the submit call below receives, so a drift on either side is a typecheck
+// failure rather than a silently dropped field.
+export type HarnessAttachmentRecord = NonNullable<
+    Parameters<typeof submitTask>[1]['attachments']
+>[number];
 export type HarnessTurnDisplay = Awaited<ReturnType<typeof getTurnDisplay>>;
 export type HarnessSessionUsage = Awaited<ReturnType<typeof getSessionUsage>>;
 export type HarnessSessionAgent = Awaited<ReturnType<typeof listSessionAgents>>['agents'][number];
@@ -200,27 +210,63 @@ export const usageFromHarness = (
  * `chat` preset ships no preset tools, so a tool row can only come from a core
  * harness tool. Dropping keeps the transcript and the editor's index space
  * consistent with what the user can see and edit.
+ *
+ * USER ATTACHMENTS ARE KEPT (R4): the harness stores them on the user message
+ * (`HarnessMessage.attachments`), and dropping them regressed a recorded turn to
+ * marker-only text with no chips after reload. Each record is shape-checked and
+ * copied into the seven-field view model; malformed rows are omitted rather than
+ * becoming a chip whose payload is not a string.
  */
 export const messagesFromTranscript = (entries: readonly HarnessTranscriptMessage[]): ChatMessage[] => {
     const messages: ChatMessage[] = [];
 
     for (const entry of entries) {
+        if (entry.role !== 'system' && entry.role !== 'user' && entry.role !== 'assistant') continue;
         const role = entry.role;
-
-        if (role !== 'system' && role !== 'user' && role !== 'assistant') continue;
         const content = typeof entry.content === 'string' ? entry.content : '';
         if (content.length === 0) continue;
-        messages.push({ role, content });
+        const attachments =
+            entry.role === 'user' && Array.isArray(entry.attachments)
+                ? entry.attachments.filter(isChatAttachment).map(copyChatAttachment)
+                : [];
+        messages.push({
+            role,
+            content,
+            ...(attachments.length > 0 ? { attachments } : {})
+        });
     }
 
     return messages;
 };
 
-/** The chat messages the model will see, back in harness transcript form. */
+/**
+ * The chat messages the model will see, back in harness transcript form.
+ *
+ * The output is the transcript DOCUMENT format this package PUTs. Text-only
+ * messages stay byte-identical to the pre-R4 projection (`{ role, content }` —
+ * the storage-only `model` attribution is still stripped), and a user turn with
+ * attachments carries the exact seven wire fields so a reload or a history
+ * rewrite cannot lose the recorded chips.
+ */
 export const transcriptFromMessages = (
     messages: readonly ChatMessage[]
-): Array<{ role: ChatMessage['role']; content: string }> =>
-    messages.map((message) => ({ role: message.role, content: message.content }));
+): Array<{
+    role: ChatMessage['role'];
+    content: string;
+    attachments?: HarnessAttachmentRecord[];
+}> =>
+    messages.map((message) => {
+        const attachments =
+            message.role === 'user' && Array.isArray(message.attachments)
+                ? message.attachments.filter(isChatAttachment).map(copyChatAttachment)
+                : [];
+
+        return {
+            role: message.role,
+            content: message.content,
+            ...(attachments.length > 0 ? { attachments } : {})
+        };
+    });
 
 /** The structural shape `isAnswerSection` reads: shared by the wire `TurnSection`
  *  and ./harness-stream.ts's re-declared `section:open` payload, so ONE rule rules
@@ -514,12 +560,25 @@ export const deleteHarnessConversation = (sessionId: string): Promise<unknown> =
  * `threadId` is what keeps a chat continuous: without it every submit opens a
  * NEW standalone thread (see `selectConversationThread`), which would give each
  * message a fresh, context-free conversation.
+ *
+ * `attachments` is the harness's own turn-attachment channel (R4). The records
+ * are the seven-field wire shape (validated by the composer/transport), and an
+ * empty/absent list is omitted entirely by `submitTask`, so a text-only body
+ * stays `{ input }` exactly.
  */
 export const submitHarnessTask = (
     sessionId: string,
     input: string,
-    threadId?: string
-): Promise<HarnessTaskReceipt> => submitTask(sessionId, { input, ...(threadId ? { threadId } : {}) });
+    threadId?: string,
+    attachments?: readonly ChatAttachment[]
+): Promise<HarnessTaskReceipt> =>
+    submitTask(sessionId, {
+        input,
+        ...(threadId ? { threadId } : {}),
+        ...(attachments === undefined || attachments.length === 0
+            ? {}
+            : { attachments: attachments.map(copyChatAttachment) })
+    });
 
 /** Stop the running turn (a queued backlog is left alone — `all` stays false). */
 export const cancelHarnessRun = (sessionId: string): Promise<unknown> => cancelSession(sessionId, false);

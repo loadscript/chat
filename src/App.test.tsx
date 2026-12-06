@@ -23,7 +23,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
-import { APP_VERSION } from './version';
+import { UI_LABEL } from './version';
 import { installFetch, jsonResponse, resetStorage, seedSettings } from './dashboard/plugins/harness';
 
 afterEach(() => {
@@ -59,9 +59,10 @@ describe('App (public shell)', () => {
         // change that (this environment has no matchMedia at all, and the theme cell no
         // longer reads one).
         expect(station.getAttribute('data-theme')).toBe('ink');
-        // R1: the bar's one and only text is the versioned title — the tagline, the
-        // notice and the separate version chip are gone, so an exact match is the point.
-        expect(screen.getByTestId('station-bar').textContent).toBe(`Chat v${APP_VERSION}`);
+        // R1: the bar's one and only text is the build-stamped title — the tagline,
+        // the notice and the separate version chip are gone, so an exact match is the
+        // point.
+        expect(screen.getByTestId('station-bar').textContent).toBe(UI_LABEL);
         // R3: the configuration editor hangs off that bar, behind one closed dialog.
         expect(screen.getByTestId('settings-button').getAttribute('aria-expanded')).toBe('false');
         expect(screen.queryByTestId('settings-dialog')).toBeNull();

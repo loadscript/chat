@@ -26,7 +26,7 @@ import {
     type PanelValue,
     type RegionSpec
 } from '../contract';
-import { APP_VERSION } from '../../version';
+import { BUILD_STAMP, UI_LABEL } from '../../version';
 
 // Rail, stage, aside — the three-column chat workstation. `order` is the visual
 // order on wide viewports; styles/base.css re-orders them on narrow ones, so the
@@ -38,24 +38,24 @@ const REGIONS: readonly RegionSpec[] = [
     { id: 'aside', label: 'Inspector aside', order: 30, slot: ASIDE_SLOT }
 ];
 
-// Static brand metadata for the station bar. The version comes from
-// src/version.ts (the package.json `version` injected as __APP_VERSION__), so the
-// skin never carries a hardcoded duplicate of it.
+// Static brand metadata for the station bar. The build identity comes from
+// src/version.ts (the build clock injected as __APP_BUILD_STAMP__), so the skin
+// never carries a hardcoded duplicate of it.
 //
 // THE BAR RENDERS EXACTLY ONE OF THESE: `compact`, at every width (see
 // WorkstationShell.tsx's `station-title` heading). The header is simply
-// "Chat v<X.X.X>", so the version lives in the title and the bar's own version chip
-// is gone with it. `name`, `tagline`, `chip` and `notice` stay published because
-// `BrandSpec` is a contract this plugin shares with the shell — dropping the fields
-// would be a breaking change to a type a host can read, and a headless or embedded
-// variant may still want the wordmark and the tagline. They are metadata now, not
-// rendered copy.
+// "Chat <MM.DD.HHMMSS>", so the build identity lives in the title and the bar's
+// own version chip is gone with it. `name`, `tagline`, `chip` and `notice` stay
+// published because `BrandSpec` is a contract this plugin shares with the shell
+// — dropping the fields would be a breaking change to a type a host can read,
+// and a headless or embedded variant may still want the wordmark and the
+// tagline. They are metadata now, not rendered copy.
 const BRAND: BrandSpec = {
     name: 'Chat Assistant',
     tagline: 'Plugin-composed workstation — every surface below registers itself',
-    chip: `v${APP_VERSION}`,
+    chip: BUILD_STAMP,
     notice: 'Rail, stage and inspector are slot contributions — registering a plugin adds a surface.',
-    compact: `Chat v${APP_VERSION}`
+    compact: UI_LABEL
 };
 
 // Placeholder contributions sit at order 0, which is the LOWEST band, so the

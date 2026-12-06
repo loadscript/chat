@@ -44,6 +44,8 @@ export type HarnessSeed = {
     status?: ids.ChatStatus;
     error?: string;
     draft?: string;
+    /** R4 — staged composer attachments (`chat.attachments`). */
+    attachments?: readonly ids.ChatDraftAttachment[];
     model?: string;
     models?: readonly string[];
     agents?: readonly AgentDefinition[];
@@ -81,6 +83,12 @@ export type HarnessSeed = {
     /** `chat.provider` stub: ids and the index-aligned "base (provider)" labels. */
     providerCatalog?: readonly string[];
     providerLabels?: readonly string[];
+    /**
+     * T2 — the truthful result `chat.message.copy` reports. Defaults to a
+     * successful copy; `false` lets a view test prove the tick is NOT shown on a
+     * blocked/failed clipboard write (R3).
+     */
+    copyResult?: boolean;
 };
 
 /** What `createHarness` hands back: the instance plus the recorded dispatches. */
@@ -108,6 +116,7 @@ const DEFAULTS = {
     status: 'idle' as ids.ChatStatus,
     error: '',
     draft: '',
+    attachments: [] as readonly ids.ChatDraftAttachment[],
     model: '',
     models: [] as readonly string[],
     agents: [] as readonly AgentDefinition[],
@@ -157,7 +166,7 @@ const COMMAND_RETURNS: Record<string, unknown> = {
     [ids.CHAT_SESSION_RENAME_COMMAND]: undefined,
     [ids.CHAT_MESSAGE_SEND_COMMAND]: Promise.resolve(),
     [ids.CHAT_MESSAGE_CANCEL_COMMAND]: true,
-    [ids.CHAT_MESSAGE_COPY_COMMAND]: undefined,
+    [ids.CHAT_MESSAGE_COPY_COMMAND]: Promise.resolve(true),
     [ids.CHAT_MESSAGE_FORK_COMMAND]: Promise.resolve('forked-session'),
     [ids.CHAT_MESSAGE_ROLE_COMMAND]: undefined,
     [ids.CHAT_MESSAGE_DELETE_COMMAND]: undefined,
@@ -250,6 +259,13 @@ export function createHarness(seed: HarnessSeed = {}): Harness {
             // composer must actually change `chat.draft`, and toggling the follow
             // switch must actually flip `chat.autoscroll`.
             const draftCell = api.state<string>(ids.CHAT_DRAFT_STATE, values.draft);
+            // R4: staged attachments. The composer writes this cell directly (the
+            // contract publishes no attachment command), so the handle only needs to
+            // exist for reads; tests seed/rewrite it like any other cell.
+            api.state<readonly ids.ChatDraftAttachment[]>(
+                ids.CHAT_ATTACHMENTS_STATE,
+                values.attachments
+            );
             // Handle kept (not just registered): `chat.autoscroll.toggle` must flip
             // the REAL cell, because the stage's follow gate reads it back.
             const autoscrollCell = api.state<boolean>(ids.CHAT_AUTOSCROLL_STATE, values.autoscroll);
@@ -443,6 +459,12 @@ export function createHarness(seed: HarnessSeed = {}): Harness {
                         }
                         return undefined;
                     }
+                    // T2: the copy command answers a truthful boolean; the component
+                    // tick tests need to seed a failed copy without stubbing the
+                    // clipboard in a jsdom environment that has none anyway.
+                    if (commandId === ids.CHAT_MESSAGE_COPY_COMMAND) {
+                        return Promise.resolve(values.copyResult ?? true);
+                    }
                     return output;
                 });
             }
@@ -460,16 +482,26 @@ export function createHarness(seed: HarnessSeed = {}): Harness {
     };
 }
 
-/** A `.station` root so the components render inside the skin they are styled for. */
-export function renderWithHarness(ui: ReactElement, seed: HarnessSeed = {}): RenderResult & Harness {
-    const harness = createHarness(seed);
-    const result = render(
-        <WorkbenchProvider instance={harness.instance}>
+/**
+ * Render UI against an ALREADY-BUILT harness instance. `renderWithHarness`
+ * creates a fresh instance per call, so an unmount/remount case (finding 5 of the
+ * multimodal review) needs this entry point to mount a second composer against
+ * the SAME global draft cells.
+ */
+export function renderInHarness(instance: Dashboard, ui: ReactElement): RenderResult {
+    return render(
+        <WorkbenchProvider instance={instance}>
             <div className="station" data-theme="ink" data-density="comfortable" data-motion="full">
                 {ui}
             </div>
         </WorkbenchProvider>
     );
+}
+
+/** A `.station` root so the components render inside the skin they are styled for. */
+export function renderWithHarness(ui: ReactElement, seed: HarnessSeed = {}): RenderResult & Harness {
+    const harness = createHarness(seed);
+    const result = renderInHarness(harness.instance, ui);
     return { ...result, ...harness };
 }
 
@@ -505,6 +537,40 @@ export const makeNotice = (
     at: 1767729600000,
     ...overrides
 });
+
+/**
+ * One staged/recorded attachment with the inert defaults filled in. `data`
+ * defaults to the 12-byte PNG header the harness validator accepts, so a chip
+ * test can render a safe thumbnail without inventing a giant payload.
+ */
+export const makeAttachment = (
+    marker: string,
+    overrides: Partial<ids.ChatDraftAttachment> = {}
+): ids.ChatDraftAttachment => {
+    const kind = overrides.kind ?? 'image';
+    const mime =
+        overrides.mime ??
+        (kind === 'pdf'
+            ? 'application/pdf'
+            : kind === 'image'
+              ? 'image/png'
+              : kind === 'video'
+                ? 'video/mp4'
+                : kind === 'audio'
+                  ? 'audio/mpeg'
+                  : 'application/octet-stream');
+
+    return {
+        id: `attachment-${marker.replace(/[^A-Za-z0-9]/g, '')}`,
+        kind,
+        marker,
+        name: kind === 'pdf' ? 'report.pdf' : 'shot.png',
+        mime,
+        size: kind === 'pdf' ? 9 : 12,
+        data: kind === 'pdf' ? 'JVBERi0xLjcK' : 'iVBORw0KGgoAAAAA',
+        ...overrides
+    };
+};
 
 /** One turn of the derived view model, with the inert defaults filled in. */
 export const makeTurn = (

@@ -7,13 +7,15 @@
 // makes the assertions exact: the transcript a test sees is the record the STORE read
 // back, so the sent body is the only place a rewrite rule can be pinned.
 //
-// WHAT THE NEW WIRE CHANGES FOR THESE CASES: a harness transcript message is
-// `{role, content}` only (src/api/harness.ts:217-220), so the per-message producing-model
-// attribution the OLD storage row carried does not survive an online round-trip; the
-// online assertions below state that explicitly instead of asserting the offline shape.
-// Forking has no harness route at all (parity issue 0005), so the three fork cases run
-// the OFFLINE store, where the feature is preserved, and one extra case pins the online
-// refusal. See ../../../../MISSING-FEATURES.md.
+// WHAT THE NEW WIRE CHANGES FOR THESE CASES: a harness transcript message carries
+// `{role, content}` plus `attachments` on USER rows (the R4 record channel), so the
+// per-message producing-model attribution the OLD storage row carried does not
+// survive an online round-trip — the online assertions below state that explicitly
+// instead of asserting the offline shape. The edit cases also pin the exactly-once
+// marker rule: a deleted marker drops its record and a duplicated one refuses the
+// rewrite. Forking has no harness route at all (parity issue 0005), so the three
+// fork cases run the OFFLINE store, where the feature is preserved, and one extra
+// case pins the online refusal. See ../../../../MISSING-FEATURES.md.
 //
 // Every expectation comes from the ported oracle (components/ChatAssistantApp.tsx):
 //   copy   :3649-3678   fork   :3680-3737   role :1966-1980, :3603-3647
@@ -258,12 +260,15 @@ describe('chat.transcript — copy', () => {
         return copied;
     };
 
-    it('copies the raw text of one turn and removes the scratch node', async () => {
+    it('copies the raw text of one turn, reports success and removes the scratch node', async () => {
         const copied = stubFallbackCopy();
         const { instance: chat } = await openConversation();
 
-        chat.execute<number, void>(CHAT_MESSAGE_COPY_COMMAND, 2);
+        const result = await chat.execute<number, Promise<boolean>>(CHAT_MESSAGE_COPY_COMMAND, 2);
 
+        // The truthful verdict behind the view's tick (R3): a successful fallback
+        // copy resolves true.
+        expect(result).toBe(true);
         await vi.waitFor(() => expect(copied).toEqual(['Hello user']));
         // the fallback cleans its scratch element up on the same tick it copies
         expect(document.querySelector('textarea')).toBeNull();
@@ -277,18 +282,22 @@ describe('chat.transcript — copy', () => {
         expect(chat.state<readonly unknown[]>(CHAT_TURNS_STATE).get()).toHaveLength(3);
 
         cells.systemDraft.set('Speak like a pirate');
-        chat.execute<number, void>(CHAT_MESSAGE_COPY_COMMAND, -1);
+        const result = await chat.execute<number, Promise<boolean>>(CHAT_MESSAGE_COPY_COMMAND, -1);
 
+        expect(result).toBe(true);
         await vi.waitFor(() => expect(copied).toEqual(['Speak like a pirate']));
     });
 
-    it('reports a rejected copy in chat.error and emits chat.error', async () => {
+    it('reports a rejected copy in chat.error, emits chat.error and resolves false', async () => {
         const copied = stubFallbackCopy(false);
         const chat = (await openConversation()).instance;
         const events = recordEvents(chat, [CHAT_ERROR_EVENT]);
 
-        chat.execute<number, void>(CHAT_MESSAGE_COPY_COMMAND, 1);
+        const result = await chat.execute<number, Promise<boolean>>(CHAT_MESSAGE_COPY_COMMAND, 1);
 
+        // Failure is reported exactly as before AND is truthfully false, so no
+        // view can mistake it for a successful copy.
+        expect(result).toBe(false);
         await vi.waitFor(() =>
             expect(chat.state<string>(CHAT_ERROR_STATE).get()).toBe('Copy blocked')
         );
@@ -298,12 +307,30 @@ describe('chat.transcript — copy', () => {
         expect(copied).toEqual([]);
     });
 
+    it('resolves false when the legacy command refuses without throwing', async () => {
+        // An engine that blocks the fallback reports that by returning false, not
+        // by throwing. That is a clean failed copy (no banner) and must still tell
+        // the view not to show the tick.
+        Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+        (document as any).execCommand = () => false;
+        const chat = (await openConversation()).instance;
+        const events = recordEvents(chat, [CHAT_ERROR_EVENT]);
+
+        const result = await chat.execute<number, Promise<boolean>>(CHAT_MESSAGE_COPY_COMMAND, 2);
+
+        expect(result).toBe(false);
+        expect(chat.state<string>(CHAT_ERROR_STATE).get()).toBe('');
+        expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([]);
+        expect(document.querySelector('textarea')).toBeNull();
+    });
+
     it('copies an out-of-range turn as empty text instead of throwing', async () => {
         const copied = stubFallbackCopy();
         const { instance: chat } = await openConversation();
 
-        chat.execute<number, void>(CHAT_MESSAGE_COPY_COMMAND, 9);
+        const result = await chat.execute<number, Promise<boolean>>(CHAT_MESSAGE_COPY_COMMAND, 9);
 
+        expect(result).toBe(true);
         await vi.waitFor(() => expect(copied).toEqual(['']));
         expect(chat.state<string>(CHAT_ERROR_STATE).get()).toBe('');
     });
@@ -598,6 +625,106 @@ describe('chat.transcript — update', () => {
         );
 
         expect(double!.calls()).toEqual([]);
+    });
+
+    // ——— recorded user attachments: exactly-once markers ————————————————————————
+    const IMAGE_RECORD = {
+        id: 'attachment-image-1',
+        kind: 'image' as const,
+        marker: '[Image 1]',
+        name: 'shot.png',
+        mime: 'image/png',
+        size: 12,
+        data: 'iVBORw0KGgoAAAAA'
+    };
+    const PDF_RECORD = {
+        id: 'attachment-pdf-1',
+        kind: 'pdf' as const,
+        marker: '[PDF 1]',
+        name: 'report.pdf',
+        mime: 'application/pdf',
+        size: 9,
+        data: 'JVBERi0xLjcK'
+    };
+    const ATTACHMENT_EDIT_RECORD = recordFixture('conv-1', {
+        messages: [
+            { role: 'system', content: 'Answer briefly' },
+            {
+                role: 'user',
+                content: 'Look [Image 1] and [PDF 1]',
+                attachments: [IMAGE_RECORD, PDF_RECORD]
+            },
+            { role: 'assistant', content: 'Hello user' }
+        ]
+    });
+
+    it('drops a recorded attachment whose marker the edit deleted', async () => {
+        const { instance: chat } = await openConversation({ record: ATTACHMENT_EDIT_RECORD });
+        double!.reset();
+
+        await chat.execute<{ index: number; content: string }, Promise<void>>(
+            CHAT_MESSAGE_UPDATE_COMMAND,
+            { index: 1, content: 'Look [Image 1]' }
+        );
+
+        // The rewrite carries ONLY the image record: the deleted [PDF 1] can never
+        // leave orphaned bytes in the rewritten conversation.
+        expect(historyWrites()).toEqual([
+            {
+                url: TRANSCRIPT_WRITE,
+                method: 'PUT',
+                body: {
+                    messages: [
+                        { role: 'system', content: 'Answer briefly' },
+                        {
+                            role: 'user',
+                            content: 'Look [Image 1]',
+                            attachments: [IMAGE_RECORD]
+                        },
+                        { role: 'assistant', content: 'Hello user' }
+                    ],
+                    if_revision: 1
+                }
+            }
+        ]);
+        // The canonical read adopts the same record; the surface shows the edit.
+        expect(chat.state<ChatTranscript>(CHAT_TRANSCRIPT_STATE).get()).toEqual([
+            { role: 'system', content: 'Answer briefly' },
+            { role: 'user', content: 'Look [Image 1]', attachments: [IMAGE_RECORD] },
+            { role: 'assistant', content: 'Hello user' }
+        ]);
+    });
+
+    it('refuses a duplicated recorded marker without a history write', async () => {
+        const { instance: chat, cells } = await openConversation({
+            record: ATTACHMENT_EDIT_RECORD
+        });
+        double!.reset();
+        const events = recordEvents(chat, [CHAT_ERROR_EVENT]);
+
+        await chat.execute<{ index: number; content: string }, Promise<void>>(
+            CHAT_MESSAGE_UPDATE_COMMAND,
+            { index: 1, content: 'Look [Image 1] and [Image 1] and [PDF 1]' }
+        );
+
+        // No PUT and no corrupted history: the editor content is rejected with the
+        // same actionable reason the composer shows, and the persisted turn keeps
+        // both records untouched for the user's correction.
+        const message =
+            'The attachment marker [Image 1] for "shot.png" appears more than once. Each attachment can be referenced exactly once; remove the duplicate marker and try again.';
+
+        expect(historyWrites()).toEqual([]);
+        expect(cells.error.get()).toBe(message);
+        expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([{ message }]);
+        expect(chat.state<ChatTranscript>(CHAT_TRANSCRIPT_STATE).get()).toEqual([
+            { role: 'system', content: 'Answer briefly' },
+            {
+                role: 'user',
+                content: 'Look [Image 1] and [PDF 1]',
+                attachments: [IMAGE_RECORD, PDF_RECORD]
+            },
+            { role: 'assistant', content: 'Hello user' }
+        ]);
     });
 });
 

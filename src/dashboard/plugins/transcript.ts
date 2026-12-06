@@ -36,6 +36,11 @@
 import { isString } from '@presource/core';
 import type { DashboardPlugin } from '@rightless/dashboards';
 import type { ChatMessage, ConversationRecord } from '../../api/conversation';
+import { copyText as writeClipboard } from '../copy';
+import {
+    duplicateAttachmentMarkerMessage,
+    reconcileAttachmentMarkers
+} from '../attachments';
 import {
     CHAT_AUTOSCROLL_TOGGLE_COMMAND,
     CHAT_ACTIVITY_SERVICE,
@@ -162,40 +167,35 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
             };
 
             // â€”â€”â€” copy â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”
-            // Resolves the turn's RAW text and hands it to the clipboard. Turn
+            // Resolves the turn's RAW text and hands it to the shared clipboard seam
+            // (`../copy`: async API first, hidden-textarea fallback second). Turn
             // index -1 is the system-prompt DRAFT turn, whose text lives in
             // `chat.systemDraft`, not in the transcript.
-            const copyText = async (content: string): Promise<void> => {
+            //
+            // T2 contract: the command resolves `boolean` — true only when the
+            // engine accepted the write. The view uses that truthful verdict to hold
+            // the copy control's tick (R3); it must never tick on a blocked copy.
+            // A rejection keeps the existing failure report (error banner +
+            // `chat.error`), and a refused legacy command is a quiet `false`.
+            const copyTurnText = async (content: string): Promise<boolean> => {
                 try {
-                    if (navigator.clipboard?.writeText) {
-                        await navigator.clipboard.writeText(content);
-                    } else {
-                        // Hidden-textarea fallback: jsdom and permission-restricted
-                        // browsers have no clipboard, and older engines only honour
-                        // the legacy command from within a user gesture.
-                        const scratch = document.createElement('textarea');
-                        scratch.value = content;
-                        scratch.style.position = 'fixed';
-                        scratch.style.opacity = '0';
-                        document.body.appendChild(scratch);
-                        scratch.select();
-                        document.execCommand('copy');
-                        document.body.removeChild(scratch);
-                    }
-                    if (alive) cells.error.set('');
+                    const copied = await writeClipboard(content);
+                    if (alive && copied) cells.error.set('');
+                    return copied;
                 } catch (reason) {
                     if (alive) report(reason);
+                    return false;
                 }
             };
 
-            api.command<number, void>(CHAT_MESSAGE_COPY_COMMAND, (index) => {
+            api.command<number, Promise<boolean>>(CHAT_MESSAGE_COPY_COMMAND, (index) => {
                 const content =
                     index === -1
                         ? cells.systemDraft.get()
                         : cells.transcript.get()[index]?.content ?? '';
-                // The clipboard call starts synchronously here, so a caller (and a
-                // test) can observe it the moment the command returns.
-                void copyText(content);
+                // The clipboard call starts synchronously inside this stack, so a
+                // caller (and a test) can observe it the moment the command returns.
+                return copyTurnText(content);
             });
 
             // â€”â€”â€” whole-history rewrites â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”
@@ -280,11 +280,51 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                 }
                 if (activity.isBusy('saving')) return Promise.resolve();
                 const transcript = cells.transcript.get();
+                // ——— recorded user-turn attachments: the same exactly-once rule ———
+                // The composer refuses a duplicate marker, and the history editor
+                // must enforce the identical rule: a rewrite that kept `attachments`
+                // while the user duplicated or deleted the marker would persist an
+                // invalid/orphaned record (the server maps marker -> bytes 1:1).
+                //
+                //   - a deleted marker removes that attachment from the record,
+                //   - a duplicated marker refuses the WHOLE edit (no PUT, banner),
+                //   - a still-single marker keeps its exact seven-field record.
+                //
+                // Assistant/system turns never carry attachments, so they only get
+                // the content change (the producing-model attribution stays).
+                const existingAttachments =
+                    existing.role === 'user' && Array.isArray(existing.attachments)
+                        ? existing.attachments
+                        : [];
+                const reconciled = reconcileAttachmentMarkers(text, existingAttachments);
+                if (reconciled.duplicates.length > 0) {
+                    if (alive) {
+                        report(new Error(duplicateAttachmentMarkerMessage(reconciled.duplicates)));
+                    }
+                    return Promise.resolve();
+                }
                 // Only `content` is rewritten: the role and the producing-model
                 // attribution of the edited turn are preserved (:3830-3832).
-                const next: ChatMessage[] = transcript.map((message, candidate) =>
-                    candidate === index ? { ...message, content: text } : message
-                );
+                const next: ChatMessage[] = transcript.map((message, candidate) => {
+                    if (candidate !== index) return message;
+                    if (existingAttachments.length === 0) {
+                        return { ...message, content: text };
+                    }
+                    if (reconciled.kept.length === 0) {
+                        // Every marker is gone: drop the field entirely rather than
+                        // persisting an empty array (the transcript codec only emits
+                        // `attachments` when there is at least one record).
+                        const { attachments: _orphaned, ...withoutAttachments } = message;
+
+                        return { ...withoutAttachments, content: text };
+                    }
+
+                    return {
+                        ...message,
+                        content: text,
+                        attachments: [...reconciled.kept]
+                    };
+                });
                 // The editor closes synchronously, whatever the PUT does next: the
                 // commit belongs to the surface that made it (:3822).
                 cells.editingIndex.set(null);

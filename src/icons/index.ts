@@ -22,6 +22,10 @@ export { CloseIcon } from '@rightless/icons';
 export { PlusIcon } from '@rightless/icons';
 export { EditIcon } from '@rightless/icons';
 export { CopyIcon } from '@rightless/icons';
+// The success glyph for the copy controls' one-second tick (components/
+// MessageTurn.tsx, components/TranscriptStream.tsx, components/markdown-code.ts
+// uses the package's string factory directly for injected blocks).
+export { CheckIcon } from '@rightless/icons';
 export { ChevronRightIcon } from '@rightless/icons';
 export { ChevronDownIcon } from '@rightless/icons';
 export { ChevronUpIcon } from '@rightless/icons';

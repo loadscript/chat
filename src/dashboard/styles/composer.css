@@ -88,7 +88,10 @@
 
 /* The real control: invisible, on top, and therefore what the browser opens and
    what a keyboard/`change` event drives. `opacity: 0` (not `display: none`) keeps
-   it focusable and keeps the native dropdown behaviour. */
+   it focusable and keeps the native dropdown behaviour. The background and
+   foreground name the skin surface and ink (not `transparent`) because the native
+   popup takes its menu colours from the control; the closed control itself is
+   invisible anyway. */
 .station .composer__pick-select {
     position: absolute;
     inset: 0;
@@ -97,11 +100,26 @@
     margin: 0;
     padding: 0;
     border: 0;
-    background: transparent;
-    color: transparent;
+    background: var(--raised);
+    color: var(--text);
     opacity: 0;
     cursor: inherit;
     appearance: none;
+}
+
+/* The native popup is painted from the <option> elements, not from the
+   invisible overlay: with no explicit option surface some browsers fall back
+   to their own white menu even inside the dark station (the white-on-white
+   dropdown). Paint the list from the skin tokens so it follows the active
+   theme, including the selected row. */
+.station .composer__pick-select option {
+    background: var(--raised);
+    color: var(--text);
+}
+
+.station .composer__pick-select option:checked {
+    background: var(--accent-soft);
+    color: var(--text);
 }
 
 .station .composer__pick-select:focus-visible {
@@ -331,4 +349,30 @@
     .station .composer__input {
         padding-block: 7px;
     }
+}
+
+/* ——— Attachment strip + inline reasons (R4) —————————————————————————————
+ * The chip list is the shared `.attachments` vocabulary from transcript.css;
+ * this file only owns the composer's placement (between the metadata line and
+ * the field) and the two inline messages. They are conditional: a composer with
+ * no attachments/reading/error keeps the exact `meta + field` child list.
+ */
+.station .composer > .attachments {
+    margin: 0;
+}
+
+.station .composer__attachment-error,
+.station .composer__attachment-status {
+    margin: 0;
+    font-size: 11px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+.station .composer__attachment-error {
+    color: var(--danger);
+}
+
+.station .composer__attachment-status {
+    color: var(--muted);
 }

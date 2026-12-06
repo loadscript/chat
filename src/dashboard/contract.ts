@@ -47,9 +47,10 @@
 //
 // Shell-owned extras (NOT part of the downstream grammar, do not reuse):
 //   region-sidebar | region-stage | region-aside   the three grid columns
-//   station-title                                  the bar's ONE versioned title
+//   station-title                                  the bar's ONE build-stamped title
 //                                                  (`layout.brand.compact`, i.e.
-//                                                  "Chat v<X.X.X>", at every width)
+//                                                  "Chat <MM.DD.HHMMSS>", at every
+//                                                  width)
 //   settings-button                                the bar's icon-only configuration
 //                                                  control (aria-haspopup="dialog")
 //   settings-dialog | -backdrop | -close | -title  the configuration popup's parts
@@ -58,7 +59,7 @@
 //                                                  where `chat.mode` and
 //                                                  `chat.providerBase` are edited)
 // The bar's chip row is the STATUS_SLOT contributions and renders only when a plugin
-// contributes one; the version moved out of a chip and into the title.
+// contributes one; the build identity moved out of a chip and into the title.
 //
 // INSPECTOR EXTRAS (feature-owned, components/ChatInspector.tsx + ConversationInspector.tsx):
 //   inspector-idle                 the quiet panel the Settings tab renders
@@ -100,7 +101,7 @@ import type { DashboardState } from '@rightless/dashboards';
 // Type-only imports: erased at build time, so pulling the wire/registry types in
 // costs the dashboard bundle nothing and keeps the view model in step with the
 // server format (full parity with the pre-rebuild UI).
-import type { AssistantMode, ChatMessage, ConversationRecord, ConversationSummary } from '../api';
+import type { AssistantMode, ChatAttachment, ChatMessage, ConversationRecord, ConversationSummary } from '../api';
 import type { AgentDefinition, ToolDefinition } from '../agents';
 
 // ——— Slot names ——————————————————————————————————————————————————————————————
@@ -152,10 +153,10 @@ export type BrandSpec = {
     /** Footer note under the grid. Not rendered by the shipped bar. */
     notice: string;
     /**
-     * THE TITLE the bar renders, at every width: "Chat v<X.X.X>". The version moved
-     * out of `chip` and into the heading, so the header says the version once and
-     * needs no chip row of its own (styles/base.css truncates this box rather than
-     * hiding it, which is what keeps the phone bar to one line).
+     * THE TITLE the bar renders, at every width: "Chat <MM.DD.HHMMSS>". The build
+     * identity moved out of `chip` and into the heading, so the header says it
+     * once and needs no chip row of its own (styles/base.css truncates this box
+     * rather than hiding it, which is what keeps the phone bar to one line).
      */
     compact: string;
 };
@@ -255,6 +256,8 @@ export type ChatCells = {
     status: DashboardState<ChatStatus>;
     error: DashboardState<string>;
     draft: DashboardState<string>;
+    /** readonly ChatDraftAttachment[] — composer attachment drafts (R4). */
+    attachments: DashboardState<readonly ChatDraftAttachment[]>;
     model: DashboardState<string>;
     models: DashboardState<readonly string[]>;
     agent: DashboardState<string>;
@@ -338,14 +341,51 @@ export type MessageRoleInput = { index: number; role: ChatRole };
 export type MessageUpdateInput = { index: number; content: string };
 
 /**
+ * One attachment in the COMPOSER draft (`chat.attachments`). Additive R4 type:
+ * it carries the seven wire fields plus the two UI-only members the composer
+ * needs while a file is being read or previewed.
+ *
+ * `data === undefined` is the READ-OR-PENDING state: the chip is on screen with a
+ * `reading` affordance and the send action stays disabled until every entry has
+ * its canonical base64. `previewUrl` is a short-lived object URL for a safe raster
+ * image; it is NEVER sent, and must be released on remove/success/mode reset.
+ *
+ * Outbound code must project this through the attachment module's
+ * `chatAttachmentRecordOf`, never spread it: a `previewUrl` on the wire would be
+ * rejected by the harness validator and could leak a blob URL into history.
+ */
+export type ChatDraftAttachment = {
+    /** Stable per composing session; unique within one turn. */
+    id: string;
+    kind: ChatAttachment['kind'];
+    marker: string;
+    name: string;
+    mime: string;
+    /** DECODED byte length the File reported before the read. */
+    size: number;
+    /** Canonical raw base64 once read; `undefined` while the read is pending. */
+    data?: string;
+    /** UI-only object URL for a safe raster thumbnail; revoked on removal. */
+    previewUrl?: string;
+};
+
+/**
  * The in-flight user bubble (`chat.pending`), null when nothing is generating.
  * Added by T3: the oracle held this in two surface-agnostic strings
  * (`pendingUser`/`streaming`) and gated the bubbles at RENDER time on a private
  * `activeSend` snapshot. As a state value the turn carries its own timestamp, so
  * the view has an exact "since when is this pending" for the loading affordance
  * and the stale-buffer rule (`at` is a wall-clock `Date.now()`).
+ *
+ * R4 adds the user's attachment records, so the pending bubble renders the same
+ * chips the recorded turn will render. The field is omitted for text-only sends,
+ * which keeps their pending object byte-identical to T3's.
  */
-export type ChatPendingTurn = { text: string; at: number };
+export type ChatPendingTurn = {
+    text: string;
+    at: number;
+    attachments?: readonly ChatAttachment[];
+};
 
 // ——— State ids ————————————————————————————————————————————————————————————————
 // Global id space: a duplicate id anywhere is rejected (`duplicate-state`), and
@@ -371,6 +411,15 @@ export const CHAT_STATUS_STATE = 'chat.status';
 export const CHAT_ERROR_STATE = 'chat.error';
 /** string — composer draft text. */
 export const CHAT_DRAFT_STATE = 'chat.draft';
+/**
+ * readonly ChatDraftAttachment[] — files staged in the composer before a send.
+ * Added by R4: drafts carry the marker already inserted in the text plus their
+ * pending/ready payload, so the chips, the send gate and the outbound records all
+ * read ONE truth. Cleared on a successful send, and restored with the draft only
+ * when a failed/cancelled turn finds the composer untouched. A mode switch keeps
+ * them (offline send rejects explicitly instead of silently discarding bytes).
+ */
+export const CHAT_ATTACHMENTS_STATE = 'chat.attachments';
 /** string — the selected provider model id. */
 export const CHAT_MODEL_STATE = 'chat.model';
 /** Agent id applied to NEW chats (see chat.agent.set; '' = none). */
@@ -383,6 +432,16 @@ export const CHAT_SYSTEM_DRAFT_STATE = 'chat.systemDraft';
 export const CHAT_EDITING_SYSTEM_STATE = 'chat.editingSystem';
 /** readonly number[] — indices of collapsed turns (immutable sets). */
 export const CHAT_COLLAPSED_TURNS_STATE = 'chat.collapsedTurns';
+/**
+ * The in-flight assistant reply's bookkeeping index inside
+ * `chat.collapsedTurns`. It is a SENTINEL, like the system-prompt draft's -1:
+ * the streaming row is not a transcript turn yet, but collapse is a view flag
+ * the operator may set at any time — including while tokens are arriving:
+ * generation never disables it. `chat.turn.toggle(-2)` records it, and the send
+ * flow folds the SETTLED assistant turn it produced before clearing the
+ * sentinel, so a reply collapsed mid-stream stays collapsed when it lands.
+ */
+export const CHAT_STREAMING_TURN_SENTINEL = -2;
 /** readonly AgentDefinition[] — the agent registry. */
 export const CHAT_AGENTS_STATE = 'chat.agents';
 /** readonly ToolDefinition[] — the tool registry. */
@@ -510,7 +569,8 @@ export const CHAT_NOTICES_SERVICE = 'chat.notices';
 //   chat.session.rename      SessionRenameInput-> void
 //   chat.message.send        void              -> Promise<void>       sends chat.draft
 //   chat.message.cancel      void              -> boolean             false = nothing in flight
-//   chat.message.copy        number            -> void                turn index
+//   chat.message.copy        number            -> Promise<boolean>   true = copied (R3)
+//                                                 -1 = system-prompt draft
 //   chat.message.fork        number            -> Promise<string>     new session id
 //   chat.message.role        MessageRoleInput  -> void
 //   chat.message.delete      number            -> void
