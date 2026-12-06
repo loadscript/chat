@@ -20,9 +20,9 @@ export { App } from './App';
 export { ChatAssistantApp } from './dashboard/ChatAssistantApp';
 export type { ChatAssistantAppProps } from './dashboard/ChatAssistantApp';
 // Version + build identity + branded titles (package.json `version` and the
-// build clock, injected as __APP_VERSION__ / __APP_BUILD_STAMP__ by
-// vite.config.ts / vitest.config.ts) so a host page can label the build without
-// parsing the bundle.
+// build instant, injected as __APP_VERSION__ / __APP_BUILD_TIMESTAMP__ by
+// vite.config.ts / vitest.config.ts and formatted in the viewer's local
+// timezone) so a host page can label the build without parsing the bundle.
 export { APP_VERSION, BUILD_STAMP, PRODUCT_TITLE, UI_LABEL } from './version';
 // Shared stroke-based SVG icon family, exported for reuse by embedders.
 export * from './icons';

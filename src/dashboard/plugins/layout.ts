@@ -39,8 +39,9 @@ const REGIONS: readonly RegionSpec[] = [
 ];
 
 // Static brand metadata for the station bar. The build identity comes from
-// src/version.ts (the build clock injected as __APP_BUILD_STAMP__), so the skin
-// never carries a hardcoded duplicate of it.
+// src/version.ts (the build instant injected as __APP_BUILD_TIMESTAMP__ and
+// formatted in the viewer's local timezone), so the skin never carries a
+// hardcoded duplicate of it.
 //
 // THE BAR RENDERS EXACTLY ONE OF THESE: `compact`, at every width (see
 // WorkstationShell.tsx's `station-title` heading). The header is simply

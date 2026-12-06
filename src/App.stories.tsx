@@ -22,8 +22,9 @@ import { Meta } from '@storybook/react';
 import { $expect, $screen, asTestStory } from '@presource/test';
 import { styledComponent } from '@presource/react';
 import { ChatAssistantApp } from './dashboard/ChatAssistantApp';
-// The same single source the station title is built from (the build clock via
-// the `__APP_BUILD_STAMP__` define, see src/version.ts). Asserting against
+// The same single source the station title is built from (the build instant via
+// the `__APP_BUILD_TIMESTAMP__` define, formatted in the viewer's local
+// timezone — see src/version.ts). Asserting against
 // `UI_LABEL` rather than a literal is what keeps this play honest on every build.
 import { UI_LABEL } from './version';
 

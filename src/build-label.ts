@@ -1,10 +1,12 @@
 // Build identity shown by the station bar: "Chat 12.06.143022".
 //
-// WHY THIS IS COMPUTED AT BUILD TIME (vite.config.ts / vitest.config.ts), NOT
-// HERE: the label names the ARTIFACT that was deployed, and the stamp must be
-// the moment the build ran — a `new Date()` in the browser would print the
-// VISITOR's clock and drift away from the deployed artifact. The Vite configs
-// compose the stamp once per build and inline it as `__APP_BUILD_STAMP__`.
+// WHY THE BUILD INJECTS ONLY A TIMESTAMP (vite.config.ts / vitest.config.ts):
+// the label names the ARTIFACT that was deployed, so the instant is the moment
+// the build ran. But the calendar fields are rendered in the VIEWER's local
+// timezone, not the build host's; a CI machine usually runs in UTC, which made
+// the stamp read hours off local time. The Vite configs inline the UNIX
+// timestamp as `__APP_BUILD_TIMESTAMP__` and src/version.ts formats it at
+// startup with formatBuildStamp.
 //
 // This module stays pure so the format is testable with a pinned timestamp
 // (build-label.test.ts) instead of freezing the clock.
@@ -14,10 +16,12 @@
 // want the published package version itself.
 
 /**
- * Month, day, hour, minute and second (MM.DD.HHMMSS) of the machine running
- * the build: 2026-12-06 14:30:22 -> "12.06.143022".
+ * Month, day, hour, minute and second (MM.DD.HHMMSS) of the given instant in
+ * the LOCAL timezone of the environment running this code:
+ * 2026-12-06 14:30:22 local -> "12.06.143022".
  *
- * Reads the LOCAL clock, i.e. "now" on the build host.
+ * In the browser that is the viewer's clock, so a build timestamp injected by a
+ * UTC CI machine still renders as the correct local wall-clock time.
  */
 export const formatBuildStamp = (date: Date): string => {
     const month = String(date.getMonth() + 1).padStart(2, '0');
