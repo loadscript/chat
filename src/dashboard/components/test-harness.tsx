@@ -171,6 +171,7 @@ const COMMAND_RETURNS: Record<string, unknown> = {
     [ids.CHAT_MESSAGE_ROLE_COMMAND]: undefined,
     [ids.CHAT_MESSAGE_DELETE_COMMAND]: undefined,
     [ids.CHAT_MESSAGE_UPDATE_COMMAND]: undefined,
+    [ids.CHAT_MESSAGE_ADD_COMMAND]: Promise.resolve(),
     [ids.CHAT_TURN_TOGGLE_COMMAND]: undefined,
     [ids.CHAT_SYSTEM_BEGIN_COMMAND]: undefined,
     [ids.CHAT_SYSTEM_SAVE_COMMAND]: Promise.resolve(),

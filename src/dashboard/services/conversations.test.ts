@@ -351,6 +351,115 @@ describe('conversation store — online mode', () => {
         });
     });
 
+    it('bootstraps a host thread before the first transcript write on an empty session', async () => {
+        const id = 'conversation-empty';
+        let threadCreated = false;
+        const transcript = {
+            // What the server holds AFTER the PUT; the read is scenario-scripted so
+            // the assertion can focus on the bootstrap ORDER and the PUT body.
+            items: [{ role: 'user', content: '', included: false }],
+            next_cursor: null,
+            revision: 0,
+            limit: 100
+        };
+
+        installHarnessRoutes([
+            {
+                path: `${BASE_URL}/sessions/${id}`,
+                method: 'GET',
+                reply: () =>
+                    ok({
+                        session: sessionRow(id, {
+                            title: 'New conversation',
+                            turn_count: 0
+                        })
+                    })
+            },
+            {
+                path: `${BASE_URL}/sessions/${id}/threads`,
+                method: 'GET',
+                reply: () => ok(pageOf(threadCreated ? [threadRow('thread-1')] : []))
+            },
+            {
+                path: `${BASE_URL}/sessions/${id}/definition`,
+                method: 'GET',
+                reply: () => ok({ definition: { entry: 'instruct', agents: ['instruct'] } })
+            },
+            {
+                path: `${BASE_URL}/sessions/${id}/threads`,
+                method: 'POST',
+                reply: () => {
+                    threadCreated = true;
+
+                    return ok({ thread: threadRow('thread-1') });
+                }
+            },
+            {
+                path: `${BASE_URL}/sessions/${id}/threads/thread-1/transcript/messages`,
+                method: 'GET',
+                reply: () => ok(transcript)
+            },
+            {
+                path: `${BASE_URL}/sessions/${id}/threads/thread-1/transcript`,
+                method: 'PUT',
+                reply: () =>
+                    ok({
+                        session_id: id,
+                        thread_id: 'thread-1',
+                        accepted_as: 'transcript',
+                        message_count: 1,
+                        revision: 1
+                    })
+            },
+            { path: `${BASE_URL}/sessions/${id}/usage`, method: 'GET', reply: () => error(500, 'usage is down') }
+        ]);
+
+        const replaced = await onlineStore().replace(id, {
+            messages: [{ role: 'user', content: '', included: false }]
+        });
+
+        // The host thread is opened FIRST — only then is the revision read and the
+        // document written. Without the bootstrap there is no thread to address and
+        // the write would be skipped.
+        expect(calls.map((call) => `${call.method} ${call.url.split('?')[0].slice(BASE_URL.length)}`)).toEqual([
+            'GET /sessions/conversation-empty/threads',
+            'GET /sessions/conversation-empty/definition',
+            'POST /sessions/conversation-empty/threads',
+            'GET /sessions/conversation-empty/threads/thread-1/transcript/messages',
+            'PUT /sessions/conversation-empty/threads/thread-1/transcript',
+            'GET /sessions/conversation-empty',
+            'GET /sessions/conversation-empty/threads',
+            'GET /sessions/conversation-empty/threads/thread-1/transcript/messages',
+            'GET /sessions/conversation-empty/usage'
+        ]);
+        expect(calls[2].body).toEqual({ agent: 'instruct' });
+        expect(calls[4].body).toEqual({
+            messages: [{ role: 'user', content: '', included: false }],
+            if_revision: 0
+        });
+        expect(replaced.messages).toEqual([{ role: 'user', content: '', included: false }]);
+    });
+
+    it('does not create a host thread for a title-only/empty replace', async () => {
+        const id = 'conversation-empty';
+        installHarnessRoutes([
+            {
+                path: `${BASE_URL}/sessions/${id}`,
+                method: 'GET',
+                reply: () => ok({ session: sessionRow(id, { title: 'Renamed', turn_count: 0 }) })
+            },
+            { path: `${BASE_URL}/sessions/${id}/threads`, method: 'GET', reply: () => ok(pageOf([])) },
+            { path: `${BASE_URL}/sessions/${id}`, method: 'PATCH', reply: () => ok({ session: sessionRow(id) }) },
+            { path: `${BASE_URL}/sessions/${id}/usage`, method: 'GET', reply: () => error(500, 'usage is down') }
+        ]);
+
+        const replaced = await onlineStore().replace(id, { title: 'Renamed', messages: [] });
+
+        expect(replaced.title).toBe('Renamed');
+        expect(calls.some((call) => call.method === 'POST' && call.url.endsWith('/threads'))).toBe(false);
+        expect(calls.some((call) => call.method === 'PUT')).toBe(false);
+    });
+
     it('reads one record through the session, thread, transcript and usage reads', async () => {
         installHealthy();
 

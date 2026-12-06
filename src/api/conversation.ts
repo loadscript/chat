@@ -105,11 +105,49 @@ export const copyChatAttachment = (attachment: ChatAttachment): ChatAttachment =
 // variant): the composer's marker text stays the model-facing prompt, while the
 // records travel beside it so both transports and history rewrites can render
 // chips without ever parsing base64 out of the text.
+//
+// `included: false` marks a DURABLE PLACEHOLDER row: a turn the user added to
+// manipulate the context tree but has not typed into yet. Only the literal
+// `false` is meaningful (it is the harness's own exclusion convention — absent
+// means included), so normal rows never carry the key and `included: true` is
+// never written by either transport. Editing a blank placeholder to real text
+// drops the flag; editing an already-excluded nonblank row keeps it.
 export type ChatMessage = {
     role: 'system' | 'user' | 'assistant';
     content: string;
     model?: string;
     attachments?: ChatAttachment[];
+    included?: boolean;
+};
+
+/**
+ * True when a row must not reach the model: an explicit `included: false`
+ * OR a blank body (the safety net — an empty provider message is never valid,
+ * whichever transport persisted it). This is the ONE predicate the offline
+ * history builder and `isUnstartedTranscript` share, so a blank placeholder
+ * cannot leak into a provider request or suppress an agent prefix.
+ */
+export const isExcludedChatMessage = (message: ChatMessage): boolean =>
+    message.included === false || message.content.trim().length === 0;
+
+/**
+ * The role a newly added TRANSCRIPT turn takes, scanning BACKWARD over the
+ * conversational rows: skipping `system` rows, a `user` turn is followed by
+ * `assistant` and an `assistant` turn by `user`; an empty or system-only
+ * transcript starts with `user`. Both the `chat.message.add` command and the
+ * transcript's `+` control label use this single rule, so one click can never
+ * disagree with the row it appends. Blank placeholder rows count as rows here:
+ * a blank user placeholder still makes the next turn an assistant one.
+ */
+export const nextChatRole = (messages: readonly ChatMessage[]): 'user' | 'assistant' => {
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+        const role = messages[index]?.role;
+        if (role === 'system') continue;
+
+        return role === 'user' ? 'assistant' : 'user';
+    }
+
+    return 'user';
 };
 
 // 'pending'  -> a turn is still in flight (the R14 poller follows it; OFFLINE only),
@@ -288,7 +326,11 @@ export const DEFAULT_CONVERSATION_TITLE = 'New conversation';
 export const CONVERSATION_TITLE_MAX_CHARS = 80;
 
 export const deriveConversationTitle = (messages: readonly ChatMessage[]): string => {
-    const firstUser = messages.find((message) => message.role === 'user');
+    // A blank user placeholder (an added-but-untyped turn) must not rename the
+    // conversation, so the first user row CONTRIBUTING text wins.
+    const firstUser = messages.find(
+        (message) => message.role === 'user' && message.content.trim().length > 0
+    );
     const firstLine = (firstUser?.content.trim().split('\n', 1)[0] ?? '').trim();
     const title = firstLine || DEFAULT_CONVERSATION_TITLE;
 

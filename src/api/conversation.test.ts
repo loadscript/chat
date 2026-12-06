@@ -16,6 +16,8 @@ import {
     TRACKED_CONVERSATIONS_KEY,
     deriveConversationTitle,
     isConversationPending,
+    isExcludedChatMessage,
+    nextChatRole,
     readTrackedConversationIds,
     storeTrackedConversationIds,
     trackConversationId,
@@ -50,6 +52,57 @@ describe('the title rule (identical to the pre-rebuild server)', () => {
         expect(deriveConversationTitle([{ role: 'user', content: '   \n  ' }])).toBe(
             DEFAULT_CONVERSATION_TITLE
         );
+    });
+
+    it('ignores a blank placeholder user turn when a later user turn has text', () => {
+        // Persisting an added-but-untyped turn must not freeze the title to the
+        // default; the first user row CONTRIBUTING text is the title source.
+        expect(
+            deriveConversationTitle([
+                { role: 'system', content: 'A prompt' },
+                { role: 'user', content: '', included: false },
+                { role: 'user', content: 'Real question' }
+            ])
+        ).toBe('Real question');
+    });
+});
+
+describe('the add-turn role alternation', () => {
+    it('starts with user on an empty or system-only transcript', () => {
+        expect(nextChatRole([])).toBe('user');
+        expect(nextChatRole([{ role: 'system', content: 'prompt' }])).toBe('user');
+    });
+
+    it('alternates from the last conversational turn, skipping system rows', () => {
+        expect(nextChatRole([{ role: 'user', content: 'question' }])).toBe('assistant');
+        expect(nextChatRole([{ role: 'assistant', content: 'answer' }])).toBe('user');
+        expect(
+            nextChatRole([
+                { role: 'assistant', content: 'answer' },
+                { role: 'system', content: 'a later system row' }
+            ])
+        ).toBe('user');
+        expect(
+            nextChatRole([
+                { role: 'system', content: 'prompt' },
+                { role: 'user', content: 'question' },
+                { role: 'assistant', content: 'answer' }
+            ])
+        ).toBe('user');
+    });
+
+    it('counts a blank placeholder row as the previous conversational turn', () => {
+        expect(nextChatRole([{ role: 'user', content: '', included: false }])).toBe('assistant');
+        expect(nextChatRole([{ role: 'assistant', content: '', included: false }])).toBe('user');
+    });
+});
+
+describe('the model-context exclusion predicate', () => {
+    it('excludes only explicit false or a blank body', () => {
+        expect(isExcludedChatMessage({ role: 'assistant', content: '', included: false })).toBe(true);
+        expect(isExcludedChatMessage({ role: 'assistant', content: 'answer' })).toBe(false);
+        expect(isExcludedChatMessage({ role: 'assistant', content: 'answer', included: true })).toBe(false);
+        expect(isExcludedChatMessage({ role: 'assistant', content: '   ' })).toBe(true);
     });
 });
 

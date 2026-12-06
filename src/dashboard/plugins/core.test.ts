@@ -50,7 +50,7 @@ import {
 } from '../contract';
 import { dashboard } from '@rightless/dashboards';
 import type { Dashboard, DashboardPlugin } from '@rightless/dashboards';
-import { createCorePlugin } from './core';
+import { createCorePlugin, isUnstartedTranscript } from './core';
 import {
     jsonResponse,
     installHarnessFrom,
@@ -507,5 +507,32 @@ describe('chat core — no region content of its own, and disposal', () => {
         expect(() => instance.service(CHAT_TOOL_STORE_SERVICE)).not.toThrow();
         expect(() => instance.service(CHAT_AGENT_STORE_SERVICE)).not.toThrow();
         instance.dispose();
+    });
+});
+
+describe('isUnstartedTranscript', () => {
+    it('is true while only system or excluded placeholder rows exist', () => {
+        expect(isUnstartedTranscript([])).toBe(true);
+        expect(isUnstartedTranscript([{ role: 'system', content: 'prompt' }])).toBe(true);
+        // An added-but-untyped turn carries no context, so the agent prefix still
+        // attaches on a transcript of [system, blank placeholder].
+        expect(
+            isUnstartedTranscript([
+                { role: 'system', content: 'prompt' },
+                { role: 'user', content: '', included: false }
+            ])
+        ).toBe(true);
+        // The blank safety net is excluded regardless of the flag.
+        expect(isUnstartedTranscript([{ role: 'assistant', content: '   ' }])).toBe(true);
+    });
+
+    it('is false once a real conversational turn exists', () => {
+        expect(isUnstartedTranscript([{ role: 'user', content: 'question' }])).toBe(false);
+        expect(
+            isUnstartedTranscript([
+                { role: 'system', content: 'prompt' },
+                { role: 'assistant', content: 'answer' }
+            ])
+        ).toBe(false);
     });
 });

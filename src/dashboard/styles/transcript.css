@@ -127,6 +127,42 @@
     text-transform: uppercase;
 }
 
+/* ——— Add-turn control ————————————————————————————————————————————————— */
+
+/* The end-of-list "+" that appends a blank user/assistant turn. margin-top:auto
+   eats the free space of a SHORT transcript, docking the control at the bottom of
+   the stage area exactly like the agent editor's end-of-list "+"; a long
+   transcript simply flows past it. It is the LAST row of the scroll container. */
+.station .stream__add {
+    display: flex;
+    flex: 0 0 auto;
+    justify-content: flex-end;
+    margin-top: auto;
+    padding-top: 2px;
+}
+
+.station .stream__add-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    min-height: 0;
+    padding: 6px 8px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    line-height: 1;
+    cursor: pointer;
+    transition: border-color 120ms ease, color 120ms ease;
+}
+
+.station .stream__add-button:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
 /* ——— Turn wrapper ————————————————————————————————————————————————————— */
 
 .station .msg {

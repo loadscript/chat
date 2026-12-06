@@ -385,11 +385,52 @@ describe('local conversation store (api/offline)', () => {
         ]);
     });
 
+    it('derives the first real title when the only previous user row is a blank placeholder', async () => {
+        seed(seededRecord('placeholder-title', {
+            title: 'New conversation',
+            messages: [{ role: 'system', content: 'be kind' }],
+            messageCount: 1
+        }));
+        // The transcript `+` flow replaces the history with a blank placeholder:
+        // durable, excluded, and NOT a title source.
+        await replaceLocalConversationMessages('placeholder-title', {
+            messages: [
+                { role: 'system', content: 'be kind' },
+                { role: 'user', content: '', included: false }
+            ]
+        });
+
+        const appended = await appendToLocalConversation('placeholder-title', {
+            messages: [
+                { role: 'user', content: 'Real question' },
+                { role: 'assistant', content: 'Real answer' }
+            ]
+        });
+        const afterAppend = (await getLocalConversation(appended.conversationId)).conversation;
+
+        // The blank placeholder must not satisfy the "already has a user turn"
+        // title guard; the first REAL user row derives the title.
+        expect(afterAppend.title).toBe('Real question');
+        expect(afterAppend.messages).toEqual([
+            { role: 'system', content: 'be kind' },
+            { role: 'user', content: '', included: false },
+            { role: 'user', content: 'Real question' },
+            { role: 'assistant', content: 'Real answer' }
+        ]);
+    });
+
     it('rejects appends that carry no user message (message-only rule)', async () => {
         seed(seededRecord('no-user', { messages: [{ role: 'system', content: 's' }], messageCount: 1 }));
         await expect(appendToLocalConversation('no-user', {})).rejects.toThrow('message or messages is required');
         await expect(
             appendToLocalConversation('no-user', { messages: [{ role: 'system', content: 'more system' }] })
+        ).rejects.toThrow('at least one user message is required');
+        // A blank placeholder is not a completed user turn either: it cannot make
+        // an append pass the required-real-user rule.
+        await expect(
+            appendToLocalConversation('no-user', {
+                messages: [{ role: 'user', content: '', included: false }]
+            })
         ).rejects.toThrow('at least one user message is required');
         // A non-existent conversation rejects with the 404 message.
         await expect(appendToLocalConversation('ghost', { message: 'hi' })).rejects.toThrow("Conversation 'ghost' not found");
@@ -427,6 +468,67 @@ describe('local conversation store (api/offline)', () => {
         });
         expect(modelled.conversation.model).toBe('override/model');
         expect(modelled.conversation.messageCount).toBe(1);
+    });
+
+    it('accepts a blank placeholder only with included:false and round-trips the flag', async () => {
+        seed(seededRecord('placeholder', {
+            title: 'Kept title',
+            messages: [{ role: 'user', content: 'Old' }],
+            messageCount: 1
+        }));
+
+        // A blank row is valid ONLY when explicitly excluded (an added-but-untyped
+        // turn). The recorded title must not move to the default.
+        const replaced = await replaceLocalConversationMessages('placeholder', {
+            messages: [{ role: 'assistant', content: '', included: false }]
+        });
+        expect(replaced.conversation.title).toBe('Kept title');
+        expect(replaced.conversation.messages).toEqual([
+            { role: 'assistant', content: '', included: false }
+        ]);
+        // The persisted map carries the flag, not a widened `true`.
+        expect(readLocalConversations().placeholder.messages).toEqual([
+            { role: 'assistant', content: '', included: false }
+        ]);
+
+        // A nonblank row can carry the exclusion too and keeps it through a rewrite.
+        const withheld = await replaceLocalConversationMessages('placeholder', {
+            messages: [{ role: 'assistant', content: 'withheld reply', included: false }]
+        });
+        expect(withheld.conversation.messages).toEqual([
+            { role: 'assistant', content: 'withheld reply', included: false }
+        ]);
+
+        // A blank UNFLAGGED row is still the invalid empty message of old.
+        await expect(
+            replaceLocalConversationMessages('placeholder', {
+                messages: [{ role: 'assistant', content: '' }]
+            })
+        ).rejects.toThrow('messages must be an array of valid chat messages');
+    });
+
+    it('derives the title from the first text-bearing user turn, skipping a placeholder', async () => {
+        seed(seededRecord('title-placeholder', {
+            title: 'Custom title',
+            messages: [{ role: 'user', content: 'Old' }],
+            messageCount: 1
+        }));
+
+        // A replacement consisting only of placeholders keeps the recorded title.
+        const placeholderOnly = await replaceLocalConversationMessages('title-placeholder', {
+            messages: [{ role: 'user', content: '', included: false }]
+        });
+        expect(placeholderOnly.conversation.title).toBe('Custom title');
+
+        const replaced = await replaceLocalConversationMessages('title-placeholder', {
+            messages: [
+                { role: 'user', content: '', included: false },
+                { role: 'assistant', content: '', included: false },
+                { role: 'user', content: 'Real question' }
+            ]
+        });
+
+        expect(replaced.conversation.title).toBe('Real question');
     });
 
     it('treats usage as a lifetime aggregate on replacement (omitted keeps, supplied accumulates)', async () => {

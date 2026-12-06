@@ -310,7 +310,12 @@ export type HarnessProviderOptions = {
 const lastUserInput = (messages: readonly ChatMessage[]): string => {
     for (let index = messages.length - 1; index >= 0; index -= 1) {
         const message = messages[index];
-        if (message.role === 'user') return message.content;
+        // An excluded/blank placeholder is not a turn the model answers; the
+        // composed user turn is the last INCLUDED user row.
+        if (message.role !== 'user') continue;
+        if (message.included === false || message.content.trim().length === 0) continue;
+
+        return message.content;
     }
 
     return '';

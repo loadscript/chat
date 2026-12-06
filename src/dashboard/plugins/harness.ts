@@ -76,6 +76,8 @@ export type SeedMessage = {
     content: string;
     model?: string;
     attachments?: ChatAttachment[];
+    /** Durable blank-placeholder exclusion (transcript `+` add flow). */
+    included?: boolean;
 };
 
 export type SeedRecord = {
@@ -374,6 +376,15 @@ type WireSession = {
     turn_count?: number;
     usage?: Record<string, number>;
     messages: SeedMessage[];
+    /**
+     * True once a HOST thread exists for this session. Seeded conversations with
+     * messages imply one; a session created empty stays thread-less (the real
+     * harness opens a thread only when a task or an explicit POST asks for one),
+     * which is exactly the state the transcript `+` bootstrap repair handles.
+     */
+    thread_created?: boolean;
+    /** The created host thread's id; absent means the seeded/derived `thread-1`. */
+    thread_id?: string;
     agent_models: Record<string, string>;
     instruction: string | null;
     tools: Array<{ name: string; description: string; tags: string[] }>;
@@ -417,7 +428,7 @@ const sessionRow = (session: WireSession) => ({
 });
 
 const threadRow = (session: WireSession) => ({
-    id: 'thread-1',
+    id: session.thread_id ?? 'thread-1',
     agent: 'instruct',
     origin: 'host',
     status: 'idle',
@@ -830,7 +841,36 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                 }
 
                 if (suffix === 'threads' && method === 'GET') {
-                    return jsonResponse(200, pageOf(session.messages.length > 0 ? [threadRow(session)] : []));
+                    const hasThread = session.thread_created === true || session.messages.length > 0;
+
+                    return jsonResponse(200, pageOf(hasThread ? [threadRow(session)] : []));
+                }
+
+                if (suffix === 'threads' && method === 'POST') {
+                    // `POST /sessions/{id}/threads` opens the conversation's HOST
+                    // thread (the transcript `+` bootstrap). The double keeps ONE
+                    // host thread per session — enough to prove the flow creates a
+                    // thread before writing, while the roster still starts EMPTY
+                    // for a fresh session so a missing bootstrap cannot pass.
+                    const body = respond(init);
+
+                    session.thread_created = true;
+                    // A created host thread gets a DISTINCT id, so a later submit
+                    // proves it targets the thread the bootstrap opened rather than
+                    // a hard-coded default.
+                    session.thread_id = session.thread_id ?? 'thread-created-1';
+
+                    return jsonResponse(201, {
+                        thread: {
+                            ...threadRow(session),
+                            session_id: session.id,
+                            agent: String(body.agent ?? 'instruct'),
+                            invocation_ids: [],
+                            invocation_ids_truncated: false,
+                            transcript_revision: 0,
+                            revision: 0
+                        }
+                    });
                 }
 
                 if (suffix.startsWith('threads/')) {
@@ -846,9 +886,13 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                                 // send or history rewrite exercises the same hydration
                                 // path the real server does (api/harness.ts
                                 // messagesFromTranscript).
-                                session.messages.map(({ role, content, attachments }) => ({
+                                // INCLUSION ROUND-TRIP: `included: false` on a blank
+                                // placeholder survives the double exactly like the
+                                // harness's own `HarnessMessage.included`.
+                                session.messages.map(({ role, content, attachments, included }) => ({
                                     role,
                                     content,
+                                    ...(included === false ? { included: false as const } : {}),
                                     ...(attachments === undefined || attachments.length === 0
                                         ? {}
                                         : { attachments })
@@ -874,6 +918,7 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                         session.messages = messages.map((message) => ({
                             role: message.role,
                             content: message.content,
+                            ...(message.included === false ? { included: false as const } : {}),
                             ...(message.attachments === undefined ||
                             message.attachments.length === 0
                                 ? {}
@@ -1074,6 +1119,14 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                 if (suffix === 'tasks' && method === 'POST') {
                     const body = respond(init);
                     const input = String(body.input ?? '');
+                    // HONOR the requested thread: a conversation's submit names the
+                    // thread the history belongs to, and the receipt/replay must
+                    // report the SAME id (a submit without one opens a new host
+                    // thread, which the double models as 'thread-1').
+                    const threadId =
+                        typeof body.thread_id === 'string' && body.thread_id.length > 0
+                            ? body.thread_id
+                            : 'thread-1';
                     // R4: the submit body's attachments are COMMITTED onto the
                     // user message by the real server. The double must do the same
                     // or the canonical read after the run silently drops the bytes
@@ -1081,6 +1134,8 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                     const attachments = Array.isArray(body.attachments)
                         ? (body.attachments as ChatAttachment[])
                         : [];
+                    // The run opens the named host thread if it was not created yet.
+                    session.thread_created = true;
 
                     turnCounter += 1;
                     const turnId = `turn-${turnCounter}`;
@@ -1104,7 +1159,7 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                     session.updated_ms += 1000;
                     session.revision += 1;
 
-                    const turn: PendingTurn = { turnId, sessionId: session.id, threadId: 'thread-1', input, reply, ops: [], delivered: false };
+                    const turn: PendingTurn = { turnId, sessionId: session.id, threadId, input, reply, ops: [], delivered: false };
 
                     turns.push(turn);
 
@@ -1120,7 +1175,7 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                         session_id: session.id,
                         turn_id: turnId,
                         status: 'queued',
-                        thread_id: 'thread-1',
+                        thread_id: threadId,
                         session_revision: session.revision,
                         accepted_at: session.updated_ms,
                         links: { turn: 't', turns: 'ts', thread: 'th', stream: 's' }
@@ -1318,9 +1373,10 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                 model: session.model,
                 status: session.status,
                 messageCount: session.messages.length,
-                messages: session.messages.map(({ role, content, model, attachments }) => ({
+                messages: session.messages.map(({ role, content, model, attachments, included }) => ({
                     role,
                     content,
+                    ...(included === false ? { included: false as const } : {}),
                     ...(model === undefined ? {} : { model }),
                     ...(attachments === undefined || attachments.length === 0
                         ? {}

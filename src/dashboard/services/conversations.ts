@@ -79,6 +79,7 @@ import type {
 import {
     configureHarnessApiRoot,
     createHarnessConversation,
+    createHarnessConversationThread,
     deleteHarnessConversation,
     forgetHarnessSession,
     listHarnessConversations,
@@ -280,7 +281,17 @@ export function createConversationStore(
             const threads = await listHarnessThreads(id);
             const thread = selectConversationThread(threads.items);
 
-            if (thread !== null) {
+            // A fresh session has no host thread, so there is no transcript
+            // document to address and the PUT below would be skipped. Bootstrap
+            // the ENTRY agent's host thread whenever there is a history to write;
+            // a title-only/empty replace must NOT open one (a thread is a real
+            // conversation resource, not a side effect of renaming).
+            if (thread === null && input.messages.length > 0) {
+                const threadId = await createHarnessConversationThread(id);
+                const revision = await readHarnessTranscriptRevision(id, threadId);
+
+                await writeHarnessTranscript(id, threadId, input.messages, revision);
+            } else if (thread !== null) {
                 // The optimistic lock is read from the same transcript the PUT
                 // replaces, so a concurrent writer's newer document is REFUSED
                 // rather than silently overwritten (the contract's own rule).

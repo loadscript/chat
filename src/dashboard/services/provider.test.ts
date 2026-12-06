@@ -9,7 +9,8 @@
 // src/api/provider.test.ts:19-28; the cancelled streams use a scripted reader so
 // the abort reason is deterministic instead of engine-dependent.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createProviderClient } from './provider';
+import { createHarnessProviderClient, createProviderClient } from './provider';
+import { installHarness, recordFixture, TEST_HARNESS_ROOT } from '../plugins/harness';
 
 const BASE_URL = 'http://test.local/providers/private/v1';
 
@@ -318,5 +319,52 @@ describe('provider service — streaming', () => {
         await expect(
             createProviderClient(BASE_URL).stream({ model: 'openai/gpt-5.6-sol', messages: question, onDelta: () => undefined })
         ).rejects.toThrow('provider offline');
+    });
+});
+
+describe('provider service — online last-user selection', () => {
+    afterEach(() => {
+        vi.unstubAllGlobals();
+    });
+
+    it('skips excluded and blank trailing user rows and submits the real input', async () => {
+        const transport = installHarness({
+            records: [recordFixture('conv-last-user', {
+                messages: [
+                    { role: 'user', content: 'real question' },
+                    { role: 'assistant', content: 'prior answer' }
+                ]
+            })]
+        });
+        const client = createHarnessProviderClient({ socketFactory: transport.socketFactory });
+
+        const result = await client.stream({
+            model: 'alpha/flash',
+            sessionId: 'conv-last-user',
+            messages: [
+                { role: 'user', content: 'real question' },
+                { role: 'assistant', content: 'prior answer' },
+                // The transcript `+` placeholder and a blank safety-net row both
+                // trail the real user input; neither is a turn the model answers.
+                { role: 'user', content: '', included: false },
+                { role: 'assistant', content: '   ', included: false },
+                { role: 'user', content: ' \n ' }
+            ],
+            onDelta: () => undefined
+        });
+
+        // The real turn is submitted — not an empty/excluded trailing row.
+        expect(transport.callsFor(`${TEST_HARNESS_ROOT}/sessions/conv-last-user/tasks`)).toEqual([
+            {
+                url: `${TEST_HARNESS_ROOT}/sessions/conv-last-user/tasks`,
+                method: 'POST',
+                body: { input: 'real question', thread_id: 'thread-1' }
+            }
+        ]);
+        expect(result).toEqual({
+            content: 'Hello user',
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            aborted: false
+        });
     });
 });

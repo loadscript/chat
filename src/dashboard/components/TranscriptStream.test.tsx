@@ -9,11 +9,14 @@ import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
     CHAT_EDITING_INDEX_STATE,
+    CHAT_MESSAGE_ADD_COMMAND,
     CHAT_MESSAGE_COPY_COMMAND,
+    CHAT_STATUS_STATE,
     CHAT_STREAMING_STATE,
     CHAT_STREAMING_TURN_SENTINEL,
     CHAT_SYSTEM_BEGIN_COMMAND,
     CHAT_TURNS_STATE,
+    type ChatStatus,
     type ChatTurn
 } from '../contract';
 import { COPY_FEEDBACK_MS } from '../copy';
@@ -289,5 +292,100 @@ describe('control suppression while the record is being rewritten', () => {
         expect(screen.getByTestId('message-content-0')).not.toBeNull();
         expect(screen.queryByTestId('copy-message-0')).toBeNull();
         expect(screen.queryByTestId('delete-message-0')).toBeNull();
+    });
+});
+
+describe('the add-turn control', () => {
+    const active = { ...providerSeed, activeSessionId: 'conv-1' };
+
+    it('is the final row, labels the alternating role and dispatches chat.message.add', () => {
+        const turns = [makeTurn(1, 'assistant', 'An answer')];
+        const view = renderWithHarness(<TranscriptStream />, { ...active, turns });
+        const button = screen.getByTestId('add-message');
+
+        // The control is the LAST child of the log; the button inside it carries
+        // the accessible name the current transcript implies.
+        expect(screen.getByTestId('transcript').lastElementChild?.className).toBe('stream__add');
+        expect(screen.getByTestId('transcript').lastElementChild?.contains(button)).toBe(true);
+        expect(button.getAttribute('aria-label')).toBe('Add user message');
+        expect(button.getAttribute('title')).toBe('Add user message');
+        expect(button.querySelector('svg[data-icon="plus"]')).not.toBeNull();
+
+        fireEvent.click(button);
+        expect(view.callsOf(CHAT_MESSAGE_ADD_COMMAND)).toEqual([undefined]);
+    });
+
+    it('alternates the label after a user turn and starts with user on an empty transcript', () => {
+        const view = renderWithHarness(<TranscriptStream />, {
+            ...active,
+            turns: [makeTurn(0, 'user', 'A question')]
+        });
+        expect(screen.getByTestId('add-message').getAttribute('aria-label')).toBe(
+            'Add assistant message'
+        );
+
+        act(() => {
+            view.write<readonly ChatTurn[]>(CHAT_TURNS_STATE, []);
+        });
+        expect(screen.getByTestId('add-message').getAttribute('aria-label')).toBe(
+            'Add user message'
+        );
+    });
+
+    it('is absent on the new-chat surface', () => {
+        renderWithHarness(<TranscriptStream />, { ...providerSeed, activeSessionId: null });
+        expect(screen.queryByTestId('add-message')).toBeNull();
+    });
+
+    it('is absent while saving, sending/streaming or editing', () => {
+        const turns = [makeTurn(0, 'user', 'question')];
+        const saving = renderWithHarness(<TranscriptStream />, {
+            ...active,
+            turns,
+            status: 'saving'
+        });
+        expect(saving.queryByTestId('add-message')).toBeNull();
+        cleanup();
+
+        const sending = renderWithHarness(<TranscriptStream />, {
+            ...active,
+            turns,
+            status: 'sending',
+            streaming: ''
+        });
+        expect(sending.queryByTestId('add-message')).toBeNull();
+        cleanup();
+
+        const streaming = renderWithHarness(<TranscriptStream />, {
+            ...active,
+            turns,
+            status: 'streaming',
+            streaming: 'partial'
+        });
+        expect(streaming.queryByTestId('add-message')).toBeNull();
+        cleanup();
+
+        const editing = renderWithHarness(<TranscriptStream />, {
+            ...active,
+            turns,
+            editingIndex: 0
+        });
+        expect(editing.queryByTestId('add-message')).toBeNull();
+    });
+
+    it('appears again when the surface returns to idle', () => {
+        const view = renderWithHarness(<TranscriptStream />, {
+            ...active,
+            turns: [makeTurn(0, 'user', 'question')],
+            status: 'saving'
+        });
+        expect(view.queryByTestId('add-message')).toBeNull();
+
+        act(() => {
+            view.write<ChatStatus>(CHAT_STATUS_STATE, 'idle');
+        });
+        expect(screen.getByTestId('add-message').getAttribute('aria-label')).toBe(
+            'Add assistant message'
+        );
     });
 });

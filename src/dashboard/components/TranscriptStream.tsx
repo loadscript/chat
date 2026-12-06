@@ -26,10 +26,12 @@ import { useCallback, useRef, useState } from 'react';
 import type { MouseEvent, RefObject } from 'react';
 import type { ChatTurn } from '../contract';
 import {
+    CHAT_ACTIVE_SESSION_STATE,
     CHAT_COLLAPSED_TURNS_STATE,
     CHAT_EDITING_INDEX_STATE,
     CHAT_EDITING_SYSTEM_STATE,
     CHAT_MODEL_STATE,
+    CHAT_MESSAGE_ADD_COMMAND,
     CHAT_MESSAGE_COPY_COMMAND,
     CHAT_PENDING_STATE,
     CHAT_STATUS_STATE,
@@ -44,13 +46,14 @@ import {
     type ChatPendingTurn,
     type ChatStatus
 } from '../contract';
+import { nextChatRole } from '../../api/conversation';
 import { useDashboardValue } from '../state-hooks';
 import { useWorkbench } from '../workbench';
 import { ChatAttachmentChips } from './ChatAttachmentChips';
 import { MessageTurn, useStickyStrip } from './MessageTurn';
 import { InlineEdit } from './InlineEdit';
 import { useModelLabels } from './ModelPicker';
-import { CheckIcon, CopyIcon } from '../../icons';
+import { CheckIcon, CopyIcon, PlusIcon } from '../../icons';
 import { useCopyFeedback } from './useCopyFeedback';
 
 // Stable empty list: `useSyncExternalStore` compares snapshots by reference.
@@ -77,6 +80,7 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
     const pending = useDashboardValue<ChatPendingTurn | null>(CHAT_PENDING_STATE);
     const streaming = useDashboardValue<string>(CHAT_STREAMING_STATE);
     const status = useDashboardValue<ChatStatus>(CHAT_STATUS_STATE);
+    const activeSessionId = useDashboardValue<string | null>(CHAT_ACTIVE_SESSION_STATE);
     const systemDraft = useDashboardValue<string>(CHAT_SYSTEM_DRAFT_STATE);
     const editingSystem = useDashboardValue<boolean>(CHAT_EDITING_SYSTEM_STATE);
     const model = useDashboardValue<string>(CHAT_MODEL_STATE);
@@ -138,6 +142,19 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
     };
 
     const anyEditing = editingIndex !== null || editingSystem || turns.some((turn) => turn.editing);
+
+    // ——— the add-turn control ——————————————————————————————————————————————
+    // One `+` at the end of the list appends a blank turn; the ROLE alternates
+    // from the last conversational row (`nextChatRole`), so no second button is
+    // needed. It exists only on an open, idle conversation: while a save owns
+    // the record, while a reply is in flight, while any inline editor is open,
+    // or on the new-chat surface there is no coherent row to append.
+    const addRole = nextChatRole(turns.map((turn) => turn.message));
+    const addVisible =
+        activeSessionId !== null && status === 'idle' && !inFlight && !anyEditing;
+    const addMessage = () => {
+        void instance.execute<void, Promise<void>>(CHAT_MESSAGE_ADD_COMMAND);
+    };
 
     // ——— the system-prompt draft turn (sticky sentinel index -1) ——————————————
     // It leads the chat even when EMPTY, showing the literal placeholder
@@ -412,6 +429,29 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
                 <li className="stream__empty" data-testid="empty-chat-state">
                     <strong>Start a conversation</strong>
                     <span>Ask the assistant anything to create your first chat.</span>
+                </li>
+            ) : null}
+
+            {/* ——— add turn —————————————————————————————————————————————— */}
+            {/* The ONE trailing `+`: it appends a blank row of the ROLE the
+                conversation alternates to (`nextChatRole`), persists it, and the
+                domain plugin focuses its inline editor. Hidden whenever the record
+                is being rewritten, a reply is in flight, an editor is open, or no
+                conversation is selected. The margin-top:auto on `.stream__add`
+                docks a short transcript's control at the bottom of the free stage
+                area, exactly like the agent editor's end-of-list "+". */}
+            {addVisible ? (
+                <li className="stream__add">
+                    <button
+                        type="button"
+                        className="stream__add-button"
+                        aria-label={`Add ${addRole} message`}
+                        title={`Add ${addRole} message`}
+                        data-testid="add-message"
+                        onClick={addMessage}
+                    >
+                        <PlusIcon size={14} />
+                    </button>
                 </li>
             ) : null}
         </ol>

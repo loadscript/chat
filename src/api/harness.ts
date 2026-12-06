@@ -41,6 +41,7 @@ import {
     cancelSession,
     createSession,
     createSessionAgent,
+    createSessionThread,
     createSessionTool,
     deleteSession,
     deleteSessionTool,
@@ -216,6 +217,12 @@ export const usageFromHarness = (
  * marker-only text with no chips after reload. Each record is shape-checked and
  * copied into the seven-field view model; malformed rows are omitted rather than
  * becoming a chip whose payload is not a string.
+ *
+ * BLANK PLACEHOLDER ROWS ARE KEPT ONLY WHEN EXCLUDED (the transcript `+` add
+ * flow): `included: false` is durable context-tree state the editor must be able
+ * to reopen, so a flagged empty row survives the projection and keeps its flag.
+ * An empty row WITHOUT the flag is dropped as before — it is not a message the
+ * model ever saw, and carrying it would fabricate a blank turn on reload.
  */
 export const messagesFromTranscript = (entries: readonly HarnessTranscriptMessage[]): ChatMessage[] => {
     const messages: ChatMessage[] = [];
@@ -224,7 +231,7 @@ export const messagesFromTranscript = (entries: readonly HarnessTranscriptMessag
         if (entry.role !== 'system' && entry.role !== 'user' && entry.role !== 'assistant') continue;
         const role = entry.role;
         const content = typeof entry.content === 'string' ? entry.content : '';
-        if (content.length === 0) continue;
+        if (content.length === 0 && entry.included !== false) continue;
         const attachments =
             entry.role === 'user' && Array.isArray(entry.attachments)
                 ? entry.attachments.filter(isChatAttachment).map(copyChatAttachment)
@@ -232,6 +239,7 @@ export const messagesFromTranscript = (entries: readonly HarnessTranscriptMessag
         messages.push({
             role,
             content,
+            ...(entry.included === false ? { included: false } : {}),
             ...(attachments.length > 0 ? { attachments } : {})
         });
     }
@@ -247,12 +255,19 @@ export const messagesFromTranscript = (entries: readonly HarnessTranscriptMessag
  * the storage-only `model` attribution is still stripped), and a user turn with
  * attachments carries the exact seven wire fields so a reload or a history
  * rewrite cannot lose the recorded chips.
+ *
+ * `included: false` is emitted for a flagged row AND for any whitespace-only
+ * body (the safety net: the harness rejects nothing, but an empty provider
+ * message is meaningless, and the transcript `+` add flow is exactly an empty
+ * row that must stay excluded until typed into). `included: true` is NEVER
+ * emitted — absent is the included state.
  */
 export const transcriptFromMessages = (
     messages: readonly ChatMessage[]
 ): Array<{
     role: ChatMessage['role'];
     content: string;
+    included?: boolean;
     attachments?: HarnessAttachmentRecord[];
 }> =>
     messages.map((message) => {
@@ -260,10 +275,13 @@ export const transcriptFromMessages = (
             message.role === 'user' && Array.isArray(message.attachments)
                 ? message.attachments.filter(isChatAttachment).map(copyChatAttachment)
                 : [];
+        const excluded =
+            message.included === false || message.content.trim().length === 0;
 
         return {
             role: message.role,
             content: message.content,
+            ...(excluded ? { included: false } : {}),
             ...(attachments.length > 0 ? { attachments } : {})
         };
     });
@@ -415,6 +433,25 @@ export const selectConversationThread = (threads: readonly HarnessThreadRow[]): 
 /** The roster of a session's threads (bounded first page). */
 export const listHarnessThreads = (sessionId: string): Promise<Page<HarnessThreadRow>> =>
     listThreads(sessionId, { limit: HARNESS_PAGE_SIZE });
+
+/**
+ * Open the conversation's HOST thread on a session that has none yet.
+ *
+ * A fresh harness session starts with no transcript AND no host thread, so the
+ * whole-history PUT has no thread to address and a first history write (the
+ * transcript `+` add flow) would silently do nothing. The contract's
+ * `POST /sessions/{id}/threads` requires a member of the frozen definition; the
+ * ENTRY agent is the only correct member (same resolve the model PATCH and the
+ * answer fold use — see `entryAgentId`), never a rank or a literal.
+ *
+ * Returns the created thread's id, which the caller addresses immediately.
+ */
+export const createHarnessConversationThread = async (sessionId: string): Promise<string> => {
+    const agent = await entryAgentId(sessionId);
+    const thread = await createSessionThread(sessionId, { agent });
+
+    return thread.id;
+};
 
 /** The whole transcript of one thread (paged walk, bounded at 1000 entries). */
 export const readHarnessTranscript = async (sessionId: string, threadId: string): Promise<ChatMessage[]> => {

@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     configureHarnessApiRoot,
     createHarnessConversation,
+    createHarnessConversationThread,
     entryAgentId,
     harnessApiRoot,
     harnessApiRootSetting,
@@ -29,6 +30,7 @@ import {
     submitHarnessTask,
     summaryFromSession,
     textOfTurnDisplay,
+    transcriptFromMessages,
     usageFromHarness,
     writeHarnessTranscript
 } from './harness';
@@ -192,6 +194,49 @@ describe('projections (wire -> view model)', () => {
             { role: 'system', content: 'prompt' },
             { role: 'user', content: 'question' },
             { role: 'assistant', content: 'answer' }
+        ]);
+    });
+
+    it('keeps a blank row only when it is excluded, preserving the flag', () => {
+        const messages = messagesFromTranscript([
+            { role: 'system', content: 'prompt' },
+            // An added-but-untyped turn: blank, but durable context-tree state.
+            { role: 'user', content: '', included: false },
+            // A nonblank row can be excluded too; both the content and the flag
+            // survive the projection.
+            { role: 'assistant', content: 'withheld reply', included: false },
+            // A blank unflagged row is not a turn the model ever saw.
+            { role: 'assistant', content: '' }
+        ] as never);
+
+        expect(messages).toEqual([
+            { role: 'system', content: 'prompt' },
+            { role: 'user', content: '', included: false },
+            { role: 'assistant', content: 'withheld reply', included: false }
+        ]);
+    });
+
+    it('projects messages back to the transcript document, emitting exclusion but never included:true', () => {
+        expect(
+            transcriptFromMessages([
+                { role: 'system', content: 'prompt' },
+                { role: 'user', content: '', included: false },
+                { role: 'assistant', content: 'withheld', included: false },
+                { role: 'assistant', content: 'answer' },
+                // Safety net: an empty or whitespace-only body is always excluded
+                // on the wire.
+                { role: 'user', content: '' },
+                { role: 'assistant', content: '   ' },
+                { role: 'user', content: 'text', included: true }
+            ])
+        ).toEqual([
+            { role: 'system', content: 'prompt' },
+            { role: 'user', content: '', included: false },
+            { role: 'assistant', content: 'withheld', included: false },
+            { role: 'assistant', content: 'answer' },
+            { role: 'user', content: '', included: false },
+            { role: 'assistant', content: '   ', included: false },
+            { role: 'user', content: 'text' }
         ]);
     });
 
@@ -638,6 +683,41 @@ describe('the conversation reads and writes', () => {
             ],
             if_revision: 5
         });
+    });
+
+    it('creates a host thread for the entry agent on a session that has none', async () => {
+        installFetch([
+            {
+                match: (url, method) =>
+                    method === 'GET' && url === `${ROOT}/sessions/sess-thread/definition`,
+                reply: () =>
+                    jsonResponse(200, {
+                        definition: {
+                            entry: 'instruct',
+                            agents: ['instruct']
+                        }
+                    })
+            },
+            {
+                match: (url, method) =>
+                    method === 'POST' && url === `${ROOT}/sessions/sess-thread/threads`,
+                reply: () => jsonResponse(201, { thread: { id: 'thread-created' } })
+            }
+        ]);
+
+        const threadId = await createHarnessConversationThread('sess-thread');
+
+        expect(threadId).toBe('thread-created');
+        // The entry agent comes from the frozen definition, never roster position
+        // or a rank; the POST names exactly that member.
+        expect(calls).toEqual([
+            { url: `${ROOT}/sessions/sess-thread/definition`, method: 'GET', body: null },
+            {
+                url: `${ROOT}/sessions/sess-thread/threads`,
+                method: 'POST',
+                body: { agent: 'instruct' }
+            }
+        ]);
     });
 
     it('reads no system prompt until the member actually carries an override', async () => {

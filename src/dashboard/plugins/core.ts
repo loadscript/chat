@@ -41,6 +41,7 @@ import { arrayEach } from '@presource/core';
 import type { DashboardPlugin, DashboardState } from '@rightless/dashboards';
 import { readStoredAgents, type AgentDefinition, type ToolDefinition } from '../../agents';
 import { loadAssistantSettings, saveAssistantSettings } from '../../api/offline';
+import { isExcludedChatMessage } from '../../api/conversation';
 import type { ConversationRecord, ConversationSummary } from '../../api/conversation';
 import { createToolStore } from '../services/registries';
 import {
@@ -337,7 +338,10 @@ export const resolveAgentPrefix = (
 
 /** True while a transcript holds no conversational turn (agent blocks attach then). */
 export const isUnstartedTranscript = (transcript: ChatTranscript): boolean =>
-    transcript.every((message) => message.role === 'system');
+    // A blank/excluded placeholder row is NOT a started conversation: it carries
+    // no model context, so an agent prefix must still attach when the transcript
+    // is only [system?, blank added turn].
+    transcript.every((message) => message.role === 'system' || isExcludedChatMessage(message));
 
 // ——— The plugin ————————————————————————————————————————————————————————————————
 

@@ -230,8 +230,12 @@ const LOCAL_DEFAULT_MODEL = '';
 // Title rule mirrored from the server handler (chat-assistant.ts):
 // first LINE (trimmed) of the first user turn, capped at 80 chars
 // (77 + "..."), "New conversation" when no user turn contributes a title.
+// BLANK user placeholders (an added-but-untyped turn) are skipped: persisting
+// one must never rename the conversation.
 const localTitleFromMessages = (messages: ChatMessage[]): string => {
-    const firstUser = messages.find((message) => message.role === 'user');
+    const firstUser = messages.find(
+        (message) => message.role === 'user' && message.content.trim().length > 0
+    );
     const firstLine = (firstUser?.content.trim().split('\n', 1)[0] ?? '').trim();
     const title = firstLine || 'New conversation';
     return title.length > 80 ? `${title.slice(0, 77)}...` : title;
@@ -245,6 +249,12 @@ const isLocalChatRole = (value: unknown): value is ChatMessage['role'] =>
 // non-blank string content are required; an optional model attribution must
 // be a non-blank string. Content and model are trimmed on persistence.
 //
+// PLACEHOLDER ROWS: a blank content row is accepted ONLY when it carries the
+// literal `included: false` (an added-but-untyped turn manipulated into the
+// context tree). The exclusion flag is preserved so the provider filter and the
+// harness projection can keep it out of model context. A blank UNFLAGGED row is
+// still rejected — the pre-existing rule that empty messages never persist.
+//
 // Attachments (R4) are USER-only and must all be valid seven-field records; a
 // history rewrite round-trips them unchanged so an offline record that somehow
 // carries attachments (a seeded fixture, a future import) never loses them on an
@@ -256,7 +266,11 @@ const localParseMessages = (value: unknown): ChatMessage[] | null => {
         if (typeof candidate !== 'object' || candidate === null) return null;
         const role = (candidate as ChatMessage).role;
         const content = (candidate as ChatMessage).content;
-        if (!isLocalChatRole(role) || typeof content !== 'string' || content.trim().length === 0) return null;
+        // Only the literal `false` is meaningful; `included: true` is ignored
+        // and never written (the stored key must stay absent on normal rows).
+        const excluded = (candidate as ChatMessage).included === false;
+        if (!isLocalChatRole(role) || typeof content !== 'string') return null;
+        if (content.trim().length === 0 && !excluded) return null;
         const model = (candidate as ChatMessage).model;
         if (model !== undefined && (typeof model !== 'string' || model.trim().length === 0)) return null;
         const rawAttachments = (candidate as ChatMessage).attachments;
@@ -268,6 +282,7 @@ const localParseMessages = (value: unknown): ChatMessage[] | null => {
         messages.push({
             role,
             content: content.trim(),
+            ...(excluded ? { included: false as const } : {}),
             ...(model !== undefined ? { model: model.trim() } : {}),
             ...(rawAttachments === undefined || rawAttachments.length === 0
                 ? {}
@@ -433,7 +448,9 @@ const localBuildIncomingMessages = (body: ConversationPostRequest): { messages: 
         ? [...explicitMessages, { role: 'user' as const, content: body.message!.trim() }]
         : explicitMessages;
 
-    if (!messages.some((message) => message.role === 'user')) {
+    // A real (NONBLANK) user row is the requirement: an added placeholder is
+    // durable transcript state, not a turn that can complete an append.
+    if (!messages.some((message) => message.role === 'user' && message.content.trim().length > 0)) {
         return { messages: [], error: 'at least one user message is required' };
     }
 
@@ -468,7 +485,12 @@ export const appendToLocalConversation = async (
     ];
     const updated: ConversationRecord = {
         ...existing,
-        title: existing.messages.some((message) => message.role === 'user')
+        // Only a NONBLANK user row means the conversation already had a title
+        // source. A blank placeholder (the add-turn flow) must not block the
+        // first real append from deriving one.
+        title: existing.messages.some(
+            (message) => message.role === 'user' && message.content.trim().length > 0
+        )
             ? existing.title
             : localTitleFromMessages(messageResult.messages),
         model,
@@ -523,8 +545,15 @@ export const replaceLocalConversationMessages = async (
 
     const updated: ConversationRecord = {
         ...existing,
+        // A blank PLACEHOLDER user row contributes no title: when the replacement
+        // carries only placeholders the recorded title survives (an added-but-
+        // untyped turn must never rename the conversation).
         title: request.title?.trim()
-            || (messages.some((message) => message.role === 'user') ? localTitleFromMessages(messages) : existing.title),
+            || (messages.some(
+                (message) => message.role === 'user' && message.content.trim().length > 0
+            )
+                ? localTitleFromMessages(messages)
+                : existing.title),
         model: request.model?.trim() || existing.model,
         // A history rewrite settles the conversation unless the caller keeps it
         // in flight (mirrors the server handler).

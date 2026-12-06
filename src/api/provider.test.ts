@@ -94,6 +94,43 @@ describe('provider API client', () => {
         });
     });
 
+    it('excludes placeholder rows from the provider request', async () => {
+        (fetch as any).mockResolvedValueOnce(sseResponse([
+            'data: {"choices":[{"index":0,"delta":{"content":"Answer"}}]}\n\n',
+            'data: [DONE]\n\n'
+        ]));
+
+        await streamProviderChatCompletion(
+            'http://test.local/providers/private/v1',
+            'openai/gpt-5.6-sol',
+            [
+                { role: 'system', content: 'Prompt' },
+                // An added-but-untyped turn is durable tree state, not context.
+                { role: 'user', content: '', included: false },
+                // A nonblank excluded row is withheld too.
+                { role: 'assistant', content: 'withheld', included: false },
+                // The blank safety net (an empty unflagged row) never travels.
+                { role: 'assistant', content: '   ' },
+                { role: 'user', content: 'Question' }
+            ],
+            () => undefined
+        );
+
+        expect(fetch).toHaveBeenCalledWith('http://test.local/providers/private/v1/chat/completions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                model: 'openai/gpt-5.6-sol',
+                stream: true,
+                stream_options: { include_usage: true },
+                messages: [
+                    { role: 'system', content: 'Prompt' },
+                    { role: 'user', content: 'Question' }
+                ]
+            })
+        });
+    });
+
     it('strips the storage-only per-message model attribution from the outgoing history', async () => {
         // Persisted messages can carry ChatMessage.model (the "which model produced
         // this response" marker); strict OpenAI-compatible providers reject unknown

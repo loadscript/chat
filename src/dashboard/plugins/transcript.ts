@@ -35,6 +35,7 @@
 // edited it (it survives a reload there) while touching nothing in the new one.
 import { isString } from '@presource/core';
 import type { DashboardPlugin } from '@rightless/dashboards';
+import { nextChatRole } from '../../api/conversation';
 import type { ChatMessage, ConversationRecord } from '../../api/conversation';
 import { copyText as writeClipboard } from '../copy';
 import {
@@ -48,6 +49,7 @@ import {
     CHAT_COMPOSER_FOCUS_COMMAND,
     CHAT_EPOCH_SERVICE,
     CHAT_ERROR_EVENT,
+    CHAT_MESSAGE_ADD_COMMAND,
     CHAT_MESSAGE_COPY_COMMAND,
     CHAT_MESSAGE_DELETE_COMMAND,
     CHAT_MESSAGE_FORK_COMMAND,
@@ -92,11 +94,16 @@ export const switchMessageRole = (
     assistantModel: string
 ): ChatMessage => {
     if (message.role === 'system' || role === 'system') return message;
-    if (role === 'user') return { role: 'user', content: message.content };
+    // A blank placeholder stays EXCLUDED through a role flip: the row still has
+    // no text, so dropping the flag would persist an empty unflagged message the
+    // stores reject and the provider must never see.
+    const exclusion = message.included === false ? { included: false as const } : {};
+    if (role === 'user') return { role: 'user', content: message.content, ...exclusion };
     return {
         role: 'assistant',
         content: message.content,
-        ...(assistantModel ? { model: assistantModel } : {})
+        ...(assistantModel ? { model: assistantModel } : {}),
+        ...exclusion
     };
 };
 
@@ -136,10 +143,16 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
              * `selected()?.conversationId === record.conversationId` guard
              * (:3633, :3777, :3841); the row is refreshed in the namespace that
              * performed the write so the edit stays discoverable.
+             *
+             * `focusIndex` is the ADD flow's new row: after a canonical save the
+             * default collapse set would fold it (it is not the latest assistant
+             * reply), so the row is force-expanded and its editor opened. Every
+             * other rewrite passes nothing and keeps the original behaviour.
              */
             const applyRewrite = (
                 record: ConversationRecord,
-                guard: ChatGuard
+                guard: ChatGuard,
+                focusIndex?: number
             ): void => {
                 if (!alive || !epoch.namespaceCurrent(guard)) return;
                 const frozen: readonly ChatMessage[] = Object.freeze([...record.messages]);
@@ -151,8 +164,22 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                     // A rewrite can shift indices (a deletion, a role swap that
                     // moves the latest assistant reply), so the collapse set
                     // re-seeds from the canonical record.
-                    cells.collapsedTurns.set(defaultCollapsedIndices(frozen));
-                    cells.editingIndex.set(null);
+                    const collapsed = defaultCollapsedIndices(frozen);
+                    if (
+                        focusIndex !== undefined &&
+                        focusIndex >= 0 &&
+                        focusIndex < frozen.length
+                    ) {
+                        // The freshly added row is expanded and its editor open on
+                        // the surface that asked for it — never a collapsed blank.
+                        cells.collapsedTurns.set(
+                            Object.freeze(collapsed.filter((index) => index !== focusIndex))
+                        );
+                        cells.editingIndex.set(focusIndex);
+                    } else {
+                        cells.collapsedTurns.set(collapsed);
+                        cells.editingIndex.set(null);
+                    }
                     cells.usage.set(record.usage ?? null);
                 }
                 cells.sessions.set((previous) =>
@@ -205,7 +232,10 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
              * the same three steps with the same `savingEdit` guard
              * (:3569-3601, :3614-3647, :3818-3853).
              */
-            const rewriteHistory = async (messages: ChatMessage[]): Promise<void> => {
+            const rewriteHistory = async (
+                messages: ChatMessage[],
+                focusIndex?: number
+            ): Promise<void> => {
                 const sessionId = cells.activeSessionId.get();
                 // A new-chat surface has no record to rewrite: the oracle returned
                 // on `!record` (:3571, :3823).
@@ -219,7 +249,7 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                 activity.begin('saving');
                 try {
                     const record = await store.replace(sessionId, { messages });
-                    applyRewrite(record, guard);
+                    applyRewrite(record, guard, focusIndex);
                 } catch (reason) {
                     if (alive && epoch.namespaceCurrent(guard)) report(reason);
                 } finally {
@@ -266,6 +296,26 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                 return rewriteHistory(next);
             });
 
+            // ——— add: one blank user/assistant turn, no composer ————————————————
+            // Appends a DURABLE placeholder row (never an ephemeral draft): the
+            // role alternates from the last conversational row via `nextChatRole`,
+            // `included: false` keeps it out of model context until the user types,
+            // and the canonical rewrite then focuses its inline editor with the row
+            // expanded. Deleting/role-switching/editing the row stay on the normal
+            // per-turn controls. No active session means there is no record to
+            // rewrite, so the control is a quiet no-op (the surface hides it).
+            api.command<void, Promise<void>>(CHAT_MESSAGE_ADD_COMMAND, () => {
+                if (cells.activeSessionId.get() === null) return Promise.resolve();
+                if (activity.isBusy('saving')) return Promise.resolve();
+                const transcript = cells.transcript.get();
+                const next: ChatMessage[] = [
+                    ...transcript,
+                    { role: nextChatRole(transcript), content: '', included: false }
+                ];
+
+                return rewriteHistory(next, next.length - 1);
+            });
+
             api.command<MessageUpdateInput, Promise<void>>(CHAT_MESSAGE_UPDATE_COMMAND, (input) => {
                 const index = input?.index ?? -1;
                 const existing = cells.transcript.get()[index];
@@ -305,10 +355,24 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                 }
                 // Only `content` is rewritten: the role and the producing-model
                 // attribution of the edited turn are preserved (:3830-3832).
+                // INCLUSION: a blank placeholder becomes context the moment it
+                // gains text, so its `included: false` flag is dropped; an already
+                // nonblank excluded row KEEPS the flag (editing its words does not
+                // silently re-include a turn the user excluded).
+                const wasBlank = existing.content.trim().length === 0;
+                const withEditedContent = (
+                    message: ChatMessage,
+                    patch: Partial<ChatMessage> = {}
+                ): ChatMessage => {
+                    const edited: ChatMessage = { ...message, ...patch, content: text };
+                    if (wasBlank) delete edited.included;
+
+                    return edited;
+                };
                 const next: ChatMessage[] = transcript.map((message, candidate) => {
                     if (candidate !== index) return message;
                     if (existingAttachments.length === 0) {
-                        return { ...message, content: text };
+                        return withEditedContent(message);
                     }
                     if (reconciled.kept.length === 0) {
                         // Every marker is gone: drop the field entirely rather than
@@ -316,14 +380,10 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                         // `attachments` when there is at least one record).
                         const { attachments: _orphaned, ...withoutAttachments } = message;
 
-                        return { ...withoutAttachments, content: text };
+                        return withEditedContent(withoutAttachments);
                     }
 
-                    return {
-                        ...message,
-                        content: text,
-                        attachments: [...reconciled.kept]
-                    };
+                    return withEditedContent(message, { attachments: [...reconciled.kept] });
                 });
                 // The editor closes synchronously, whatever the PUT does next: the
                 // commit belongs to the surface that made it (:3822).

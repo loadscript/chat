@@ -30,10 +30,13 @@ import {
     CHAT_CELLS_SERVICE,
     CHAT_COLLAPSED_TURNS_STATE,
     CHAT_COMPOSER_FOCUS_COMMAND,
+    CHAT_DRAFT_STATE,
     CHAT_EDITING_INDEX_STATE,
     CHAT_ERROR_EVENT,
     CHAT_ERROR_STATE,
+    CHAT_MESSAGE_ADD_COMMAND,
     CHAT_MESSAGE_COPY_COMMAND,
+    CHAT_MESSAGE_SEND_COMMAND,
     CHAT_MESSAGE_DELETE_COMMAND,
     CHAT_MESSAGE_FORK_COMMAND,
     CHAT_MESSAGE_ROLE_COMMAND,
@@ -140,6 +143,8 @@ async function openConversation(
         writeGate?: () => Promise<void>;
         /** 'online' is the default; 'offline' runs the browser-local store. */
         mode?: 'online' | 'offline';
+        /** OFFLINE provider base (a send needs a configured stream route). */
+        providerBase?: string;
         select?: boolean;
     } = {}
 ): Promise<{ instance: Dashboard; double: FetchDouble; cells: ChatCells }> {
@@ -154,7 +159,7 @@ async function openConversation(
         // The fork cases need the browser-local store, which has NO network seam, so
         // a no-op double keeps the call assertions meaningful ('nothing was sent')
         // instead of undefined.
-        seedSettings('offline');
+        seedSettings('offline', options.providerBase);
         upsertLocalConversation(base);
         fetchDouble = installHarness({ records: [] });
     } else {
@@ -530,6 +535,400 @@ describe('chat.transcript — delete', () => {
         expect(chat.state<ChatTranscript>(CHAT_TRANSCRIPT_STATE).get()).toEqual(
             onlineMessages(SOURCE_RECORD)
         );
+    });
+});
+
+// ——— add a blank turn —————————————————————————————————————————————————————————————————
+
+describe('chat.transcript — add', () => {
+    it('appends the alternating blank role, persists it excluded, and focuses its editor', async () => {
+        const { instance: chat, cells } = await openConversation();
+        double!.reset();
+
+        await chat.execute<void, Promise<void>>(CHAT_MESSAGE_ADD_COMMAND);
+
+        // The record had system/user/assistant, so the next conversational role is
+        // `user`. A blank row is persisted ONLY with the exclusion flag.
+        expect(historyWrites()).toEqual([
+            {
+                url: TRANSCRIPT_WRITE,
+                method: 'PUT',
+                body: {
+                    messages: [
+                        { role: 'system', content: 'Answer briefly' },
+                        { role: 'user', content: 'Hello assistant' },
+                        { role: 'assistant', content: 'Hello user' },
+                        { role: 'user', content: '', included: false }
+                    ],
+                    if_revision: 1
+                }
+            }
+        ]);
+        // The surface adopts the canonical record, opens the new row's editor and
+        // keeps it expanded (the default fold would have collapsed it).
+        expect(chat.state<ChatTranscript>(CHAT_TRANSCRIPT_STATE).get()).toEqual([
+            { role: 'system', content: 'Answer briefly' },
+            { role: 'user', content: 'Hello assistant' },
+            { role: 'assistant', content: 'Hello user' },
+            { role: 'user', content: '', included: false }
+        ]);
+        expect(chat.state<number | null>(CHAT_EDITING_INDEX_STATE).get()).toBe(3);
+        expect(chat.state<readonly number[]>(CHAT_COLLAPSED_TURNS_STATE).get()).toEqual([0, 1]);
+
+        // A SECOND add flips to assistant, because the blank user row now counts
+        // as the previous conversational turn.
+        double!.reset();
+        await chat.execute<void, Promise<void>>(CHAT_MESSAGE_ADD_COMMAND);
+        expect(historyWrites()).toEqual([
+            {
+                url: TRANSCRIPT_WRITE,
+                method: 'PUT',
+                body: {
+                    messages: [
+                        { role: 'system', content: 'Answer briefly' },
+                        { role: 'user', content: 'Hello assistant' },
+                        { role: 'assistant', content: 'Hello user' },
+                        { role: 'user', content: '', included: false },
+                        { role: 'assistant', content: '', included: false }
+                    ],
+                    if_revision: 1
+                }
+            }
+        ]);
+        expect(chat.state<number | null>(CHAT_EDITING_INDEX_STATE).get()).toBe(4);
+    });
+
+    it('drops the exclusion when the blank row is edited to text', async () => {
+        const { instance: chat } = await openConversation();
+        await chat.execute<void, Promise<void>>(CHAT_MESSAGE_ADD_COMMAND);
+        double!.reset();
+
+        await chat.execute<{ index: number; content: string }, Promise<void>>(
+            CHAT_MESSAGE_UPDATE_COMMAND,
+            { index: 3, content: 'A real question' }
+        );
+
+        // The placeholder became context: the wire has no `included` key on it.
+        expect(historyWrites()).toEqual([
+            {
+                url: TRANSCRIPT_WRITE,
+                method: 'PUT',
+                body: {
+                    messages: [
+                        { role: 'system', content: 'Answer briefly' },
+                        { role: 'user', content: 'Hello assistant' },
+                        { role: 'assistant', content: 'Hello user' },
+                        { role: 'user', content: 'A real question' }
+                    ],
+                    if_revision: 1
+                }
+            }
+        ]);
+        expect(chat.state<ChatTranscript>(CHAT_TRANSCRIPT_STATE).get()).toEqual([
+            { role: 'system', content: 'Answer briefly' },
+            { role: 'user', content: 'Hello assistant' },
+            { role: 'assistant', content: 'Hello user' },
+            { role: 'user', content: 'A real question' }
+        ]);
+        expect(chat.state<number | null>(CHAT_EDITING_INDEX_STATE).get()).toBeNull();
+    });
+
+    it('keeps the exclusion when a nonblank excluded row is edited', async () => {
+        const withheld = recordFixture('conv-1', {
+            messages: [
+                { role: 'user', content: 'question' },
+                { role: 'assistant', content: 'withheld reply', included: false }
+            ]
+        });
+        const { instance: chat } = await openConversation({ record: withheld });
+        double!.reset();
+
+        await chat.execute<{ index: number; content: string }, Promise<void>>(
+            CHAT_MESSAGE_UPDATE_COMMAND,
+            { index: 1, content: 'edited but still withheld' }
+        );
+
+        expect(historyWrites()).toEqual([
+            {
+                url: TRANSCRIPT_WRITE,
+                method: 'PUT',
+                body: {
+                    messages: [
+                        { role: 'user', content: 'question' },
+                        {
+                            role: 'assistant',
+                            content: 'edited but still withheld',
+                            included: false
+                        }
+                    ],
+                    if_revision: 1
+                }
+            }
+        ]);
+    });
+
+    it('preserves the exclusion through a role switch of a blank row', async () => {
+        const { instance: chat } = await openConversation();
+        await chat.execute<void, Promise<void>>(CHAT_MESSAGE_ADD_COMMAND);
+        double!.reset();
+
+        await chat.execute<{ index: number; role: 'assistant' }, Promise<void>>(
+            CHAT_MESSAGE_ROLE_COMMAND,
+            { index: 3, role: 'assistant' }
+        );
+
+        expect(historyWrites()).toEqual([
+            {
+                url: TRANSCRIPT_WRITE,
+                method: 'PUT',
+                body: {
+                    messages: [
+                        { role: 'system', content: 'Answer briefly' },
+                        { role: 'user', content: 'Hello assistant' },
+                        { role: 'assistant', content: 'Hello user' },
+                        { role: 'assistant', content: '', included: false }
+                    ],
+                    if_revision: 1
+                }
+            }
+        ]);
+        expect(chat.state<ChatTranscript>(CHAT_TRANSCRIPT_STATE).get()[3]).toEqual({
+            role: 'assistant',
+            content: '',
+            included: false
+        });
+    });
+
+    it('bootstraps a host thread when the online session has none', async () => {
+        const empty = recordFixture('conv-empty', {
+            title: 'New conversation',
+            messages: [],
+            messageCount: 0
+        });
+        const { instance: chat } = await openConversation({ record: empty });
+        // The session was created without a transcript, so the roster is empty.
+        expect(double!.callsFor('/sessions/conv-empty/threads').filter((call) => call.method === 'GET')).toHaveLength(1);
+        double!.reset();
+
+        await chat.execute<void, Promise<void>>(CHAT_MESSAGE_ADD_COMMAND);
+
+        // The host thread is opened for the frozen definition's ENTRY agent, then
+        // the blank turn is written into it.
+        const threadPosts = double!
+            .callsFor('/sessions/conv-empty/threads')
+            .filter((call) => call.method === 'POST');
+        expect(threadPosts).toEqual([
+            {
+                url: `${TEST_HARNESS_ROOT}/sessions/conv-empty/threads`,
+                method: 'POST',
+                body: { agent: 'instruct' }
+            }
+        ]);
+        expect(
+            double!
+                .callsFor('/sessions/conv-empty/threads/thread-created-1/transcript')
+                .filter((call) => call.method === 'PUT')
+        ).toEqual([
+            {
+                url: `${TEST_HARNESS_ROOT}/sessions/conv-empty/threads/thread-created-1/transcript`,
+                method: 'PUT',
+                body: {
+                    messages: [{ role: 'user', content: '', included: false }],
+                    if_revision: 1
+                }
+            }
+        ]);
+        // The canonical re-read keeps the placeholder and opens its editor.
+        expect(chat.state<ChatTranscript>(CHAT_TRANSCRIPT_STATE).get()).toEqual([
+            { role: 'user', content: '', included: false }
+        ]);
+        expect(chat.state<number | null>(CHAT_EDITING_INDEX_STATE).get()).toBe(0);
+    });
+
+    it('sends into the bootstrapped host thread and never uses the blank placeholder as input', async () => {
+        const empty = recordFixture('conv-empty-send', {
+            title: 'New conversation',
+            messages: [],
+            messageCount: 0
+        });
+        const { instance: chat, cells } = await openConversation({ record: empty });
+        cells.model.set('alpha/flash');
+        await chat.execute<void, Promise<void>>(CHAT_MESSAGE_ADD_COMMAND);
+        cells.draft.set('Follow-up');
+        double!.reset();
+
+        await chat.execute<void, Promise<void>>(CHAT_MESSAGE_SEND_COMMAND);
+
+        // The next submit targets the SAME host thread the add bootstrap opened
+        // (the double gives created threads a distinct id), and its input is the
+        // real composer text — the blank placeholder is transcript state only.
+        expect(
+            double!
+                .callsFor('/sessions/conv-empty-send/tasks')
+                .filter((call) => call.method === 'POST')
+        ).toEqual([
+            {
+                url: `${TEST_HARNESS_ROOT}/sessions/conv-empty-send/tasks`,
+                method: 'POST',
+                body: { input: 'Follow-up', thread_id: 'thread-created-1' }
+            }
+        ]);
+        // The canonical settle keeps the placeholder beside the completed pair.
+        expect(chat.state<ChatTranscript>(CHAT_TRANSCRIPT_STATE).get()).toEqual([
+            { role: 'user', content: '', included: false },
+            { role: 'user', content: 'Follow-up' },
+            { role: 'assistant', content: 'Hello user' }
+        ]);
+    });
+
+    it('persists a blank placeholder into the OFFLINE store', async () => {
+        const { instance: chat } = await openConversation({ mode: 'offline' });
+
+        await chat.execute<void, Promise<void>>(CHAT_MESSAGE_ADD_COMMAND);
+
+        // The local store accepts a blank row only because it is flagged, and
+        // round-trips the flag into the canonical record.
+        expect(chat.state<ChatTranscript>(CHAT_TRANSCRIPT_STATE).get()).toEqual([
+            { role: 'system', content: 'Answer briefly' },
+            { role: 'user', content: 'Hello assistant' },
+            { role: 'assistant', content: 'Hello user', model: 'test/model' },
+            { role: 'user', content: '', included: false }
+        ]);
+        expect(chat.state<number | null>(CHAT_EDITING_INDEX_STATE).get()).toBe(3);
+    });
+
+    it('no-ops on the new-chat surface (no record to rewrite)', async () => {
+        const { instance: chat } = await openConversation({ select: false });
+        double!.reset();
+
+        await chat.execute<void, Promise<void>>(CHAT_MESSAGE_ADD_COMMAND);
+
+        expect(double!.calls()).toEqual([]);
+        expect(chat.state<ChatTranscript>(CHAT_TRANSCRIPT_STATE).get()).toEqual([]);
+        expect(chat.state<number | null>(CHAT_EDITING_INDEX_STATE).get()).toBeNull();
+    });
+
+    // ——— the add placeholder is durable but OUT of the model context ————————
+    const providerRequests = (): unknown[] =>
+        double!
+            .callsFor(`${TEST_PROVIDER_URL}/chat/completions`)
+            .filter((call) => call.method === 'POST')
+            .map((call) => call.body);
+
+    it('keeps the blank placeholder out of the next OFFLINE provider request', async () => {
+        const { instance: chat, cells } = await openConversation({
+            mode: 'offline',
+            providerBase: TEST_PROVIDER_URL
+        });
+        await vi.waitFor(() => expect(cells.model.get()).toBe('alpha/flash'));
+        await chat.execute<void, Promise<void>>(CHAT_MESSAGE_ADD_COMMAND);
+        double!.reset();
+
+        cells.draft.set('A real follow-up');
+        await chat.execute<void, Promise<void>>(CHAT_MESSAGE_SEND_COMMAND);
+
+        // The blank user row stays in the transcript (durable tree state) but the
+        // provider request carries only real messages plus the composed turn.
+        expect(providerRequests()).toEqual([
+            {
+                model: 'alpha/flash',
+                stream: true,
+                stream_options: { include_usage: true },
+                messages: [
+                    { role: 'system', content: 'Answer briefly' },
+                    { role: 'user', content: 'Hello assistant' },
+                    { role: 'assistant', content: 'Hello user' },
+                    { role: 'user', content: 'A real follow-up' }
+                ]
+            }
+        ]);
+        expect(chat.state<ChatTranscript>(CHAT_TRANSCRIPT_STATE).get()).toEqual([
+            { role: 'system', content: 'Answer briefly' },
+            { role: 'user', content: 'Hello assistant' },
+            { role: 'assistant', content: 'Hello user', model: 'test/model' },
+            { role: 'user', content: '', included: false },
+            { role: 'user', content: 'A real follow-up' },
+            { role: 'assistant', content: 'Hello user', model: 'alpha/flash' }
+        ]);
+    });
+
+    it('keeps an agent prefix attached when the transcript is only system + a blank placeholder', async () => {
+        const systemOnly = recordFixture('conv-system', {
+            title: 'New conversation',
+            model: 'alpha/flash',
+            messages: [{ role: 'system', content: 'Answer briefly' }],
+            messageCount: 1
+        });
+        const { instance: chat, cells } = await openConversation({
+            mode: 'offline',
+            providerBase: TEST_PROVIDER_URL,
+            record: systemOnly
+        });
+        await vi.waitFor(() => expect(cells.model.get()).toBe('alpha/flash'));
+        cells.agents.set(
+            Object.freeze([
+                {
+                    id: 'agent-1',
+                    name: 'Helper',
+                    systemPrompt: 'Agent prompt',
+                    messages: [],
+                    tools: []
+                }
+            ])
+        );
+        cells.agent.set('agent-1');
+        await chat.execute<void, Promise<void>>(CHAT_MESSAGE_ADD_COMMAND);
+        double!.reset();
+
+        cells.draft.set('A real follow-up');
+        await chat.execute<void, Promise<void>>(CHAT_MESSAGE_SEND_COMMAND);
+
+        // `isUnstartedTranscript` treats the blank placeholder as no turn, so the
+        // agent block still replaces the leading system row; the placeholder itself
+        // is still dropped from the model request.
+        expect(providerRequests()).toEqual([
+            {
+                model: 'alpha/flash',
+                stream: true,
+                stream_options: { include_usage: true },
+                messages: [
+                    { role: 'system', content: 'Agent prompt' },
+                    { role: 'user', content: 'A real follow-up' }
+                ]
+            }
+        ]);
+    });
+
+    it('puts the edited placeholder INTO the next OFFLINE provider request', async () => {
+        const { instance: chat, cells } = await openConversation({
+            mode: 'offline',
+            providerBase: TEST_PROVIDER_URL
+        });
+        await vi.waitFor(() => expect(cells.model.get()).toBe('alpha/flash'));
+        await chat.execute<void, Promise<void>>(CHAT_MESSAGE_ADD_COMMAND);
+        await chat.execute<{ index: number; content: string }, Promise<void>>(
+            CHAT_MESSAGE_UPDATE_COMMAND,
+            { index: 3, content: 'Added context' }
+        );
+        double!.reset();
+
+        cells.draft.set('A real follow-up');
+        await chat.execute<void, Promise<void>>(CHAT_MESSAGE_SEND_COMMAND);
+
+        expect(providerRequests()).toEqual([
+            {
+                model: 'alpha/flash',
+                stream: true,
+                stream_options: { include_usage: true },
+                messages: [
+                    { role: 'system', content: 'Answer briefly' },
+                    { role: 'user', content: 'Hello assistant' },
+                    { role: 'assistant', content: 'Hello user' },
+                    { role: 'user', content: 'Added context' },
+                    { role: 'user', content: 'A real follow-up' }
+                ]
+            }
+        ]);
     });
 });
 

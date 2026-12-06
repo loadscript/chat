@@ -31,6 +31,7 @@
 //   session-entry-{id}        one conversation row in the sidebar, {id} = the
 //                             session id exactly as stored (conversationId)
 //   transcript                the transcript list container
+//   add-message               the transcript's trailing add-turn control (+)
 //   message-turn-{index}      one rendered turn, {index} = ChatTurn.index as a
 //                             decimal, 0-based, no padding
 //   turn-controls-{index}     the control row of that same turn
@@ -575,6 +576,10 @@ export const CHAT_NOTICES_SERVICE = 'chat.notices';
 //   chat.message.role        MessageRoleInput  -> void
 //   chat.message.delete      number            -> void
 //   chat.message.update      MessageUpdateInput-> void                auto-save on blur
+//   chat.message.add         void              -> Promise<void>       append a blank turn
+//                                                 (role alternates from the last turn;
+//                                                 the turn is editable, focused and
+//                                                 excluded from model context until typed)
 //   chat.turn.toggle         number            -> void                collapse expand
 //   chat.system.begin        void              -> void
 //   chat.system.save         void              -> Promise<void>
@@ -621,6 +626,14 @@ export const CHAT_MESSAGE_FORK_COMMAND = 'chat.message.fork';
 export const CHAT_MESSAGE_ROLE_COMMAND = 'chat.message.role';
 export const CHAT_MESSAGE_DELETE_COMMAND = 'chat.message.delete';
 export const CHAT_MESSAGE_UPDATE_COMMAND = 'chat.message.update';
+/**
+ * Append one blank user/assistant turn to the open conversation, without the
+ * composer. The role alternates from the previous conversational row (see
+ * `nextChatRole` in ../../api/conversation.ts), the row persists immediately
+ * with `included: false` so it never reaches the model until typed into, and the
+ * transcript plugin focuses its inline editor. No active session = no-op.
+ */
+export const CHAT_MESSAGE_ADD_COMMAND = 'chat.message.add';
 
 export const CHAT_TURN_TOGGLE_COMMAND = 'chat.turn.toggle';
 

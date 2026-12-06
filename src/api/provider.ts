@@ -112,8 +112,16 @@ export async function fetchProviderModels(baseUrl: string): Promise<ProviderMode
 // carry storage-only metadata (the per-message `model` attribution used to mark
 // which model produced each response — see chat-assistant.ts), and strict
 // OpenAI-compatible providers reject unknown fields on messages.
+//
+// CONTEXT PLACEHOLDERS ARE DROPPED HERE, at the point the provider request is
+// assembled: a row flagged `included: false` (an added-but-untyped turn) or a
+// blank body (the safety net for a legacy/empty row) is never sent as an empty
+// provider message. The row stays in the transcript — it is durable context-tree
+// state — only the model request omits it.
 const toProviderMessages = (messages: ChatMessage[]): Array<Pick<ChatMessage, 'role' | 'content'>> =>
-    messages.map(({ role, content }) => ({ role, content }));
+    messages
+        .filter((message) => message.included !== false && message.content.trim().length > 0)
+        .map(({ role, content }) => ({ role, content }));
 
  // POST {url} with stream: true and the complete conversation history. The
  // provider injects credentials itself (key rotation lives in the private
