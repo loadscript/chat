@@ -303,7 +303,10 @@ export function ChatStage() {
     // Deletion and prompt persistence own a changing record, so the turn chrome
     // disappears for the duration (the oracle's `showControls = !deleting() &&
     // !savingSystemPrompt()`, 4405). Provider waiting/streaming deliberately does
-    // NOT: generation must never make the dashboard look frozen.
+    // NOT: generation must never make the dashboard look frozen. A live
+    // regeneration is the one streaming-time exception, but its gate lives in
+    // TranscriptStream (it must override this prop, which is `true` during
+    // 'sending') rather than in this status-only computation.
     const showControls = status !== 'saving';
 
     return (

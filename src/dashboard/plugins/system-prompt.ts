@@ -51,6 +51,7 @@ import {
 } from '../contract';
 import {
     defaultCollapsedIndices,
+    isRegenerating,
     mergeSummary,
     summaryFromRecord
 } from './core';
@@ -91,6 +92,12 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
                 cells.editingSystem.set(false);
                 cells.systemDraft.set(text);
                 if (!text) return;
+                // A live regeneration owns the transcript: offline this save is a
+                // whole-history PUT, so committing it now would be silently reverted
+                // by the regeneration's completion write (the same lost-update race
+                // the transcript commands guard against). The draft text stays for a
+                // retry once the regeneration settles.
+                if (isRegenerating(cells)) return;
                 // The prompt PUT/create owns the conversation until it settles: a
                 // second edit or a send must not race it and overwrite the history
                 // the prompt is being prepended to (:3230, and the matching

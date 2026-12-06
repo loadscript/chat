@@ -21,8 +21,11 @@ import {
     harnessApiRootSetting,
     listHarnessConversations,
     messagesFromTranscript,
+    projectHarnessTranscript,
     readHarnessConversation,
     readHarnessSystemPrompt,
+    readHarnessTranscript,
+    readHarnessTranscriptEntries,
     readHarnessTurnText,
     selectConversationThread,
     setHarnessConversationModel,
@@ -32,7 +35,8 @@ import {
     textOfTurnDisplay,
     transcriptFromMessages,
     usageFromHarness,
-    writeHarnessTranscript
+    writeHarnessTranscript,
+    type HarnessTranscriptMessage
 } from './harness';
 
 const ROOT = '/v1/harness';
@@ -404,6 +408,124 @@ describe('projections (wire -> view model)', () => {
         // With no populated thread at all, the pool falls back to the roster and
         // the tie-break keeps the choice total.
         expect(selectConversationThread([{ ...empty, id: 'b' }, { ...empty, id: 'a' }] as never)?.id).toBe('a');
+    });
+});
+
+describe('the raw transcript read and its projection map', () => {
+    // A raw transcript that exercises every rule the projection owns: a tool row
+    // (dropped), a blank placeholder (`included:false`, kept WITH its flag), a
+    // blank unflagged row (dropped), plus durable ids and reasoning that the chat
+    // view model must not expose.
+    const RAW_TRANSCRIPT_ITEMS = [
+        { role: 'system', content: 'You are a helpful assistant.', messageId: 'msg-system' },
+        { role: 'user', content: 'what is two and two?', messageId: 'msg-user' },
+        {
+            role: 'tool',
+            content: '{"ok":true}',
+            toolCallId: 'call-1',
+            name: 'timeNow',
+            messageId: 'msg-tool'
+        },
+        {
+            role: 'assistant',
+            content: 'Four.',
+            reasoning: 'two plus two',
+            messageId: 'msg-assistant'
+        },
+        // The transcript `+` add flow: blank but durable, so it survives.
+        { role: 'assistant', content: '', included: false, messageId: 'msg-placeholder' },
+        // A blank row without the flag is not a message the model saw.
+        { role: 'assistant', content: '', messageId: 'msg-blank' }
+    ] as HarnessTranscriptMessage[];
+
+    const PROJECTED = [
+        { role: 'system', content: 'You are a helpful assistant.' },
+        { role: 'user', content: 'what is two and two?' },
+        { role: 'assistant', content: 'Four.' },
+        { role: 'assistant', content: '', included: false }
+    ];
+
+    const RAW_ROUTE = `${ROOT}/sessions/sess-raw/threads/thread-raw/transcript/messages?limit=100`;
+
+    it('pairs every projected message with the raw entry it came from, exactly', () => {
+        const projections = projectHarnessTranscript(RAW_TRANSCRIPT_ITEMS);
+
+        // The pair list is the projection: same order and values as the message
+        // read, but each message beside its source row (raw indices 0, 1, 3, 4).
+        expect(projections).toEqual([
+            { message: PROJECTED[0], entry: RAW_TRANSCRIPT_ITEMS[0] },
+            { message: PROJECTED[1], entry: RAW_TRANSCRIPT_ITEMS[1] },
+            { message: PROJECTED[2], entry: RAW_TRANSCRIPT_ITEMS[3] },
+            { message: PROJECTED[3], entry: RAW_TRANSCRIPT_ITEMS[4] }
+        ]);
+        // `messagesFromTranscript` is exactly this map, so the two reads can never
+        // disagree about which raw rows are visible.
+        expect(messagesFromTranscript(RAW_TRANSCRIPT_ITEMS)).toEqual(PROJECTED);
+        // The view model still hides wire-only state: no id, no reasoning.
+        expect(Object.keys(projections[2].message)).toEqual(['role', 'content']);
+        // The placeholder keeps both its blank body and its exclusion flag.
+        expect(Object.keys(projections[3].message)).toEqual(['role', 'content', 'included']);
+    });
+
+    it('walks the paged transcript and returns the raw rows, tool row and ids intact', async () => {
+        installFetch([
+            {
+                match: (url: string) => url === RAW_ROUTE,
+                reply: () =>
+                    jsonResponse(
+                        200,
+                        page(RAW_TRANSCRIPT_ITEMS.slice(0, 2), {
+                            next_cursor: 'c1',
+                            thread_id: 'thread-raw',
+                            agent: 'instruct',
+                            transcript_state: 'ok',
+                            total: 6
+                        })
+                    )
+            },
+            {
+                match: (url: string) => url === `${RAW_ROUTE}&cursor=c1`,
+                reply: () =>
+                    jsonResponse(
+                        200,
+                        page(RAW_TRANSCRIPT_ITEMS.slice(2), {
+                            thread_id: 'thread-raw',
+                            agent: 'instruct',
+                            transcript_state: 'ok',
+                            total: 6
+                        })
+                    )
+            }
+        ]);
+
+        const entries = await readHarnessTranscriptEntries('sess-raw', 'thread-raw');
+
+        // The RAW list, not the projection: the tool row, the blank unflagged row,
+        // and every `messageId` are all still present (an address needs them).
+        expect(entries).toEqual(RAW_TRANSCRIPT_ITEMS);
+        expect(calls.map((call) => call.url)).toEqual([RAW_ROUTE, `${RAW_ROUTE}&cursor=c1`]);
+    });
+
+    it('projects through the same paged raw read, unchanged', async () => {
+        installFetch([
+            {
+                match: (url: string) => url === RAW_ROUTE,
+                reply: () =>
+                    jsonResponse(
+                        200,
+                        page(RAW_TRANSCRIPT_ITEMS, {
+                            thread_id: 'thread-raw',
+                            agent: 'instruct',
+                            transcript_state: 'ok',
+                            total: 6
+                        })
+                    )
+            }
+        ]);
+
+        expect(await readHarnessTranscript('sess-raw', 'thread-raw')).toEqual(PROJECTED);
+        // One read of the same route: the refactor did not add a second request.
+        expect(calls).toEqual([{ url: RAW_ROUTE, method: 'GET', body: null }]);
     });
 });
 

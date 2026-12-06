@@ -76,6 +76,7 @@ import {
 } from '../contract';
 import {
     defaultCollapsedIndices,
+    isRegenerating,
     mergeSummary,
     summaryFromRecord
 } from './core';
@@ -240,6 +241,12 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                 // A new-chat surface has no record to rewrite: the oracle returned
                 // on `!record` (:3571, :3823).
                 if (sessionId === null) return;
+                // A live regeneration owns this record: it snapshots the transcript
+                // now and writes that snapshot back when the stream settles, so a
+                // rewrite here would be silently reverted (or, worse, resurrect a
+                // row the user just removed). The core clears the target on a
+                // session switch, so this blocks only the visible surface.
+                if (isRegenerating(cells)) return;
                 if (activity.isBusy('saving')) return;
                 const guard = epoch.capture();
                 const mode: ChatMode = cells.mode.get() === 'offline' ? 'offline' : 'online';
@@ -274,6 +281,8 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                 // The swap is a no-op when the turn already carries the requested
                 // role: no request, no re-render churn.
                 if (existing.role === target) return Promise.resolve();
+                // Regeneration owns the record until its settle (see `rewriteHistory`).
+                if (isRegenerating(cells)) return Promise.resolve();
                 if (activity.isBusy('saving')) return Promise.resolve();
                 const next: ChatMessage[] = transcript.map((message, candidate) =>
                     candidate === index
@@ -289,6 +298,8 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                 // The cross never renders for a system turn, and an out-of-range
                 // index has nothing to remove.
                 if (!target || target.role === 'system') return Promise.resolve();
+                // Regeneration owns the record until its settle (see `rewriteHistory`).
+                if (isRegenerating(cells)) return Promise.resolve();
                 if (activity.isBusy('saving')) return Promise.resolve();
                 const next: ChatMessage[] = transcript.filter(
                     (_, candidate) => candidate !== index
@@ -306,6 +317,8 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
             // rewrite, so the control is a quiet no-op (the surface hides it).
             api.command<void, Promise<void>>(CHAT_MESSAGE_ADD_COMMAND, () => {
                 if (cells.activeSessionId.get() === null) return Promise.resolve();
+                // Regeneration owns the record until its settle (see `rewriteHistory`).
+                if (isRegenerating(cells)) return Promise.resolve();
                 if (activity.isBusy('saving')) return Promise.resolve();
                 const transcript = cells.transcript.get();
                 const next: ChatMessage[] = [
@@ -328,6 +341,8 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                     if (alive) cells.editingIndex.set(null);
                     return Promise.resolve();
                 }
+                // Regeneration owns the record until its settle (see `rewriteHistory`).
+                if (isRegenerating(cells)) return Promise.resolve();
                 if (activity.isBusy('saving')) return Promise.resolve();
                 const transcript = cells.transcript.get();
                 // ——— recorded user-turn attachments: the same exactly-once rule ———

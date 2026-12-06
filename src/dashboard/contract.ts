@@ -273,6 +273,13 @@ export type ChatCells = {
     editingSystem: DashboardState<boolean>;
     /** number | null — the transcript index whose bubble is the inline editor. */
     editingIndex: DashboardState<number | null>;
+    /**
+     * number | null — the assistant transcript index currently being REGENERATED
+     * in place, null = no regeneration. Added by W3: the live replacement must
+     * paint at the target's own list position (not the tail), so the list needs
+     * the target index as state. One value = one regeneration at a time.
+     */
+    regeneratingIndex: DashboardState<number | null>;
     collapsedTurns: DashboardState<readonly number[]>;
     autoscroll: DashboardState<boolean>;
     listening: DashboardState<boolean>;
@@ -485,6 +492,17 @@ export const CHAT_TURNS_STATE = 'chat.turns';
  * sentinel inside `chat.collapsedTurns` (see plugins/system-prompt.ts).
  */
 export const CHAT_EDITING_INDEX_STATE = 'chat.editingIndex';
+/**
+ * number | null — the assistant transcript index whose reply is being
+ * regenerated in place, null = none. Added by W3 (replace-only regeneration):
+ * `chat.streaming` carries the accumulated replacement text, and this cell tells
+ * TranscriptStream WHICH persisted turn that text replaces, so the live row
+ * paints at the target's position and every later turn stays mounted. Cleared by
+ * the source plugin's `releaseBuffers` (success, cancel, failure and a
+ * superseding settle) and by the core on a mode/session switch, exactly like the
+ * other in-flight buffers.
+ */
+export const CHAT_REGENERATING_INDEX_STATE = 'chat.regeneratingIndex';
 
 /** DashboardTheme — projected onto `.station[data-theme]`. */
 export const UI_THEME_STATE = 'ui.theme';
@@ -570,6 +588,10 @@ export const CHAT_NOTICES_SERVICE = 'chat.notices';
 //   chat.session.rename      SessionRenameInput-> void
 //   chat.message.send        void              -> Promise<void>       sends chat.draft
 //   chat.message.cancel      void              -> boolean             false = nothing in flight
+//   chat.message.regenerate  number            -> Promise<void>       replace ONE assistant
+//                                                 turn in place; the preceding
+//                                                 transcript is the model context
+//                                                 and later turns are untouched
 //   chat.message.copy        number            -> Promise<boolean>   true = copied (R3)
 //                                                 -1 = system-prompt draft
 //   chat.message.fork        number            -> Promise<string>     new session id
@@ -621,6 +643,27 @@ export const CHAT_SESSION_RENAME_COMMAND = 'chat.session.rename';
 
 export const CHAT_MESSAGE_SEND_COMMAND = 'chat.message.send';
 export const CHAT_MESSAGE_CANCEL_COMMAND = 'chat.message.cancel';
+/**
+ * Replace ONE assistant turn in place (input = its transcript index). The model
+ * context is EXACTLY the messages before that index; the target row is rewritten
+ * and every later row is preserved byte-for-byte.
+ *
+ * ONLINE the server owns the write: the command resolves the conversation's host
+ * thread, calls the regenerate route (which derives the preceding context from
+ * the raw transcript itself), streams into `chat.streaming` while
+ * `chat.regeneratingIndex` names the target, then adopts the canonical re-read.
+ * The client never PUTs the history online.
+ *
+ * OFFLINE the local store has no server route, so the command sends
+ * `chat.transcript.slice(0, index)` to the configured provider and persists the
+ * full array through `ConversationStore.replace` with only the target changed.
+ *
+ * One generation at a time: the command is refused while a send/regeneration is
+ * in flight or a storage save owns the record (the send flow's guards). Cancelling
+ * it is `chat.message.cancel` (the composer's stop control), which leaves every
+ * message unchanged. The composer draft/attachments are never touched.
+ */
+export const CHAT_MESSAGE_REGENERATE_COMMAND = 'chat.message.regenerate';
 export const CHAT_MESSAGE_COPY_COMMAND = 'chat.message.copy';
 export const CHAT_MESSAGE_FORK_COMMAND = 'chat.message.fork';
 export const CHAT_MESSAGE_ROLE_COMMAND = 'chat.message.role';

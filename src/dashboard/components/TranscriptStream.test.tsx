@@ -15,6 +15,7 @@ import {
     CHAT_STREAMING_STATE,
     CHAT_STREAMING_TURN_SENTINEL,
     CHAT_SYSTEM_BEGIN_COMMAND,
+    CHAT_TURN_TOGGLE_COMMAND,
     CHAT_TURNS_STATE,
     type ChatStatus,
     type ChatTurn
@@ -235,7 +236,10 @@ describe('in-flight turns', () => {
         renderWithHarness(<TranscriptStream />, {
             ...providerSeed,
             status: 'streaming',
-            streaming: '**four**\n\n`2 + 2`'
+            streaming: '**four**\n\n`2 + 2`',
+            // A send owns its pending bubble for the whole stream; the tail row is
+            // surface-local and proves the stream started here through it.
+            pending: { text: 'What is 2+2?', at: 1767225600000 }
         });
         const bubble = screen.getByTestId('streaming-message');
         expect(bubble.textContent).toBe('**four**\n\n`2 + 2`');
@@ -243,7 +247,12 @@ describe('in-flight turns', () => {
     });
 
     it('attributes the streaming row with the producing model', async () => {
-        renderWithHarness(<TranscriptStream />, { ...providerSeed, status: 'sending', streaming: '' });
+        renderWithHarness(<TranscriptStream />, {
+            ...providerSeed,
+            status: 'sending',
+            streaming: '',
+            pending: { text: 'What is 2+2?', at: 1767225600000 }
+        });
         await waitFor(() => expect(screen.getByTestId('streaming-message-model').textContent).toBe('coder (vultr)'));
     });
 
@@ -253,7 +262,8 @@ describe('in-flight turns', () => {
         const view = renderWithHarness(<TranscriptStream />, {
             ...providerSeed,
             status: 'streaming',
-            streaming: 'partial answer'
+            streaming: 'partial answer',
+            pending: { text: 'What is 2+2?', at: 1767225600000 }
         });
         const toggle = screen.getByTestId('collapse-streaming-message');
         expect(toggle.getAttribute('aria-expanded')).toBe('true');
@@ -266,6 +276,7 @@ describe('in-flight turns', () => {
             ...providerSeed,
             status: 'streaming',
             streaming: 'first line\nsecond line',
+            pending: { text: 'What is 2+2?', at: 1767225600000 },
             collapsedTurns: [CHAT_STREAMING_TURN_SENTINEL]
         });
         expect(screen.queryByTestId('streaming-message')).toBeNull();
@@ -292,6 +303,179 @@ describe('control suppression while the record is being rewritten', () => {
         expect(screen.getByTestId('message-content-0')).not.toBeNull();
         expect(screen.queryByTestId('copy-message-0')).toBeNull();
         expect(screen.queryByTestId('delete-message-0')).toBeNull();
+    });
+
+    it('hides the chrome of every non-target row while a regeneration owns the record', () => {
+        // The regeneration will write the snapshot it captured at the start, so the
+        // visible surface must not offer a delete/edit/role/add that would be
+        // reverted. The target itself is the live row, which carries no chrome.
+        const turns = [
+            makeTurn(0, 'user', 'question'),
+            makeTurn(1, 'assistant', 'old answer')
+        ];
+        renderWithHarness(
+            // ChatStage passes `showControls={status !== 'saving'}`, which is true
+            // while a regeneration streams; the transcript must still hide the
+            // mutating chrome, so the regeneration gate overrides that prop.
+            <TranscriptStream showControls />,
+            {
+                ...providerSeed,
+                turns,
+                status: 'sending',
+                streaming: 'NEW ANSWER',
+                regeneratingIndex: 1
+            }
+        );
+        expect(screen.getByTestId('regenerating-turn')).not.toBeNull();
+        expect(screen.getByTestId('message-content-0')).not.toBeNull();
+        expect(screen.queryByTestId('copy-message-0')).toBeNull();
+        expect(screen.queryByTestId('delete-message-0')).toBeNull();
+        expect(screen.queryByTestId('switch-message-0')).toBeNull();
+    });
+});
+
+describe('in-place regeneration (W3)', () => {
+    const turns: readonly ChatTurn[] = [
+        makeTurn(0, 'user', 'question one'),
+        makeTurn(1, 'assistant', 'old answer'),
+        makeTurn(2, 'user', 'question two'),
+        makeTurn(3, 'assistant', 'later answer')
+    ];
+
+    it('paints the live replacement at the target index and keeps later turns mounted', async () => {
+        renderWithHarness(<TranscriptStream />, {
+            ...providerSeed,
+            turns,
+            status: 'sending',
+            streaming: 'NEW ANSWER',
+            regeneratingIndex: 1
+        });
+
+        // DOM order: the target position holds the regeneration row; the tail row
+        // is suppressed and the two later turns are still there, unchanged.
+        const ordered = screen
+            .getAllByTestId(/^(?:message-turn-\d+|regenerating-turn)$/)
+            .map((element) => element.getAttribute('data-testid'));
+        expect(ordered).toEqual([
+            'message-turn-0',
+            'regenerating-turn',
+            'message-turn-2',
+            'message-turn-3'
+        ]);
+        const live = screen.getByTestId('regenerating-turn');
+        expect(live.className).toBe('msg msg--assistant');
+        expect(live.getAttribute('data-index')).toBe('1');
+        expect(live.getAttribute('data-phase')).toBe('regenerating');
+        expect(screen.getByTestId('regenerating-message').textContent).toBe('NEW ANSWER');
+        // The provider labels resolve asynchronously (useModelLabels); the live row
+        // must end on the same "base (provider)" label a persisted turn prints.
+        await waitFor(() =>
+            expect(screen.getByTestId('regenerating-message-model').textContent).toBe(
+                'coder (vultr)'
+            )
+        );
+        expect(screen.queryByTestId('message-turn-1')).toBeNull();
+        expect(screen.queryByTestId('streaming-turn')).toBeNull();
+        expect(screen.queryByTestId('pending-user-turn')).toBeNull();
+        expect(screen.getByTestId('message-content-2').textContent).toBe('question two');
+        expect(screen.getByTestId('message-content-3').textContent).toBe('later answer');
+    });
+
+    it('shows the three-dot loading state until the first regenerated token', () => {
+        const view = renderWithHarness(<TranscriptStream />, {
+            ...providerSeed,
+            turns,
+            status: 'sending',
+            streaming: '',
+            regeneratingIndex: 1
+        });
+        expect(screen.getByTestId('regenerating-loading').getAttribute('role')).toBe('status');
+        expect(screen.getByTestId('regenerating-loading').querySelectorAll('.msg__dot')).toHaveLength(3);
+        expect(screen.queryByTestId('regenerating-message')).toBeNull();
+        expect(screen.queryByTestId('streaming-loading')).toBeNull();
+
+        act(() => {
+            view.write<string>(CHAT_STREAMING_STATE, 'first token');
+        });
+        expect(screen.queryByTestId('regenerating-loading')).toBeNull();
+        expect(screen.getByTestId('regenerating-message').textContent).toBe('first token');
+    });
+
+    it('folds the live replacement through the REAL target index, not the tail sentinel', () => {
+        const view = renderWithHarness(<TranscriptStream />, {
+            ...providerSeed,
+            turns,
+            status: 'sending',
+            streaming: 'NEW ANSWER',
+            regeneratingIndex: 1
+        });
+
+        fireEvent.click(screen.getByTestId('collapse-regenerating-message'));
+        expect(view.callsOf(CHAT_TURN_TOGGLE_COMMAND)).toEqual([1]);
+        expect(view.callsOf(CHAT_TURN_TOGGLE_COMMAND)).not.toContain(
+            CHAT_STREAMING_TURN_SENTINEL
+        );
+    });
+
+    it('folds to a one-line preview while regenerating', () => {
+        const view = renderWithHarness(<TranscriptStream />, {
+            ...providerSeed,
+            turns,
+            status: 'sending',
+            streaming: 'first line\nsecond line',
+            regeneratingIndex: 1,
+            collapsedTurns: [1]
+        });
+        expect(screen.queryByTestId('regenerating-message')).toBeNull();
+        expect(screen.getByTestId('regenerating-message-preview').textContent).toBe('first line');
+        expect(screen.getByTestId('collapse-regenerating-message').getAttribute('aria-expanded')).toBe(
+            'false'
+        );
+        fireEvent.click(screen.getByTestId('regenerating-message-preview'));
+        expect(view.callsOf(CHAT_TURN_TOGGLE_COMMAND)).toEqual([1]);
+    });
+
+    it('keeps the tail streaming row for a send that started on this surface', () => {
+        renderWithHarness(<TranscriptStream />, {
+            ...providerSeed,
+            turns,
+            status: 'sending',
+            streaming: 'partial reply',
+            pending: { text: 'What is 2+2?', at: 1767225600000 }
+        });
+        expect(screen.getByTestId('streaming-turn')).not.toBeNull();
+        expect(screen.getByTestId('streaming-message').textContent).toBe('partial reply');
+        expect(screen.queryByTestId('regenerating-turn')).toBeNull();
+    });
+
+    it('does not paint a phantom tail row when a background generation outlives its surface', () => {
+        // Session switch: core clears pending/streaming/regeneratingIndex, but the
+        // background generation keeps `chat.status` at 'sending' until it settles.
+        // The newly opened chat must not show a blank three-dot assistant row.
+        renderWithHarness(<TranscriptStream />, {
+            ...providerSeed,
+            turns,
+            status: 'sending',
+            pending: null,
+            regeneratingIndex: null
+        });
+        expect(screen.queryByTestId('streaming-turn')).toBeNull();
+        expect(screen.queryByTestId('streaming-loading')).toBeNull();
+        expect(screen.queryByTestId('regenerating-turn')).toBeNull();
+    });
+
+    it('regenerates the last block without adding a tail row', () => {
+        renderWithHarness(<TranscriptStream />, {
+            ...providerSeed,
+            turns,
+            status: 'sending',
+            streaming: 'NEW LAST',
+            regeneratingIndex: 3
+        });
+        expect(screen.getByTestId('regenerating-turn').getAttribute('data-index')).toBe('3');
+        expect(screen.queryByTestId('message-turn-3')).toBeNull();
+        expect(screen.queryByTestId('streaming-turn')).toBeNull();
+        expect(screen.getByTestId('regenerating-message').textContent).toBe('NEW LAST');
     });
 });
 

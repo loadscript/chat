@@ -29,6 +29,7 @@ import {
     CHAT_MODE_STATE,
     CHAT_PENDING_STATE,
     CHAT_PROVIDER_BASE_STATE,
+    CHAT_REGENERATING_INDEX_STATE,
     CHAT_SESSIONS_STATE,
     CHAT_SIDEBAR_TAB_STATE,
     CHAT_STATUS_STATE,
@@ -93,6 +94,7 @@ const CHAT_STATE_IDS = [
     CHAT_SYSTEM_DRAFT_STATE,
     CHAT_EDITING_SYSTEM_STATE,
     CHAT_EDITING_INDEX_STATE,
+    CHAT_REGENERATING_INDEX_STATE,
     CHAT_COLLAPSED_TURNS_STATE,
     CHAT_AUTOSCROLL_STATE,
     CHAT_LISTENING_STATE,
@@ -128,13 +130,13 @@ describe('chat core — every contract cell, registered exactly once', () => {
         vi.unstubAllGlobals();
     });
 
-    it('registers all 29 chat.* state cells', () => {
+    it('registers all 30 chat.* state cells', () => {
         instance = createTestChat();
         // Every contract cell resolves to a live cell: a missing one throws
         // `unknown-state` inside this map rather than passing silently.
         const snapshots = CHAT_STATE_IDS.map((id) => [id, instance?.state(id).get()]);
         expect(snapshots.map(([id]) => id)).toEqual([...CHAT_STATE_IDS]);
-        expect(CHAT_STATE_IDS).toHaveLength(29);
+        expect(CHAT_STATE_IDS).toHaveLength(30);
     });
 
     it('rejects a second claim of any chat cell with duplicate-state', () => {
@@ -224,6 +226,8 @@ describe('chat core — every contract cell, registered exactly once', () => {
         expect(instance.state<string>(CHAT_SYSTEM_DRAFT_STATE).get()).toBe('');
         expect(instance.state<boolean>(CHAT_EDITING_SYSTEM_STATE).get()).toBe(false);
         expect(instance.state<number | null>(CHAT_EDITING_INDEX_STATE).get()).toBe(null);
+        // W3: no regeneration target until the operator regenerates a turn.
+        expect(instance.state<number | null>(CHAT_REGENERATING_INDEX_STATE).get()).toBe(null);
         expect(instance.state<readonly number[]>(CHAT_COLLAPSED_TURNS_STATE).get()).toEqual([]);
         expect(instance.state<boolean>(CHAT_AUTOSCROLL_STATE).get()).toBe(true);
         expect(instance.state<boolean>(CHAT_LISTENING_STATE).get()).toBe(false);
@@ -384,6 +388,45 @@ describe('chat core — the epoch guard (R7)', () => {
         const guard = epoch.capture();
         session.set(null);
         expect(epoch.surfaceCurrent(guard)).toBe(false);
+    });
+});
+
+describe('chat core — the regeneration target cell (W3)', () => {
+    let instance: Dashboard;
+
+    beforeEach(() => {
+        resetStorage();
+        stubIdleBackend();
+        instance = createTestChat();
+    });
+
+    afterEach(() => {
+        instance.dispose();
+        vi.unstubAllGlobals();
+    });
+
+    it('clears an in-flight regeneration target on a mode switch', () => {
+        const cells = instance.service<ChatCells>(CHAT_CELLS_SERVICE);
+        cells.regeneratingIndex.set(1);
+        expect(cells.regeneratingIndex.get()).toBe(1);
+
+        instance.state<ChatMode>(CHAT_MODE_STATE).set('offline');
+
+        // The target belongs to the namespace being left: its live row must never
+        // paint over the new namespace's transcript.
+        expect(cells.regeneratingIndex.get()).toBe(null);
+    });
+
+    it('clears it when the opened session changes', () => {
+        const cells = instance.service<ChatCells>(CHAT_CELLS_SERVICE);
+        cells.regeneratingIndex.set(1);
+        expect(cells.regeneratingIndex.get()).toBe(1);
+
+        instance.state<string | null>(CHAT_ACTIVE_SESSION_STATE).set('conv-1');
+
+        // Surface-local state: the generation keeps running in its captured
+        // conversation, but this surface stops showing its live row.
+        expect(cells.regeneratingIndex.get()).toBe(null);
     });
 });
 

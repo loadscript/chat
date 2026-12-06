@@ -60,6 +60,8 @@ export type HarnessSeed = {
     systemDraft?: string;
     editingSystem?: boolean;
     editingIndex?: number | null;
+    /** W3 — the assistant index whose persisted row is being regenerated. */
+    regeneratingIndex?: number | null;
     collapsedTurns?: readonly number[];
     autoscroll?: boolean;
     listening?: boolean;
@@ -132,6 +134,7 @@ const DEFAULTS = {
     systemDraft: '',
     editingSystem: false,
     editingIndex: null as number | null,
+    regeneratingIndex: null as number | null,
     collapsedTurns: [] as readonly number[],
     autoscroll: true,
     listening: false,
@@ -166,6 +169,7 @@ const COMMAND_RETURNS: Record<string, unknown> = {
     [ids.CHAT_SESSION_RENAME_COMMAND]: undefined,
     [ids.CHAT_MESSAGE_SEND_COMMAND]: Promise.resolve(),
     [ids.CHAT_MESSAGE_CANCEL_COMMAND]: true,
+    [ids.CHAT_MESSAGE_REGENERATE_COMMAND]: Promise.resolve(),
     [ids.CHAT_MESSAGE_COPY_COMMAND]: Promise.resolve(true),
     [ids.CHAT_MESSAGE_FORK_COMMAND]: Promise.resolve('forked-session'),
     [ids.CHAT_MESSAGE_ROLE_COMMAND]: undefined,
@@ -287,6 +291,9 @@ export function createHarness(seed: HarnessSeed = {}): Harness {
             api.state<string>(ids.CHAT_SYSTEM_DRAFT_STATE, values.systemDraft);
             api.state<boolean>(ids.CHAT_EDITING_SYSTEM_STATE, values.editingSystem);
             api.state<number | null>(ids.CHAT_EDITING_INDEX_STATE, values.editingIndex);
+            // W3: TranscriptStream reads this to swap the target row for the live
+            // regeneration row, so an unregistered id would throw `unknown-state`.
+            api.state<number | null>(ids.CHAT_REGENERATING_INDEX_STATE, values.regeneratingIndex);
             api.state<readonly number[]>(ids.CHAT_COLLAPSED_TURNS_STATE, values.collapsedTurns);
             api.state<boolean>(ids.CHAT_LISTENING_STATE, values.listening);
             // T4: `chat.agent.create` / `chat.tool.create` move the rail to their own

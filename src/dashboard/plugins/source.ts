@@ -35,6 +35,8 @@ import {
     type ChatMessage,
     type ConversationRecord
 } from '../../api/conversation';
+import { listHarnessThreads, selectConversationThread } from '../../api/harness';
+import { regenerateHarnessMessage } from '../../api/regenerate';
 import { agentPrefixMessages } from '../../agents';
 import {
     CHAT_ACTIVITY_SERVICE,
@@ -43,6 +45,7 @@ import {
     CHAT_EPOCH_SERVICE,
     CHAT_ERROR_EVENT,
     CHAT_MESSAGE_CANCEL_COMMAND,
+    CHAT_MESSAGE_REGENERATE_COMMAND,
     CHAT_MESSAGE_SEND_COMMAND,
     CHAT_PROVIDER_SERVICE,
     CHAT_SESSION_CREATED_EVENT,
@@ -130,6 +133,71 @@ export const readableFailure = (reason: unknown): string => {
     if (reason instanceof Error) return reason.message;
     if (isString(reason)) return reason;
     return String(reason);
+};
+
+/**
+ * The offline regeneration's completion-time conflict: the local record no
+ * longer matches the pre-request snapshot (another tab, a storage event, any
+ * out-of-band write). The replacement is NOT applied; the newer record wins.
+ */
+export const CONVERSATION_CHANGED_WHILE_REGENERATING =
+    'The conversation changed while regenerating; the replacement was not applied. Reopen the conversation to see the latest version.';
+
+/** The offline record disappeared while the replacement was generating. */
+export const CONVERSATION_MISSING_WHILE_REGENERATING =
+    'The conversation no longer exists, so the regenerated reply was not applied.';
+
+// Structural equality for one attachment record (the seven wire fields). Used
+// by the offline completion check; object identity is deliberately not required
+// because the local store round-trips a detached copy.
+const sameAttachment = (left: ChatAttachment, right: ChatAttachment): boolean =>
+    left.id === right.id &&
+    left.kind === right.kind &&
+    left.marker === right.marker &&
+    left.name === right.name &&
+    left.mime === right.mime &&
+    left.size === right.size &&
+    left.data === right.data;
+
+// Structural equality for one transcript row. The comparison MIRRORS the local
+// store's parser (api/offline.ts `localParseMessages`): content and model are
+// trimmed on persistence, an empty attachment list is dropped, and only the
+// literal `included: false` is meaningful. The surface deliberately adopts the
+// array it WROTE after an offline regeneration (so later rows stay byte-identical
+// in the UI), which can carry provider whitespace the store normalized; without
+// this normalization a second regeneration would mistake that harmless
+// normalization for an out-of-band edit and refuse.
+const sameMessage = (left: ChatMessage, right: ChatMessage): boolean => {
+    if (left.role !== right.role || left.content.trim() !== right.content.trim()) return false;
+    if ((left.model ?? '').trim() !== (right.model ?? '').trim()) return false;
+    if ((left.included === false) !== (right.included === false)) return false;
+    const leftAttachments = left.attachments ?? [];
+    const rightAttachments = right.attachments ?? [];
+    if (leftAttachments.length !== rightAttachments.length) return false;
+    for (let index = 0; index < leftAttachments.length; index += 1) {
+        if (!sameAttachment(leftAttachments[index], rightAttachments[index])) return false;
+    }
+
+    return true;
+};
+
+/**
+ * True when the stored history is still structurally the array the
+ * regeneration snapshotted. An offline regeneration is a read-stream-write cycle,
+ * so any row that moved in between (the target included) means the replacement
+ * cannot be applied position-locally: writing it would resurrect deleted rows or
+ * overwrite a newer edit.
+ */
+export const sameConversationMessages = (
+    left: readonly ChatMessage[],
+    right: readonly ChatMessage[]
+): boolean => {
+    if (left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index += 1) {
+        if (!sameMessage(left[index], right[index])) return false;
+    }
+
+    return true;
 };
 
 /** One in-flight stream, plus everything the cancel/rollback paths need. */
@@ -439,6 +507,10 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                 inflight = null;
                 cells.pending.set(null);
                 cells.streaming.set('');
+                // The in-place regeneration row unmounts with the buffer, and the
+                // target index is only meaningful while that row is live: a later
+                // turn must never be painted with the live row after a settle.
+                cells.regeneratingIndex.set(null);
                 // The live row unmounts with those two clears, and no stream is
                 // running any more: its collapse sentinel goes with it. A normal
                 // completion has already folded the settled turn it produced; this
@@ -953,6 +1025,382 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                 }
             };
 
+            // ——— regenerate one assistant turn IN PLACE (W3) ————————————————————
+            // Replace-only: the target's own row is rewritten and every later row
+            // stays exactly as it was. The model context is ONLY the transcript
+            // before the target — offline `slice(0, index)`, online the server's
+            // raw-transcript rule ("entries before this one") reached through the
+            // regenerate route. No alternate versions, no fork, no pending user
+            // bubble, and the composer draft/attachments are never read or written.
+            //
+            // ONE GENERATION AT A TIME: this reuses the send flow's `inflight`
+            // slot, activity label, AbortController, epoch guard, namespace store
+            // and release discipline, so a send and a regeneration can never run
+            // together and `chat.message.cancel` stops either one.
+            const regenerate = async (index: number): Promise<void> => {
+                if (!alive) return;
+                // Same refusal as send(): a second generation would interleave
+                // its deltas into the shared buffer, and a storage save owns the
+                // record until it settles.
+                if (inflight !== null || activity.isBusy('saving')) return;
+
+                const transcript = cells.transcript.get();
+                const target = transcript[index];
+                // The control only renders on assistant rows (MessageTurn); this is
+                // the programmatic guard. A stale index (row deleted, role switched,
+                // out of range) is a silent no-op, like a blank send.
+                if (target === undefined || target.role !== 'assistant') return;
+
+                const chosenModel = cells.model.get();
+                // The send flow also refuses with no selected model. Online the
+                // route could inherit the session model, but the UI's contract is
+                // "regenerate with the selected model", so a blank pick is a no-op.
+                if (!chosenModel) return;
+
+                // Both transports persist against ONE conversation: online the
+                // harness session, offline the local record. The new-chat surface
+                // has no address to rewrite.
+                const startSessionId = cells.activeSessionId.get();
+                if (startSessionId === null) {
+                    const message = 'Open a conversation before regenerating a message.';
+                    if (alive) {
+                        cells.error.set(message);
+                        api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
+                    }
+                    return;
+                }
+
+                const mode: ChatMode = cells.mode.get() === 'offline' ? 'offline' : 'online';
+                const providerBase = cells.providerBase.get();
+                // Same refusal as send(): OFFLINE never dials the default app
+                // server, and the banner carries the configuration explanation.
+                if (mode === 'offline' && providerBase.trim().length === 0) {
+                    if (alive) {
+                        cells.error.set(OFFLINE_BASE_REQUIRED);
+                        api.emit(CHAT_ERROR_EVENT, {
+                            message: OFFLINE_BASE_REQUIRED
+                        } satisfies NoticeEvent);
+                    }
+                    return;
+                }
+
+                // Snapshot BEFORE the first await: the namespace the offline write
+                // lands in, the surface the live row belongs to, and the transcript
+                // the replacement is built from. Later rows are copied from THIS
+                // snapshot, so regeneration can never reorder or rewrite them.
+                const guard = epoch.capture();
+                const store = namespaceStore(config, mode, providerBase);
+                const client = streamClientFor(mode, providerBase);
+
+                requestSequence += 1;
+                const requestId = `request-${requestSequence}`;
+                const controller =
+                    typeof AbortController === 'function' ? new AbortController() : null;
+                inflight = {
+                    requestId,
+                    sessionId: startSessionId,
+                    model: chosenModel,
+                    controller,
+                    cancelled: false
+                };
+
+                activity.begin('sending');
+                cells.error.set('');
+                // The target owns the live row: TranscriptStream swaps the persisted
+                // turn at this index for the streaming one and suppresses the tail
+                // row. `pending` is deliberately untouched — no user bubble exists.
+                cells.regeneratingIndex.set(index);
+                cells.streaming.set('');
+                // The replaced row is being read: close its editor (the one-editor
+                // rule is list-level) and fold it open so the live text is visible.
+                if (cells.editingIndex.get() === index) cells.editingIndex.set(null);
+                cells.collapsedTurns.set((previous) =>
+                    previous.includes(index)
+                        ? Object.freeze(previous.filter((candidate) => candidate !== index))
+                        : previous
+                );
+
+                const announcedId = startSessionId;
+                const started: StreamStartedEvent = { sessionId: announcedId, requestId };
+                api.emit(CHAT_STREAM_STARTED_EVENT, started);
+
+                // Per-token snapshots land only while THIS surface is current, the
+                // same detach rule the send uses; the server-side (online) or local
+                // (offline) write still completes in its captured conversation.
+                const onDelta = (accumulated: string): void => {
+                    if (!alive || !epoch.surfaceCurrent(guard)) return;
+                    cells.streaming.set(accumulated);
+                    const delta: StreamDeltaEvent = {
+                        sessionId: announcedId,
+                        requestId,
+                        text: accumulated
+                    };
+                    api.emit(CHAT_STREAM_DELTA_EVENT, delta);
+                };
+                // A provider `reset` frame discards the text accumulated so far: the
+                // live row goes back to its loading state, and observers get a ''
+                // delta rather than a stale snapshot.
+                const onReset = (): void => {
+                    if (!alive || !epoch.surfaceCurrent(guard)) return;
+                    cells.streaming.set('');
+                    const delta: StreamDeltaEvent = {
+                        sessionId: announcedId,
+                        requestId,
+                        text: ''
+                    };
+                    api.emit(CHAT_STREAM_DELTA_EVENT, delta);
+                };
+
+                // The replacement row. `included: false` is durable state of the row
+                // being replaced (the transcript `+` placeholder), so it survives a
+                // rewrite of that same row; nothing else about the target is kept
+                // (a regenerated reply is a NEW assistant message).
+                const replacementOf = (content: string, model: string): ChatMessage => ({
+                    role: 'assistant',
+                    content,
+                    ...(model ? { model } : {}),
+                    ...(target.included === false ? { included: false } : {})
+                });
+
+                // Every success path emits this text as the completed frame; an
+                // abort returns early (cancel branch) and never reaches it.
+                let settledText = '';
+                // A `done` whose follow-up canonical read failed. The banner is
+                // emitted AFTER `chat.stream.completed` because that event is the
+                // notices plugin's "success clears the banner" signal — setting it
+                // before the completion would make the failure vanish instantly.
+                let postSuccessFailure = '';
+
+                try {
+                    if (mode === 'offline') {
+                        // EXACTLY the preceding transcript: no target row, no later
+                        // row, no rebuilt agent/system prefix. This mirrors the
+                        // online route's "entries before this one" rule locally.
+                        const result = await client.stream({
+                            model: chosenModel,
+                            messages: [...transcript.slice(0, index)],
+                            ...(controller ? { signal: controller.signal } : {}),
+                            onDelta
+                        });
+
+                        // A stop RESOLVES with the partial text. Nothing is persisted:
+                        // the target and every later row stay exactly as they were.
+                        if (inflight?.cancelled === true || result.aborted) {
+                            if (alive && epoch.surfaceCurrent(guard)) {
+                                const cancelled: StreamCancelledEvent = {
+                                    sessionId: announcedId,
+                                    requestId,
+                                    text: result.content
+                                };
+                                api.emit(CHAT_STREAM_CANCELLED_EVENT, cancelled);
+                            }
+                            releaseBuffers(requestId);
+                            return;
+                        }
+
+                        settledText = result.content;
+                        // Replace ONLY the target. A whole-array PUT is the local
+                        // store's existing history-write path, and the only one that
+                        // can rewrite a middle row.
+                        //
+                        // COMPLETION-TIME SAFETY CHECK: the stream can run for a long
+                        // time, and localStorage is shared with every other tab. The
+                        // transcript commands are blocked while `regeneratingIndex`
+                        // is set, but an out-of-band write (another tab, a storage
+                        // event) is not. Re-read the canonical local record and
+                        // refuse to apply the snapshot if ANY row moved — the target
+                        // included. Writing the stale snapshot here is exactly how a
+                        // later turn the reviewer deleted was resurrected.
+                        const replacement = replacementOf(result.content, chosenModel);
+                        const messages: readonly ChatMessage[] = Object.freeze([
+                            ...transcript.slice(0, index),
+                            replacement,
+                            ...transcript.slice(index + 1)
+                        ]);
+                        let current: ConversationRecord;
+                        try {
+                            current = await store.read(startSessionId);
+                        } catch {
+                            // The record vanished while generating: nothing to
+                            // position-locally replace, and re-creating it from the
+                            // snapshot would resurrect a deleted conversation.
+                            throw new Error(CONVERSATION_MISSING_WHILE_REGENERATING);
+                        }
+                        if (!sameConversationMessages(current.messages, transcript)) {
+                            throw new Error(CONVERSATION_CHANGED_WHILE_REGENERATING);
+                        }
+                        const record = await store.replace(startSessionId, {
+                            messages: [...messages]
+                        });
+
+                        // Adopt the array we wrote (not the record's copy) so later
+                        // rows stay byte-identical in the UI even when the local
+                        // validator normalizes a stored body on the way through.
+                        if (alive && epoch.surfaceCurrent(guard)) {
+                            cells.transcript.set(messages);
+                            cells.usage.set(record.usage ?? null);
+                            const updated: TranscriptUpdatedEvent = {
+                                sessionId: startSessionId,
+                                turnCount: messages.length
+                            };
+                            api.emit(CHAT_TRANSCRIPT_UPDATED_EVENT, updated);
+                        }
+                        if (alive && epoch.namespaceCurrent(guard)) {
+                            cells.sessions.set((previous) =>
+                                mergeSummary(previous, summaryFromRecord(record))
+                            );
+                        }
+                    } else {
+                        // Resolve the host thread that holds this conversation; the
+                        // regenerate client maps the PROJECTED index to the durable
+                        // message id itself (it re-reads the raw transcript).
+                        const roster = await listHarnessThreads(startSessionId);
+                        const thread = selectConversationThread(roster.items);
+                        if (thread === null) {
+                            throw new Error(
+                                'This conversation has no transcript thread to regenerate in.'
+                            );
+                        }
+
+                        const result = await regenerateHarnessMessage({
+                            sessionId: startSessionId,
+                            threadId: thread.id,
+                            messageIndex: index,
+                            model: chosenModel,
+                            // The displayed target's content is the stale-selection
+                            // guard: the route re-reads the raw transcript, and if
+                            // another tab replaced this row in between, the same
+                            // projected index would address a DIFFERENT answer. The
+                            // client refuses before POSTing in that case.
+                            expectedContent: target.content,
+                            ...(controller ? { signal: controller.signal } : {}),
+                            onDelta,
+                            onReset
+                        });
+
+                        // A stop can land AFTER the server committed but before the
+                        // client read `done`; the abort is then too late to undo the
+                        // replacement. Re-read the canonical conversation and adopt
+                        // it when this surface is still current: a re-read when the
+                        // server never wrote returns the unchanged history, so this
+                        // is safe either way. Best-effort — a failed read keeps the
+                        // pre-request transcript and the cancel still settles.
+                        if (inflight?.cancelled === true || result.aborted) {
+                            try {
+                                const record = await store.read(startSessionId);
+                                if (alive && epoch.surfaceCurrent(guard)) {
+                                    const messages: readonly ChatMessage[] = Object.freeze([
+                                        ...record.messages
+                                    ]);
+                                    cells.transcript.set(messages);
+                                    cells.usage.set(record.usage ?? null);
+                                    const updated: TranscriptUpdatedEvent = {
+                                        sessionId: startSessionId,
+                                        turnCount: messages.length
+                                    };
+                                    api.emit(CHAT_TRANSCRIPT_UPDATED_EVENT, updated);
+                                }
+                            } catch {
+                                // The pre-request transcript is the safe fallback.
+                            }
+                            if (alive && epoch.surfaceCurrent(guard)) {
+                                const cancelled: StreamCancelledEvent = {
+                                    sessionId: announcedId,
+                                    requestId,
+                                    text: result.content
+                                };
+                                api.emit(CHAT_STREAM_CANCELLED_EVENT, cancelled);
+                            }
+                            releaseBuffers(requestId);
+                            return;
+                        }
+
+                        settledText = result.content;
+                        // The server already wrote the replacement into the raw
+                        // transcript (later entries preserved). Adopt the canonical
+                        // re-read; a whole-history PUT must never happen online.
+                        try {
+                            const record = await store.read(startSessionId);
+                            if (alive && epoch.surfaceCurrent(guard)) {
+                                const messages: readonly ChatMessage[] = Object.freeze([
+                                    ...record.messages
+                                ]);
+                                cells.transcript.set(messages);
+                                cells.usage.set(record.usage ?? null);
+                                const updated: TranscriptUpdatedEvent = {
+                                    sessionId: startSessionId,
+                                    turnCount: messages.length
+                                };
+                                api.emit(CHAT_TRANSCRIPT_UPDATED_EVENT, updated);
+                            }
+                            if (alive && epoch.namespaceCurrent(guard)) {
+                                cells.sessions.set((previous) =>
+                                    mergeSummary(previous, summaryFromRecord(record))
+                                );
+                            }
+                        } catch (reason) {
+                            // `done` landed but the follow-up read failed. Losing the
+                            // whole transcript would be worse than a one-row local
+                            // patch: apply the streamed result to the target and
+                            // surface the read failure. Later rows still come from
+                            // the pre-request snapshot, so they cannot be disturbed.
+                            const message = readableFailure(reason);
+                            if (alive && epoch.surfaceCurrent(guard)) {
+                                const replacement = replacementOf(
+                                    result.content,
+                                    result.model ?? chosenModel
+                                );
+                                const messages: readonly ChatMessage[] = Object.freeze([
+                                    ...transcript.slice(0, index),
+                                    replacement,
+                                    ...transcript.slice(index + 1)
+                                ]);
+                                cells.transcript.set(messages);
+                                const updated: TranscriptUpdatedEvent = {
+                                    sessionId: startSessionId,
+                                    turnCount: messages.length
+                                };
+                                api.emit(CHAT_TRANSCRIPT_UPDATED_EVENT, updated);
+                            }
+                            if (alive && epoch.namespaceCurrent(guard)) {
+                                // Recorded, then surfaced after the completed event
+                                // (see `postSuccessFailure`); the transcript patch
+                                // above already kept the target and later rows.
+                                postSuccessFailure = message;
+                            }
+                        }
+                    }
+
+                    releaseBuffers(requestId);
+                    const completed: StreamCompletedEvent = {
+                        sessionId: announcedId,
+                        requestId,
+                        text: settledText
+                    };
+                    api.emit(CHAT_STREAM_COMPLETED_EVENT, completed);
+                    // The read failure is surfaced AFTER the completion's
+                    // "clear the banner" signal (notices plugin), so the operator
+                    // sees the report instead of an instantly erased line.
+                    if (postSuccessFailure !== '' && alive && epoch.namespaceCurrent(guard)) {
+                        cells.error.set(postSuccessFailure);
+                        api.emit(CHAT_ERROR_EVENT, {
+                            message: postSuccessFailure
+                        } satisfies NoticeEvent);
+                    }
+                } catch (reason) {
+                    // FAILURE leaves the target and every later row untouched:
+                    // offline nothing was persisted, online the server never
+                    // reported `done`. The banner follows the send's namespace
+                    // rule — only the namespace that started the request sees it.
+                    if (alive && epoch.namespaceCurrent(guard)) {
+                        const message = readableFailure(reason);
+                        cells.error.set(message);
+                        api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
+                    }
+                    releaseBuffers(requestId);
+                }
+            };
+
             // â€”â€”â€” the model catalog (ported mount/switch effect) â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”
             // ONLINE reads the private relay catalog (`providerUrl`). OFFLINE reads
             // the standard route derived from the single configured base
@@ -1063,6 +1511,13 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
 
             // â€”â€”â€” commands â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”
             api.command<void, Promise<void>>(CHAT_MESSAGE_SEND_COMMAND, () => send());
+            // Replace-only regeneration of one assistant turn. Deliberately NOT
+            // wired through `send()`: no draft read/clear, no pending user bubble,
+            // no append, and the write is position-local. It reuses the shared
+            // inflight/cancel/guard buffers (see `regenerate`).
+            api.command<number, Promise<void>>(CHAT_MESSAGE_REGENERATE_COMMAND, (index) =>
+                regenerate(index)
+            );
 
             api.command<void, boolean>(CHAT_MESSAGE_CANCEL_COMMAND, () => {
                 const current = inflight;
@@ -1121,6 +1576,10 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
 
             return () => {
                 alive = false;
+                // The live target belongs to the dashboard being torn down: drop
+                // it with the plugin (a detached settle returns early at
+                // `releaseBuffers`, so it cannot clear this itself).
+                cells.regeneratingIndex.set(null);
                 stopWatch();
                 onModeChange();
                 onProviderBaseChange();

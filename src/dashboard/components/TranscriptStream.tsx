@@ -23,7 +23,7 @@
 // NO MARKDOWN: every body is one text node; the streaming text is the provider's
 // accumulated snapshot rendered the same way.
 import { useCallback, useRef, useState } from 'react';
-import type { MouseEvent, RefObject } from 'react';
+import type { RefObject } from 'react';
 import type { ChatTurn } from '../contract';
 import {
     CHAT_ACTIVE_SESSION_STATE,
@@ -34,6 +34,7 @@ import {
     CHAT_MESSAGE_ADD_COMMAND,
     CHAT_MESSAGE_COPY_COMMAND,
     CHAT_PENDING_STATE,
+    CHAT_REGENERATING_INDEX_STATE,
     CHAT_STATUS_STATE,
     CHAT_STREAMING_STATE,
     CHAT_STREAMING_TURN_SENTINEL,
@@ -51,6 +52,7 @@ import { useDashboardValue } from '../state-hooks';
 import { useWorkbench } from '../workbench';
 import { ChatAttachmentChips } from './ChatAttachmentChips';
 import { MessageTurn, useStickyStrip } from './MessageTurn';
+import { StreamingTurn } from './StreamingTurn';
 import { InlineEdit } from './InlineEdit';
 import { useModelLabels } from './ModelPicker';
 import { CheckIcon, CopyIcon, PlusIcon } from '../../icons';
@@ -79,6 +81,11 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
     const turns = useDashboardValue<readonly ChatTurn[]>(CHAT_TURNS_STATE) ?? NO_TURNS;
     const pending = useDashboardValue<ChatPendingTurn | null>(CHAT_PENDING_STATE);
     const streaming = useDashboardValue<string>(CHAT_STREAMING_STATE);
+    // W3: the transcript index whose persisted row is being replaced by the live
+    // buffer. Null = no regeneration. While set, the live row paints AT THAT
+    // POSITION and the tail streaming row is suppressed (one generation only).
+    const regeneratingIndex =
+        useDashboardValue<number | null>(CHAT_REGENERATING_INDEX_STATE) ?? null;
     const status = useDashboardValue<ChatStatus>(CHAT_STATUS_STATE);
     const activeSessionId = useDashboardValue<string | null>(CHAT_ACTIVE_SESSION_STATE);
     const systemDraft = useDashboardValue<string>(CHAT_SYSTEM_DRAFT_STATE);
@@ -133,13 +140,9 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
     // Collapse is never restricted by the run: the live reply folds/unfolds
     // through the same command a persisted turn uses, on its sentinel index.
     const toggleStreaming = () => instance.execute<number>(CHAT_TURN_TOGGLE_COMMAND, CHAT_STREAMING_TURN_SENTINEL);
-    // Blank header space is the toggle too (same rule as MessageTurn): a click on
-    // a control keeps that control's action and never toggles twice.
-    const toggleStreamingFromHeader = (event: MouseEvent<HTMLDivElement>) => {
-        const target = event.target;
-        if (target instanceof Element && target.closest('button') !== null) return;
-        toggleStreaming();
-    };
+    // A regeneration target IS a real transcript row, so its live row folds
+    // through the same command at its own index: the fold therefore survives the
+    // settle (the persisted turn shows the state the live row had).
 
     const anyEditing = editingIndex !== null || editingSystem || turns.some((turn) => turn.editing);
 
@@ -151,7 +154,11 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
     // or on the new-chat surface there is no coherent row to append.
     const addRole = nextChatRole(turns.map((turn) => turn.message));
     const addVisible =
-        activeSessionId !== null && status === 'idle' && !inFlight && !anyEditing;
+        activeSessionId !== null &&
+        status === 'idle' &&
+        !inFlight &&
+        !anyEditing &&
+        regeneratingIndex === null;
     const addMessage = () => {
         void instance.execute<void, Promise<void>>(CHAT_MESSAGE_ADD_COMMAND);
     };
@@ -169,7 +176,18 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
     // Mutation chrome visibility: an explicit prop wins, otherwise the status
     // rule — a history-rewriting save owns the record, provider waiting and
     // streaming deliberately do NOT (the dashboard must not look frozen).
-    const controlsShown = showControls ?? status !== 'saving';
+    //
+    // A LIVE REGENERATION is the exception: while it streams, its completion will
+    // write the transcript snapshot it captured at the start, so any delete/edit/
+    // role/add initiated from here would be silently reverted. Treat it exactly
+    // like a non-editable record: no chrome, no click-to-edit, no `+`.
+    //
+    // The regeneration gate is OUTSIDE the explicit-prop override on purpose:
+    // ChatStage passes `showControls={status !== 'saving'}`, which is `true` while
+    // a regeneration streams (its status is 'sending'), and an explicit prop must
+    // not be able to re-enable a rewrite the settle would erase.
+    const controlsShown =
+        regeneratingIndex === null && (showControls ?? status !== 'saving');
 
     const saveSystemDraft = (text: string) => {
         // `chat.system.save` takes void, so the committed DOM text is published to
@@ -306,22 +324,43 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
             ) : null}
 
             {/* ——— persisted turns ————————————————————————————————————————— */}
-            {turns.map((turn) => (
-                <MessageTurn
-                    key={`${turn.role}-${turn.index}`}
-                    turn={turn}
-                    labelFor={labelFor}
-                    // The store's flag OR the list-local index — see the lifted
-                    // editor above (a row never owns the one-editor rule alone).
-                    editing={turn.editing || editingIndex === turn.index}
-                    caretOffset={editingIndex === turn.index ? caretOffset : null}
-                    anyEditing={anyEditing}
-                    showControls={controlsShown}
-                    onJump={onJumpTurnEdge}
-                    onEditStart={beginEdit}
-                    onEditEnd={endEdit}
-                />
-            ))}
+            {/* A regeneration target is swapped for the live assistant row AT ITS
+                OWN INDEX: every later turn keeps its stable key and stays mounted,
+                and the persisted target reappears (with the replacement text)
+                when `chat.regeneratingIndex` is cleared. */}
+            {turns.map((turn) =>
+                turn.index === regeneratingIndex ? (
+                    <StreamingTurn
+                        key={`${turn.role}-${turn.index}`}
+                        variant="regenerating"
+                        index={turn.index}
+                        text={streaming}
+                        // The live reply is the SELECTED model's answer; a record
+                        // with no selected label falls back to the target's model
+                        // and finally to the bare role (never an empty label).
+                        modelLabel={labelFor(model || turn.model) || 'assistant'}
+                        collapsed={collapsedTurns.includes(turn.index)}
+                        onToggle={() =>
+                            instance.execute<number>(CHAT_TURN_TOGGLE_COMMAND, turn.index)
+                        }
+                    />
+                ) : (
+                    <MessageTurn
+                        key={`${turn.role}-${turn.index}`}
+                        turn={turn}
+                        labelFor={labelFor}
+                        // The store's flag OR the list-local index — see the lifted
+                        // editor above (a row never owns the one-editor rule alone).
+                        editing={turn.editing || editingIndex === turn.index}
+                        caretOffset={editingIndex === turn.index ? caretOffset : null}
+                        anyEditing={anyEditing}
+                        showControls={controlsShown}
+                        onJump={onJumpTurnEdge}
+                        onEditStart={beginEdit}
+                        onEditEnd={endEdit}
+                    />
+                )
+            )}
 
             {/* ——— the in-flight user bubble ——————————————————————————————— */}
             {/* In-flight turns carry the SAME top-left attribution label as
@@ -355,77 +394,26 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
             ) : null}
 
             {/* ——— the streaming assistant turn ———————————————————————————— */}
-            {inFlight ? (
-                <li
-                    className="msg msg--assistant"
-                    data-phase="streaming"
-                    data-collapsed={streamingCollapsed ? 'true' : 'false'}
-                    data-testid="streaming-turn"
-                >
-                    <div className="msg__head" onClick={toggleStreamingFromHeader}>
-                        <div className="msg__lead" data-align="left">
-                            {/* The in-flight row is marked with the model PRODUCING
-                                it — the send's model. The contract exposes only the
-                                selected `chat.model`, which is the same value while
-                                the send owns the surface (oracle 5044-5051). The
-                                label is the collapse toggle, exactly as on a settled
-                                row, so the reply can be folded at any moment. */}
-                            <button
-                                type="button"
-                                className="msg__label"
-                                aria-expanded={!streamingCollapsed}
-                                aria-label={streamingCollapsed ? 'Expand message' : 'Collapse message'}
-                                title={streamingCollapsed ? 'Expand message' : 'Collapse message'}
-                                data-testid="collapse-streaming-message"
-                                onClick={toggleStreaming}
-                            >
-                                <span className="msg__role" data-testid="streaming-message-model">
-                                    {labelFor(model)}
-                                </span>
-                            </button>
-                            {streamingCollapsed && streaming !== '' ? (
-                                // Collapsed live row: the first line so far, on the
-                                // label's line, exactly like a settled folded turn.
-                                <button
-                                    type="button"
-                                    className="msg__preview"
-                                    data-align="left"
-                                    title="Expand message"
-                                    data-testid="streaming-message-preview"
-                                    onClick={toggleStreaming}
-                                >
-                                    {streaming.split('\n')[0]}
-                                </button>
-                            ) : null}
-                        </div>
-                    </div>
-                    {/* A collapsed reply paints no bubble — that is the point of
-                        folding it while it streams. LOADING STATE: before the
-                        provider delivers its first token `chat.streaming` is ''
-                        and the bubble would render as a featureless blank box. The
-                        three-dot pulse fills that phase, and the FIRST token swaps
-                        it for the live text — the two states never render together
-                        (oracle 2552-2561). */}
-                    {streamingCollapsed ? null : streaming === '' ? (
-                        <div className="msg__loading" role="status" data-testid="streaming-loading">
-                            {/* Three dots; the stagger is CSS (`.msg__dot:nth-child`),
-                                not an inline animation-delay, so the reduced-motion
-                                token in tokens.css zeroes it like every other
-                                animation in the skin. */}
-                            <span className="msg__dot" />
-                            <span className="msg__dot" />
-                            <span className="msg__dot" />
-                        </div>
-                    ) : (
-                        <div className="msg__text" data-testid="streaming-message">
-                            {streaming}
-                        </div>
-                    )}
-                </li>
+            {/* The TAIL row belongs to a send ON THIS SURFACE only. A regeneration
+                paints its live row at the target index above and must NOT also
+                append a second tail row. The pending user bubble is the
+                surface-local proof a send started here: it is set before the
+                stream and cleared on a session switch, while the global `status`
+                keeps saying 'sending' until a background generation settles.
+                Without the `pending` check a switched-to chat painted a phantom
+                three-dot row for a stream it never started. */}
+            {inFlight && pending !== null && regeneratingIndex === null ? (
+                <StreamingTurn
+                    variant="streaming"
+                    text={streaming}
+                    modelLabel={labelFor(model)}
+                    collapsed={streamingCollapsed}
+                    onToggle={toggleStreaming}
+                />
             ) : null}
 
             {/* ——— empty state ———————————————————————————————————————————— */}
-            {turns.length === 0 && pendingText === '' && streaming === '' ? (
+            {turns.length === 0 && pendingText === '' && streaming === '' && regeneratingIndex === null ? (
                 <li className="stream__empty" data-testid="empty-chat-state">
                     <strong>Start a conversation</strong>
                     <span>Ask the assistant anything to create your first chat.</span>

@@ -283,6 +283,37 @@ describe('trailing controls', () => {
     });
 });
 
+describe('regenerate control (W3)', () => {
+    it('renders on an expanded assistant turn and dispatches the exact index', () => {
+        const view = mount({ index: 2, role: 'assistant', content: 'reply' });
+        const control = screen.getByTestId('regenerate-message-2');
+        expect(control.getAttribute('aria-label')).toBe('Regenerate message');
+        expect(control.getAttribute('title')).toBe('Regenerate message');
+        expect(control.querySelector('svg[data-icon="refresh"]')).not.toBeNull();
+
+        fireEvent.click(control);
+        expect(view.callsOf('chat.message.regenerate')).toEqual([2]);
+    });
+
+    it('is never rendered for user or system turns', () => {
+        mount({ index: 0, role: 'user', content: 'q' });
+        expect(screen.queryByTestId('regenerate-message-0')).toBeNull();
+        cleanup();
+
+        mount({ index: 3, role: 'system', content: 's' });
+        expect(screen.queryByTestId('regenerate-message-3')).toBeNull();
+    });
+
+    it('is withdrawn while the turn is collapsed or a save owns the record', () => {
+        mount({ index: 1, role: 'assistant', content: 'reply', collapsed: true });
+        expect(screen.queryByTestId('regenerate-message-1')).toBeNull();
+        cleanup();
+
+        mount({ index: 1, role: 'assistant', content: 'reply' }, { showControls: false });
+        expect(screen.queryByTestId('regenerate-message-1')).toBeNull();
+    });
+});
+
 describe('section-local jump chevrons', () => {
     it('call the stage jump with this row\'s wrapper testid and direction', () => {
         const onJump = vi.fn();

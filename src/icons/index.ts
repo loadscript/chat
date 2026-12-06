@@ -31,5 +31,8 @@ export { ChevronDownIcon } from '@rightless/icons';
 export { ChevronUpIcon } from '@rightless/icons';
 export { SwitchIcon } from '@rightless/icons';
 export { ForkIcon } from '@rightless/icons';
+// The regenerate control's refresh glyph (dashboard/components/MessageTurn.tsx,
+// W3 replace-only regeneration of an assistant turn).
+export { RefreshIcon } from '@rightless/icons';
 // The bar's configuration control (dashboard/components/SettingsDialog.tsx).
 export { SettingsIcon } from '@rightless/icons';

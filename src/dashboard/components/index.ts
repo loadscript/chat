@@ -53,6 +53,10 @@ export { ChatAttachmentChips } from './ChatAttachmentChips';
 export type { ChatAttachmentChip, ChatAttachmentChipsProps } from './ChatAttachmentChips';
 export { MessageTurn, controlsShouldFloat, nextRole, useStickyStrip } from './MessageTurn';
 export type { MessageTurnProps } from './MessageTurn';
+// W3: the live assistant row shared by the tail (a send) and an in-place
+// regeneration target, so the two streaming surfaces cannot drift apart.
+export { StreamingTurn } from './StreamingTurn';
+export type { StreamingTurnProps, StreamingTurnVariant } from './StreamingTurn';
 export { InlineEdit, caretOffsetFromPoint, placeCaretAtOffset, readEditableText } from './InlineEdit';
 export type { InlineEditProps } from './InlineEdit';
 

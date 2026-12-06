@@ -15,10 +15,14 @@
 //                     browser-local store (unchanged behavior, R3).
 //   provider        - the OpenAI-compatible SSE client OFFLINE mode streams
 //                     through (unchanged behavior, R3).
+//   regenerate      - ONLINE replace-only regeneration of one assistant row: the
+//                     SSE client for the harness regenerate route, addressed by
+//                     projected transcript index.
 //   speech          - the Web Speech wrapper for the composer's voice toggle.
 export * from './conversation';
 export * from './harness';
 export * from './harness-stream';
 export * from './offline';
 export * from './provider';
+export * from './regenerate';
 export * from './speech';

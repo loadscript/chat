@@ -78,6 +78,7 @@ import {
     CHAT_MESSAGE_COPY_COMMAND,
     CHAT_MESSAGE_DELETE_COMMAND,
     CHAT_MESSAGE_FORK_COMMAND,
+    CHAT_MESSAGE_REGENERATE_COMMAND,
     CHAT_MESSAGE_ROLE_COMMAND,
     CHAT_MESSAGE_UPDATE_COMMAND,
     CHAT_MODE_STATE,
@@ -88,7 +89,7 @@ import { useDashboardValue } from '../state-hooks';
 import { useWorkbench } from '../workbench';
 import { InlineEdit, caretOffsetFromPoint } from './InlineEdit';
 import { ChatAttachmentChips } from './ChatAttachmentChips';
-import { ChevronDownIcon, ChevronUpIcon, CheckIcon, CloseIcon, CopyIcon, ForkIcon, SwitchIcon } from '../../icons';
+import { ChevronDownIcon, ChevronUpIcon, CheckIcon, CloseIcon, CopyIcon, ForkIcon, RefreshIcon, SwitchIcon } from '../../icons';
 import {
     decorateCodeBlocks,
     clearCodeCopyFeedback,
@@ -648,6 +649,31 @@ export function MessageTurn({
                         >
                             {messageCopy.copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
                         </button>
+                        {/* W3: replace-only regeneration — assistant replies only.
+                            The target must exist and be an assistant row, so the
+                            control simply is not rendered for user/system turns;
+                            `chat.message.regenerate` re-checks programmatically. It
+                            lives in this expanded strip with copy/fork, greys out
+                            under the same one-edit/save rules, and its command is
+                            refused while any generation is in flight. */}
+                        {role === 'assistant' ? (
+                            <button
+                                type="button"
+                                className="msg__ghost"
+                                disabled={greyed}
+                                aria-label="Regenerate message"
+                                title="Regenerate message"
+                                data-testid={`regenerate-message-${index}`}
+                                onClick={() =>
+                                    instance.execute<number, Promise<void>>(
+                                        CHAT_MESSAGE_REGENERATE_COMMAND,
+                                        index
+                                    )
+                                }
+                            >
+                                <RefreshIcon size={14} />
+                            </button>
+                        ) : null}
                         {/* Forking spans the persisted interval from this message;
                             a system prompt has no interval to fork.
                             ONLINE hides it too: the harness server cannot seed a new

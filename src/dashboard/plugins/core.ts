@@ -5,7 +5,7 @@
 // is global — `duplicate-state` is thrown at the second claim, and a plugin that
 // throws during setup discards the whole dashboard (packages/rightless/dashboards/
 // src/dashboard.ts:234-244, 'setup-failed'). So exactly one plugin may register
-// the 29 cells, and every other chat plugin reaches them through the
+// the 30 cells, and every other chat plugin reaches them through the
 // `chat.cells` service this file publishes (see CHAT_CELLS_SERVICE in
 // ../contract.ts for why a service is the only available seam: the plugin API has
 // no state READER).
@@ -68,6 +68,7 @@ import {
     CHAT_MODE_STATE,
     CHAT_PENDING_STATE,
     CHAT_PROVIDER_BASE_STATE,
+    CHAT_REGENERATING_INDEX_STATE,
     CHAT_SESSIONS_STATE,
     CHAT_SIDEBAR_TAB_STATE,
     CHAT_STATUS_STATE,
@@ -343,6 +344,21 @@ export const isUnstartedTranscript = (transcript: ChatTranscript): boolean =>
     // is only [system?, blank added turn].
     transcript.every((message) => message.role === 'system' || isExcludedChatMessage(message));
 
+/**
+ * True while an in-place regeneration (W3) owns the ACTIVE conversation's record.
+ *
+ * WHY EVERY TRANSCRIPT-MUTATING COMMAND MUST READ IT: a regeneration snapshots
+ * the transcript, streams for an unbounded time, then writes its replacement
+ * back by index. A concurrent delete/edit/role/add/system-prompt save would be
+ * silently reverted by that write (the reviewer's lost-update race), so those
+ * commands gate on this helper while the live target is set. The core clears
+ * `regeneratingIndex` on a session switch, which is exactly the intended scope:
+ * commands on the newly opened surface are never blocked by a generation that
+ * keeps persisting into the conversation it was started on.
+ */
+export const isRegenerating = (cells: ChatCells): boolean =>
+    cells.regeneratingIndex.get() !== null;
+
 // ——— The plugin ————————————————————————————————————————————————————————————————
 
 export function createCorePlugin(options: ChatPluginOptions = {}): DashboardPlugin {
@@ -450,6 +466,14 @@ export function createCorePlugin(options: ChatPluginOptions = {}): DashboardPlug
                 CHAT_EDITING_INDEX_STATE,
                 null
             );
+            // The in-place regeneration target (W3): `chat.streaming` carries the
+            // accumulated replacement text while this names the persisted turn it
+            // replaces. Null whenever no regeneration runs; the source plugin's
+            // `releaseBuffers` and the two resets below clear it.
+            const regeneratingIndex: DashboardState<number | null> = api.state<number | null>(
+                CHAT_REGENERATING_INDEX_STATE,
+                null
+            );
             const collapsedTurns: DashboardState<readonly number[]> = api.state<
                 readonly number[]
             >(CHAT_COLLAPSED_TURNS_STATE, Object.freeze([]));
@@ -503,6 +527,7 @@ export function createCorePlugin(options: ChatPluginOptions = {}): DashboardPlug
                 systemDraft,
                 editingSystem,
                 editingIndex,
+                regeneratingIndex,
                 collapsedTurns,
                 autoscroll,
                 listening,
@@ -556,6 +581,10 @@ export function createCorePlugin(options: ChatPluginOptions = {}): DashboardPlug
                 systemDraft.set('');
                 editingSystem.set(false);
                 editingIndex.set(null);
+                // An in-flight regeneration belongs to the namespace being left:
+                // its live row must not paint against the next namespace's
+                // transcript (the source plugin's epoch guard drops the settle).
+                regeneratingIndex.set(null);
                 // Staged attachments deliberately SURVIVE the namespace switch,
                 // like the composer text: clearing them here would silently discard
                 // a file the user pasted before flipping the mode. Offline mode
@@ -620,6 +649,11 @@ export function createCorePlugin(options: ChatPluginOptions = {}): DashboardPlug
                 // half-reply on a chat that never asked for it.
                 pending.set(null);
                 streaming.set('');
+                // The regeneration target is surface-local too: leaving this chat
+                // must not paint the old target's live row over the new transcript.
+                // The generation itself keeps running in its captured namespace and
+                // lands there; only this surface stops showing it.
+                regeneratingIndex.set(null);
             });
 
             // ——— the derived `chat.turns` writer ————————————————————————————————

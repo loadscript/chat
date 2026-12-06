@@ -205,7 +205,27 @@ export const usageFromHarness = (
 };
 
 /**
- * Transcript entries -> chat messages.
+ * One projected chat message beside the RAW transcript entry it came from.
+ *
+ * WHY THE RAW ENTRY TRAVELS WITH IT: the chat pane indexes projected
+ * `ChatMessage[]`, but a REPLACE operation addresses the durable transcript row
+ * (regeneration names `messageId`). Projected index and raw position are
+ * different spaces — a tool row or an empty unflagged row disappears in between —
+ * so a caller that wants to act on projected message N cannot use N as a raw
+ * index. Carrying the entry pair makes that mapping exact without re-running (and
+ * risking a divergent copy of) the projection predicate.
+ */
+export type HarnessTranscriptProjection = {
+    message: ChatMessage;
+    entry: HarnessTranscriptMessage;
+};
+
+/**
+ * Transcript entries -> chat messages, retaining the source entry of each row.
+ *
+ * THIS IS THE ONE PROJECTION PREDICATE. `messagesFromTranscript` is a thin
+ * `.map` over the returned pairs, so the surface and any write-back caller can
+ * never disagree about which raw rows are visible in which order.
  *
  * `tool` entries are DROPPED: the surface renders three roles only, and the
  * `chat` preset ships no preset tools, so a tool row can only come from a core
@@ -223,9 +243,15 @@ export const usageFromHarness = (
  * to reopen, so a flagged empty row survives the projection and keeps its flag.
  * An empty row WITHOUT the flag is dropped as before — it is not a message the
  * model ever saw, and carrying it would fabricate a blank turn on reload.
+ *
+ * Nothing the view model has no field for (`messageId`, `toolCalls`, `reasoning`,
+ * a tool row's call metadata) is copied onto `ChatMessage`: the entry is exposed
+ * ONLY beside it, for address lookups such as regeneration.
  */
-export const messagesFromTranscript = (entries: readonly HarnessTranscriptMessage[]): ChatMessage[] => {
-    const messages: ChatMessage[] = [];
+export const projectHarnessTranscript = (
+    entries: readonly HarnessTranscriptMessage[]
+): HarnessTranscriptProjection[] => {
+    const projections: HarnessTranscriptProjection[] = [];
 
     for (const entry of entries) {
         if (entry.role !== 'system' && entry.role !== 'user' && entry.role !== 'assistant') continue;
@@ -236,16 +262,24 @@ export const messagesFromTranscript = (entries: readonly HarnessTranscriptMessag
             entry.role === 'user' && Array.isArray(entry.attachments)
                 ? entry.attachments.filter(isChatAttachment).map(copyChatAttachment)
                 : [];
-        messages.push({
-            role,
-            content,
-            ...(entry.included === false ? { included: false } : {}),
-            ...(attachments.length > 0 ? { attachments } : {})
+
+        projections.push({
+            message: {
+                role,
+                content,
+                ...(entry.included === false ? { included: false } : {}),
+                ...(attachments.length > 0 ? { attachments } : {})
+            },
+            entry
         });
     }
 
-    return messages;
+    return projections;
 };
+
+/** The projected chat messages only (see `projectHarnessTranscript` for the rules). */
+export const messagesFromTranscript = (entries: readonly HarnessTranscriptMessage[]): ChatMessage[] =>
+    projectHarnessTranscript(entries).map((projection) => projection.message);
 
 /**
  * The chat messages the model will see, back in harness transcript form.
@@ -453,13 +487,29 @@ export const createHarnessConversationThread = async (sessionId: string): Promis
     return thread.id;
 };
 
-/** The whole transcript of one thread (paged walk, bounded at 1000 entries). */
-export const readHarnessTranscript = async (sessionId: string, threadId: string): Promise<ChatMessage[]> => {
-    const entries = await collectPage<HarnessTranscriptMessage>(
+/**
+ * The RAW transcript entries of one thread (paged walk, bounded at 1000 entries).
+ *
+ * `readHarnessTranscript` projects these rows for the chat pane and therefore
+ * loses everything the view model has no field for — a tool row, an empty
+ * unflagged row, and each entry's durable `messageId`. A caller that must ADDRESS
+ * a row (regeneration names `messageId` in its request) needs the raw list; this
+ * read is that list, using the SAME paged walk and cap as the projection so both
+ * reads always describe the same transcript.
+ */
+export const readHarnessTranscriptEntries = async (
+    sessionId: string,
+    threadId: string
+): Promise<HarnessTranscriptMessage[]> =>
+    collectPage<HarnessTranscriptMessage>(
         ({ limit }) => listTranscriptMessages(sessionId, threadId, { limit }),
         (cursor) => listTranscriptMessages(sessionId, threadId, { limit: HARNESS_PAGE_SIZE, cursor }),
         1000
     );
+
+/** The whole transcript of one thread as the chat pane sees it (see `projectHarnessTranscript`). */
+export const readHarnessTranscript = async (sessionId: string, threadId: string): Promise<ChatMessage[]> => {
+    const entries = await readHarnessTranscriptEntries(sessionId, threadId);
 
     return messagesFromTranscript(entries);
 };

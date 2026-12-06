@@ -426,13 +426,17 @@
 /* ——— Streaming affordances ————————————————————————————————————————— */
 
 /* A dashed rail marks the live reply; the caret after its last token shows that
-   text is still arriving (example skin workstation.css:462-472). */
+   text is still arriving (example skin workstation.css:462-472). A regeneration
+   paints the SAME live row at the target index (StreamingTurn's data-phase is its
+   variant), so it gets the same rail and caret as a tail send. */
 .station .msg[data-phase='streaming'],
-.station .msg[data-phase='pending'] {
+.station .msg[data-phase='pending'],
+.station .msg[data-phase='regenerating'] {
     border-left-style: dashed;
 }
 
-.station .msg[data-phase='streaming'] .msg__text::after {
+.station .msg[data-phase='streaming'] .msg__text::after,
+.station .msg[data-phase='regenerating'] .msg__text::after {
     content: '▌';
     color: var(--accent);
 }
