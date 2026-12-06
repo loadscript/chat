@@ -17,16 +17,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Dashboard } from '@rightless/dashboards';
 import {
     CHAT_ACTIVE_SESSION_STATE,
+    CHAT_ACTIVITY_SERVICE,
     CHAT_AUTOSCROLL_STATE,
     CHAT_CELLS_SERVICE,
     CHAT_COLLAPSED_TURNS_STATE,
     CHAT_DRAWER_OPEN_STATE,
+    CHAT_EDITING_INDEX_STATE,
     CHAT_EDITING_SYSTEM_STATE,
     CHAT_ERROR_EVENT,
     CHAT_ERROR_STATE,
     CHAT_MODE_STATE,
     CHAT_MODELS_STATE,
     CHAT_MODEL_STATE,
+    CHAT_SESSION_CLEAR_COMMAND,
     CHAT_SESSION_CREATE_COMMAND,
     CHAT_SESSION_DELETE_COMMAND,
     CHAT_SESSION_RENAME_COMMAND,
@@ -35,10 +38,12 @@ import {
     CHAT_SESSION_SELECTED_EVENT,
     CHAT_SESSIONS_STATE,
     CHAT_STATUS_STATE,
+    CHAT_SYSTEM_DRAFT_STATE,
     CHAT_TRANSCRIPT_STATE,
     CHAT_TRANSCRIPT_UPDATED_EVENT,
     CHAT_TURNS_STATE,
     CHAT_USAGE_STATE,
+    type ChatActivity,
     type ChatCells,
     type ChatMode,
     type ChatSession,
@@ -716,6 +721,192 @@ describe('chat sessions — create, rename, delete', () => {
         expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([
             { message: 'Delete refused' }
         ]);
+    });
+});
+
+describe('chat sessions — clear (deselect the open chat)', () => {
+    let instance: Dashboard | null = null;
+    let double: FetchDouble | null = null;
+
+    beforeEach(() => {
+        resetStorage();
+    });
+
+    afterEach(() => {
+        instance?.dispose();
+        instance = null;
+        double = null;
+        vi.unstubAllGlobals();
+    });
+
+    it('returns to the overview client-side, keeping the record and the sidebar list', async () => {
+        const record = recordFixture('conv-1');
+        const other = recordFixture('conv-2', {
+            title: 'Second chat',
+            messages: [{ role: 'user', content: 'Second chat' }],
+            updatedAt: '2026-11-07T00:00:02.000Z'
+        });
+        seedTrackedIds(['conv-1', 'conv-2']);
+        double = installHarnessFrom([
+            {
+                match: (url: string) => url === `${TEST_BASE_URL}/conv-1`,
+                reply: () => jsonResponse(200, { conversationId: 'conv-1', conversation: record })
+            },
+            {
+                match: (url: string) => url.startsWith(TEST_BASE_URL),
+                reply: () =>
+                    jsonResponse(200, {
+                        conversations: [summaryFixture(record), summaryFixture(other)]
+                    })
+            }
+        ]);
+        instance = createTestChat();
+        await vi.waitFor(() => {
+            expect(instance?.state<readonly ChatSession[]>(CHAT_SESSIONS_STATE).get()).toEqual([
+                summaryFixture(record),
+                summaryFixture(other)
+            ]);
+        });
+        await instance.execute<string, Promise<void>>(CHAT_SESSION_SELECT_COMMAND, 'conv-1');
+
+        // A LIVE surface holds extra state the reset must abandon: a prompt draft, both
+        // editor flags, a usage fold, a closed follow switch and an open phone drawer.
+        instance.state<string>(CHAT_SYSTEM_DRAFT_STATE).set('an unsaved prompt');
+        instance.state<boolean>(CHAT_EDITING_SYSTEM_STATE).set(true);
+        instance.state<number | null>(CHAT_EDITING_INDEX_STATE).set(1);
+        instance.state<{ total_tokens: number }>(CHAT_USAGE_STATE).set({ total_tokens: 42 });
+        instance.state<boolean>(CHAT_AUTOSCROLL_STATE).set(false);
+        instance.state<boolean>(CHAT_DRAWER_OPEN_STATE).set(true);
+
+        const events = recordEvents(instance, [
+            CHAT_SESSION_SELECTED_EVENT,
+            CHAT_SESSION_CREATED_EVENT,
+            CHAT_ERROR_EVENT
+        ]);
+        double.reset();
+
+        instance.execute<void>(CHAT_SESSION_CLEAR_COMMAND);
+
+        // Exactly the reset delete-active proves (`adoptRecord(cells, null, [], null)`).
+        expect(instance.state<string | null>(CHAT_ACTIVE_SESSION_STATE).get()).toBe(null);
+        expect(instance.state<readonly unknown[]>(CHAT_TRANSCRIPT_STATE).get()).toEqual([]);
+        expect(instance.state<readonly number[]>(CHAT_COLLAPSED_TURNS_STATE).get()).toEqual([]);
+        expect(instance.state<unknown>(CHAT_USAGE_STATE).get()).toBe(null);
+        expect(instance.state<string>(CHAT_SYSTEM_DRAFT_STATE).get()).toBe('');
+        expect(instance.state<boolean>(CHAT_EDITING_SYSTEM_STATE).get()).toBe(false);
+        expect(instance.state<number | null>(CHAT_EDITING_INDEX_STATE).get()).toBe(null);
+        expect(instance.state<boolean>(CHAT_AUTOSCROLL_STATE).get()).toBe(true);
+        expect(instance.state<boolean>(CHAT_DRAWER_OPEN_STATE).get()).toBe(false);
+        expect(instance.state<string>(CHAT_ERROR_STATE).get()).toBe('');
+        expect(instance.state<string>(CHAT_STATUS_STATE).get()).toBe('idle');
+        // NON-DESTRUCTIVE: the same rows in the same order, and the ids stay tracked.
+        expect(instance.state<readonly ChatSession[]>(CHAT_SESSIONS_STATE).get()).toEqual([
+            summaryFixture(record),
+            summaryFixture(other)
+        ]);
+        expect(readTrackedIds()).toEqual(['conv-1', 'conv-2']);
+        // CLIENT-ONLY: the clear mutates no storage. Zeroing the selection cell makes
+        // OTHER plugins re-list their own online catalogs (plugins/tools.ts:220
+        // subscribes to `chat.activeSessionId`), so the log CAN carry GETs — but never
+        // a POST, PUT, PATCH or DELETE, and never a read of the conversation record
+        // itself (a re-read would be a select, not a clear).
+        const requests = double.calls();
+        expect(requests.filter((call) => call.method !== 'GET')).toEqual([]);
+        expect(
+            requests.filter((call) => call.url === `${TEST_HARNESS_ROOT}/sessions/conv-1`)
+        ).toEqual([]);
+        expect(
+            requests.filter((call) => call.url === `${TEST_HARNESS_ROOT}/sessions?limit=100`)
+        ).toEqual([]);
+        // SILENT: `chat.session.selected` carries `{ sessionId: string }` and a clear has
+        // no id to announce, so nothing is emitted and nothing failed.
+        expect(payloadsOf(events, CHAT_SESSION_SELECTED_EVENT)).toEqual([]);
+        expect(payloadsOf(events, CHAT_SESSION_CREATED_EVENT)).toEqual([]);
+        expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([]);
+    });
+
+    it('refuses while a reply is in flight and clears once it settles', async () => {
+        const record = recordFixture('conv-1');
+        seedTrackedIds(['conv-1']);
+        double = installHarnessFrom([
+            {
+                match: (url: string) => url === `${TEST_BASE_URL}/conv-1`,
+                reply: () => jsonResponse(200, { conversationId: 'conv-1', conversation: record })
+            },
+            {
+                match: (url: string) => url.startsWith(TEST_BASE_URL),
+                reply: () => jsonResponse(200, { conversations: [summaryFixture(record)] })
+            }
+        ]);
+        instance = createTestChat();
+        await vi.waitFor(() => {
+            expect(instance?.state<readonly ChatSession[]>(CHAT_SESSIONS_STATE).get()).toEqual([
+                summaryFixture(record)
+            ]);
+        });
+        await instance.execute<string, Promise<void>>(CHAT_SESSION_SELECT_COMMAND, 'conv-1');
+
+        // The send/regenerate flows hold the 'sending' phase for the whole run. The
+        // clear policy (issue 0003, decision B) refuses while it is live: the open
+        // record still owns the surface, so silently abandoning the stream would
+        // strand it behind the null surface.
+        const activity = instance.service<ChatActivity>(CHAT_ACTIVITY_SERVICE);
+        activity.begin('sending');
+        instance.state<string>(CHAT_SYSTEM_DRAFT_STATE).set('still typing');
+        double.reset();
+
+        instance.execute<void>(CHAT_SESSION_CLEAR_COMMAND);
+
+        // Untouched surface: the same conversation, transcript and prompt draft, and
+        // no store call attempted.
+        expect(instance.state<string | null>(CHAT_ACTIVE_SESSION_STATE).get()).toBe('conv-1');
+        expect(instance.state<readonly unknown[]>(CHAT_TRANSCRIPT_STATE).get()).toEqual(
+            wireMessages(record)
+        );
+        expect(instance.state<string>(CHAT_SYSTEM_DRAFT_STATE).get()).toBe('still typing');
+        expect(instance.state<string>(CHAT_STATUS_STATE).get()).toBe('sending');
+        expect(double.calls()).toEqual([]);
+
+        // Once the reply settles, the same clear succeeds and performs the reset.
+        activity.end('sending');
+        instance.execute<void>(CHAT_SESSION_CLEAR_COMMAND);
+
+        expect(instance.state<string | null>(CHAT_ACTIVE_SESSION_STATE).get()).toBe(null);
+        expect(instance.state<readonly unknown[]>(CHAT_TRANSCRIPT_STATE).get()).toEqual([]);
+        expect(instance.state<string>(CHAT_STATUS_STATE).get()).toBe('idle');
+    });
+
+    it('is a no-op on the null surface, leaving its prompt draft in place', async () => {
+        const record = recordFixture('conv-1');
+        seedTrackedIds(['conv-1']);
+        double = installHarnessFrom([
+            {
+                match: (url: string) => url.startsWith(TEST_BASE_URL),
+                reply: () => jsonResponse(200, { conversations: [summaryFixture(record)] })
+            }
+        ]);
+        instance = createTestChat();
+        await vi.waitFor(() => {
+            expect(instance?.state<readonly ChatSession[]>(CHAT_SESSIONS_STATE).get()).toEqual([
+                summaryFixture(record)
+            ]);
+        });
+        // `null` is the ONLINE system-prompt's own editing surface (the null-surface
+        // create in plugins/system-prompt.ts), so a draft typed there must survive a
+        // redundant clear; re-adopting would wipe it.
+        instance.state<string>(CHAT_SYSTEM_DRAFT_STATE).set('overview prompt');
+        const events = recordEvents(instance, [CHAT_SESSION_SELECTED_EVENT]);
+        double.reset();
+
+        instance.execute<void>(CHAT_SESSION_CLEAR_COMMAND);
+
+        expect(instance.state<string | null>(CHAT_ACTIVE_SESSION_STATE).get()).toBe(null);
+        expect(instance.state<string>(CHAT_SYSTEM_DRAFT_STATE).get()).toBe('overview prompt');
+        expect(instance.state<readonly ChatSession[]>(CHAT_SESSIONS_STATE).get()).toEqual([
+            summaryFixture(record)
+        ]);
+        expect(double.calls()).toEqual([]);
+        expect(payloadsOf(events, CHAT_SESSION_SELECTED_EVENT)).toEqual([]);
     });
 });
 

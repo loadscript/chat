@@ -586,6 +586,18 @@ export const CHAT_NOTICES_SERVICE = 'chat.notices';
 //   chat.session.select      string            -> void
 //   chat.session.delete      string            -> void
 //   chat.session.rename      SessionRenameInput-> void
+//   chat.session.clear       void              -> void                DESELECT the open
+//                                                 conversation: a client-only reset to
+//                                                 the null/new-chat surface (issue 0003).
+//                                                 Non-destructive (no store request, the
+//                                                 sidebar list and the tracked ids are
+//                                                 untouched) and silent (no
+//                                                 `chat.session.selected`, whose payload
+//                                                 requires a real `sessionId` string —
+//                                                 the cells are authoritative). No-op on
+//                                                 the null surface and REFUSED while a
+//                                                 save or a reply is in flight (the
+//                                                 open record still owns the surface).
 //   chat.message.send        void              -> Promise<void>       sends chat.draft
 //   chat.message.cancel      void              -> boolean             false = nothing in flight
 //   chat.message.regenerate  number            -> Promise<void>       replace ONE assistant
@@ -640,6 +652,20 @@ export const CHAT_SESSION_CREATE_COMMAND = 'chat.session.create';
 export const CHAT_SESSION_SELECT_COMMAND = 'chat.session.select';
 export const CHAT_SESSION_DELETE_COMMAND = 'chat.session.delete';
 export const CHAT_SESSION_RENAME_COMMAND = 'chat.session.rename';
+/**
+ * Deselect the open conversation and return to the null/new-chat surface without
+ * destroying the record (issue 0003). The handler reuses the SAME reset the
+ * delete-active path proves (`adoptRecord(cells, null, [], null)`, plugins/sessions.ts),
+ * so the transcript, collapse set, usage, system draft, both editor flags, autoscroll,
+ * drawer and banner all return to their empty values while the sidebar row survives.
+ * CLIENT-ONLY: no read/POST/PUT/DELETE, and the tracked-id cache is untouched. No
+ * `chat.session.selected` is emitted (its payload is `{ sessionId: string }`); every
+ * surface reads the cells, which are authoritative. It is a NO-OP on the null surface
+ * (re-adopting would wipe that surface's prompt draft) and REFUSED while a save or a
+ * reply is in flight (the open record still owns the surface); the stage's "Back to
+ * overview" control mirrors both refusals by disabling itself.
+ */
+export const CHAT_SESSION_CLEAR_COMMAND = 'chat.session.clear';
 
 export const CHAT_MESSAGE_SEND_COMMAND = 'chat.message.send';
 export const CHAT_MESSAGE_CANCEL_COMMAND = 'chat.message.cancel';

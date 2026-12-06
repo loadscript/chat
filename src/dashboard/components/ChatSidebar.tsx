@@ -101,6 +101,12 @@ export function ChatSidebar() {
         writeCell(instance.state<boolean>(CHAT_DRAWER_OPEN_STATE), false);
     };
 
+    // Every row is a plain OPEN, including the row that is already current: the
+    // selected-row click must keep re-reading the record (old behavior), because
+    // double-click-to-rename and the row's Enter/F2 handlers ride the same button
+    // (SessionsBoard.tsx:163-188). Returning to the overview is the STAGE's explicit
+    // "Back to overview" control (ChatStage.tsx), not a hidden row toggle — issue
+    // 0003's resolution after the independent review (F1).
     const selectSession = (sessionId: string) => {
         instance.execute<string>(CHAT_SESSION_SELECT_COMMAND, sessionId);
         // Selecting a conversation on a phone dismisses the drawer (oracle

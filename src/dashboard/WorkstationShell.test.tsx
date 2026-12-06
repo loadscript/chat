@@ -33,6 +33,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as dashboardBarrel from './index';
 import {
     ASIDE_SLOT,
+    CHAT_ACTIVE_SESSION_STATE,
+    CHAT_SESSION_CLEAR_COMMAND,
     LAYOUT_ASIDE_PLACEHOLDER,
     LAYOUT_BRAND_SERVICE,
     LAYOUT_SIDEBAR_PLACEHOLDER,
@@ -55,6 +57,10 @@ import { createChatDashboard } from './composition';
 import { ChatAssistantApp } from './ChatAssistantApp';
 import { WorkstationShell } from './WorkstationShell';
 import { TEST_BASE_URL, TEST_PROVIDER_URL } from './plugins/harness';
+import { ChatSidebar } from './components/ChatSidebar';
+import { ChatStage } from './components/ChatStage';
+import { ConversationInspector } from './components/ConversationInspector';
+import { createHarness, makeSession, renderInHarness } from './components/test-harness';
 
 afterEach(() => {
     cleanup();
@@ -97,6 +103,7 @@ describe('contract ids (the keystone downstream tasks write against)', () => {
         'ui.theme', 'ui.density', 'ui.motion',
         // commands
         'chat.session.create', 'chat.session.select', 'chat.session.delete', 'chat.session.rename',
+        'chat.session.clear',
         'chat.message.send', 'chat.message.cancel', 'chat.message.copy', 'chat.message.fork',
         'chat.message.role', 'chat.message.delete', 'chat.message.update', 'chat.turn.toggle',
         'chat.system.begin', 'chat.system.save', 'chat.system.cancel', 'chat.draft.set',
@@ -422,5 +429,72 @@ describe('ChatAssistantApp', () => {
 
         expect(errors.mock.calls.map((call) => call.map(String).join(' '))).toEqual([]);
         errors.mockRestore();
+    });
+});
+
+// ——— issue 0003: the rendered overview return, across all three regions ————————
+//
+// The stage's `Back to overview` control is only a dispatch; what the operator sees
+// is every region repainting from the cells. The component harness now publishes the
+// command's observable result (the selection cell becomes null — test-harness.tsx),
+// so the three REAL region owners can be mounted together and the whole navigation
+// asserted in one rendered tree. This is the closest faithful integration available:
+// the assembled shell renders slot contributions, which the harness deliberately
+// does not register, so the trio is composed directly instead of through
+// WorkstationShell. Everything below runs against the same cells the real shell's
+// surfaces read.
+describe('returning to the overview (issue 0003, rendered state)', () => {
+    it('clears the open conversation and repaints sidebar, inspector and stage', () => {
+        const harness = createHarness({
+            sessions: [makeSession('conv-1', 'Release notes')],
+            activeSessionId: 'conv-1',
+            transcript: [],
+            turns: [],
+            status: 'idle'
+        });
+        renderInHarness(
+            harness.instance,
+            <>
+                <ChatSidebar />
+                <ChatStage />
+                <ConversationInspector />
+            </>
+        );
+
+        const openRow = () =>
+            screen.getByTestId('session-entry-conv-1').querySelector('.rail__item') as Element;
+
+        // BEFORE: the sidebar marks the open row, the inspector names it, the stage
+        // offers the add-turn control, and the escape hatch is visible.
+        expect(openRow().getAttribute('aria-current')).toBe('true');
+        expect(screen.getByTestId('inspector-row-session').querySelector('dd')?.textContent).toBe(
+            'Release notes'
+        );
+        expect(screen.getByTestId('add-message')).not.toBeNull();
+        expect(screen.getByTestId('back-to-overview')).not.toBeNull();
+
+        fireEvent.click(screen.getByTestId('back-to-overview'));
+
+        // The command fired once and its navigation result landed in the cell.
+        expect(harness.callsOf(CHAT_SESSION_CLEAR_COMMAND)).toEqual([undefined]);
+        expect(harness.read<string | null>(CHAT_ACTIVE_SESSION_STATE)).toBe(null);
+
+        // SIDEBAR: the row survives (the clear is non-destructive) but is no longer
+        // current; its title is untouched.
+        expect(openRow().getAttribute('aria-current')).toBeNull();
+        expect(screen.getByTestId('session-entry-conv-1').querySelector('.rail__title')?.textContent).toBe(
+            'Release notes'
+        );
+
+        // INSPECTOR: the overview readout.
+        expect(screen.getByTestId('inspector-row-session').querySelector('dd')?.textContent).toBe(
+            'No conversation'
+        );
+
+        // STAGE: the empty state is visible, the add-turn `+` is withheld on the null
+        // surface, and the return control itself is gone.
+        expect(screen.getByTestId('empty-chat-state')).not.toBeNull();
+        expect(screen.queryByTestId('add-message')).toBeNull();
+        expect(screen.queryByTestId('back-to-overview')).toBeNull();
     });
 });

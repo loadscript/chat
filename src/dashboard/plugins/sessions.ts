@@ -16,6 +16,12 @@
 //              ONLY when the deleted row was the open chat.
 //   rename  <- `saveTitle` (:3756-3789): the identified PUT with an explicit
 //              `title`, which wins over the server's first-line derivation.
+//   clear   <- NEW (issue 0003): the non-destructive DESELECT. CLIENT-ONLY — it
+//              reuses the exact reset delete-active calls, with no store request and
+//              no event, so an open chat can be closed without destroying its row.
+//              SILENT (no `chat.session.selected`: its payload needs a real id),
+//              a no-op on the null surface, and REFUSED while a save or a reply is
+//              in flight (the record still owns the surface).
 //
 // EVERY flow pins its storage namespace with `namespaceStore()` BEFORE its first
 // await and re-checks the epoch guard on every settle: the write always lands in
@@ -35,6 +41,7 @@ import {
     CHAT_CELLS_SERVICE,
     CHAT_EPOCH_SERVICE,
     CHAT_ERROR_EVENT,
+    CHAT_SESSION_CLEAR_COMMAND,
     CHAT_SESSION_CREATE_COMMAND,
     CHAT_SESSION_DELETE_COMMAND,
     CHAT_SESSION_RENAME_COMMAND,
@@ -344,6 +351,49 @@ export function createSessionsPlugin(options: ChatPluginOptions = {}): Dashboard
                 }
             };
 
+            /**
+             * DESELECT (issue 0003) — the non-destructive twin of delete-active.
+             *
+             * Reuses the EXACT reset the delete path already proves
+             * (`adoptRecord(cells, null, [], null)` in `deleteSession`): transcript,
+             * collapse set, usage, system draft, both editor flags, autoscroll, drawer
+             * and banner return to their empty values, and `chat.activeSessionId` is
+             * written LAST to null (see `adoptRecord` above — the core plugin's epoch
+             * bump then sees a finished batch).
+             *
+             * CLIENT-ONLY BY CONSTRUCTION: nothing is read, posted, put or deleted,
+             * `chat.sessions` is never written (so the sidebar row and its title stay),
+             * and the tracked-id cache is untouched — the conversation remains
+             * reopenable. That is what separates this from `deleteSession`, and it is
+             * why there is no epoch guard: there is no await that could go stale.
+             *
+             * NO EVENT: `chat.session.selected` is `{ sessionId: string }` (contract.ts),
+             * and a clear has no id to announce. Every surface (sidebar `aria-current`,
+             * stage empty state, inspector "No conversation", composer `+` visibility)
+             * reads the cells, which are authoritative, so no `chat.session.cleared`
+             * event was added.
+             *
+             * GUARDS (issue 0003 policy): the null surface is a strict NO-OP —
+             * re-adopting would wipe a system-prompt draft that legitimately belongs
+             * to that surface (plugins/system-prompt.ts edits it from `null`), and
+             * "clear again" must stay harmless. While the open conversation is being
+             * SAVED or a REPLY is in flight the command is REFUSED: the record still
+             * owns the surface, and silently abandoning a stream would strand the
+             * generation behind a null surface. The stage's "Back to overview" button
+             * mirrors both refusals by disabling itself; the command is the real
+             * authority.
+             */
+            const clearSession = (): void => {
+                if (!alive) return;
+                // Refuse while a save or a reply owns the open conversation. 'sending'
+                // is the ChatPhase the send/regenerate flows hold; 'streaming' is a
+                // status label only, never a phase (contract.ts ChatPhase), so it
+                // needs no second check here.
+                if (activity.isBusy('saving') || activity.isBusy('sending')) return;
+                if (cells.activeSessionId.get() === null) return;
+                adoptRecord(cells, null, [], null);
+            };
+
             const deleteSession = async (sessionId: string): Promise<void> => {
                 if (!alive) return;
                 // One delete at a time: the guard is the shared 'saving' label, the
@@ -440,6 +490,8 @@ export function createSessionsPlugin(options: ChatPluginOptions = {}): Dashboard
             api.command<string, Promise<void>>(CHAT_SESSION_SELECT_COMMAND, (sessionId) =>
                 selectSession(sessionId)
             );
+            // Deselect: no input, no settled output, no store call (issue 0003).
+            api.command<void, void>(CHAT_SESSION_CLEAR_COMMAND, () => clearSession());
             api.command<string, Promise<void>>(CHAT_SESSION_DELETE_COMMAND, (sessionId) =>
                 deleteSession(sessionId)
             );

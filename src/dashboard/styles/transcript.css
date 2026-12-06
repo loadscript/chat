@@ -21,6 +21,8 @@
  *   .msg__preview            the collapsed one-line preview (inline, on the label's
  *                            line: the label pair left, the preview filling the rest)
  *   .msg__text--edit         the same bubble while it is the contentEditable editor
+ *   .msg__placeholder        the muted "Empty message — click to edit" hint inside
+ *                            an empty, editable bubble (issue 0002)
  *   .msg__jump .msg__actions .msg__ghost   the strip's icon-button groups
  *   .msg__loading .msg__dot  the three-dot "no token yet" affordance
  *   .stream__empty           the empty-conversation card
@@ -65,6 +67,18 @@
     color: var(--danger);
     font-size: 12px;
     overflow-wrap: anywhere;
+}
+
+/* The stage's optional header row (issue 0003): hosts the explicit "Back to
+   overview" control while a conversation is open. Right-aligned because it is a
+   navigation escape, not a title; the flex row keeps the button on its own line
+   above the transcript without touching the log's scroll geometry. */
+.station .stage__head {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    justify-content: flex-end;
+    padding: 0 2px;
 }
 
 /* ——— The scroll container ————————————————————————————————————————————— */
@@ -334,9 +348,29 @@
     cursor: text;
 }
 
+/* An EMPTY, editable body must still be a real pointer target (issue 0002): with
+   no words it collapses to a zero-height, invisible box, so the `+`-added row
+   could not be reopened once its auto-opened editor closed. One text line of
+   `min-height` plus a faint dashed rail (and the muted italic placeholder span
+   the component renders inside) give the row both height and an affordance.
+   SCOPED to `[data-editable='true']`: an empty READ-ONLY row (a save owns the
+   record, another row's edit holds the lock, or the host passes no edit seam)
+   keeps its previous zero-height, text-free rendering. */
+.station .msg__text[data-empty='true'][data-editable='true'] {
+    min-height: 1.5em;
+    padding: 2px 6px;
+    border-left: 2px dashed var(--line);
+    border-radius: var(--radius-sm);
+    color: var(--muted);
+    font-style: italic;
+}
+
 /* The bubble IS the editor while its turn is edited. The outline replaces the
-   bubble rail so the live editor is unmistakable. */
+   bubble rail so the live editor is unmistakable. `min-height` (issue 0002, F5)
+   keeps an EMPTY editor from collapsing after the new pointer path opens it —
+   no padding/border, so a non-empty editor's text box does not shift. */
 .station .msg__text--edit {
+    min-height: 1.5em;
     cursor: text;
     outline: 2px solid var(--accent);
     outline-offset: 2px;

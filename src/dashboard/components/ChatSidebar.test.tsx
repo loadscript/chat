@@ -104,6 +104,41 @@ describe('the chat registry', () => {
         const view = renderWithHarness(<ChatSidebar />, SEED);
         fireEvent.click(screen.getByTestId('session-entry-conv-2').querySelector('.rail__item') as Element);
         expect(view.callsOf('chat.session.select')).toEqual(['conv-2']);
+        // Every row is a plain open: the sidebar never executes the clear, which
+        // belongs to the stage's explicit "Back to overview" control (issue 0003).
+        expect(view.callsOf('chat.session.clear')).toEqual([]);
+    });
+
+    it('re-selects the OPEN row through chat.session.select, never chat.session.clear', () => {
+        const view = renderWithHarness(<ChatSidebar />, SEED);
+        // The selected-row toggle was proposed in issue 0003 but rejected on review
+        // (F1): clicking the row that is already current must keep re-reading the
+        // record, so double-click-to-rename and Enter/F2 keep one meaning. The
+        // overview return is the stage's labeled control instead.
+        const open = screen.getByTestId('session-entry-conv-1').querySelector('.rail__item') as Element;
+        fireEvent.click(open);
+        expect(view.callsOf('chat.session.select')).toEqual(['conv-1']);
+        expect(view.callsOf('chat.session.clear')).toEqual([]);
+        // The row keeps the same accessible name and the selected marker.
+        const after = screen.getByTestId('session-entry-conv-1').querySelector('.rail__item') as Element;
+        expect(after.tagName).toBe('BUTTON');
+        expect(after.getAttribute('aria-current')).toBe('true');
+        expect(after.getAttribute('aria-label')).toBe('Open Release notes');
+    });
+
+    it('keeps double-click-to-rename on the OPEN row and never clears it', () => {
+        const view = renderWithHarness(<ChatSidebar />, SEED);
+        const open = screen.getByTestId('session-entry-conv-1').querySelector('.rail__item') as Element;
+        // Two plain clicks are two opens (the old behavior)...
+        fireEvent.click(open);
+        fireEvent.click(open);
+        // ...and the double-click gesture opens the row's inline editor instead.
+        fireEvent.doubleClick(open);
+        expect(view.callsOf('chat.session.select')).toEqual(['conv-1', 'conv-1']);
+        expect(view.callsOf('chat.session.clear')).toEqual([]);
+        const editor = screen.getByTestId('rename-entry-conv-1');
+        expect(editor.getAttribute('contenteditable')).toBe('true');
+        expect(editor.textContent).toBe('Release notes');
     });
 
     it('puts the delete affordance BESIDE the select control, never inside it', () => {

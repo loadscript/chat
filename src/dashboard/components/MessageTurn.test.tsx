@@ -391,6 +391,100 @@ describe('inline editing contract', () => {
     });
 });
 
+describe('empty editable body (issue 0002)', () => {
+    const PLACEHOLDER = 'Empty message — click to edit';
+
+    it('marks an empty user row, paints the placeholder and opens the editor on click', () => {
+        const onEditStart = vi.fn();
+        mount({ index: 0, role: 'user', content: '' }, { onEditStart });
+        const body = screen.getByTestId('message-content-0');
+
+        // The marker the CSS keys the min-height/rail on, and the visible words
+        // that make the row a discoverable target instead of a blank box.
+        expect(body.getAttribute('data-empty')).toBe('true');
+        expect(body.getAttribute('data-editable')).toBe('true');
+        expect(body.querySelector('.msg__placeholder')?.textContent).toBe(PLACEHOLDER);
+        expect(body.textContent).toBe(PLACEHOLDER);
+
+        fireEvent.click(body);
+        // jsdom has no caret APIs: the click point resolves to null (caret at end).
+        expect(onEditStart.mock.calls).toEqual([[0, null]]);
+    });
+
+    it('leaves a non-empty row unmarked and placeholder-free', () => {
+        const onEditStart = vi.fn();
+        mount({ index: 0, role: 'user', content: 'hello' }, { onEditStart });
+        const body = screen.getByTestId('message-content-0');
+
+        expect(body.getAttribute('data-empty')).toBe('false');
+        expect(body.querySelector('.msg__placeholder')).toBeNull();
+        expect(body.textContent).toBe('hello');
+
+        fireEvent.click(body);
+        expect(onEditStart.mock.calls).toEqual([[0, null]]);
+    });
+
+    it('puts the placeholder in an empty assistant row beside its empty markdown wrapper', () => {
+        const onEditStart = vi.fn();
+        mount({ index: 1, role: 'assistant', content: '' }, { onEditStart });
+        const body = screen.getByTestId('message-content-1');
+
+        expect(body.getAttribute('data-empty')).toBe('true');
+        // The assistant branch keeps the `.msg__markdown` wrapper (the skin's
+        // typography hook) and adds the hint in the SAME body.
+        const markdown = body.querySelector('.msg__markdown');
+        expect(markdown).not.toBeNull();
+        expect(markdown?.textContent).toBe('');
+        expect(body.textContent).toBe(PLACEHOLDER);
+
+        fireEvent.click(body);
+        expect(onEditStart.mock.calls).toEqual([[1, null]]);
+    });
+
+    it('leaves an empty READ-ONLY row text-free: the hint is the edit affordance', () => {
+        // No `onEditStart` = `canEdit` false. The issue's CSS is scoped to
+        // `[data-editable='true']`, so the DOM must stay exactly as before.
+        mount({ index: 0, role: 'user', content: '' });
+        const body = screen.getByTestId('message-content-0');
+
+        expect(body.getAttribute('data-empty')).toBe('true');
+        expect(body.getAttribute('data-editable')).toBe('false');
+        expect(body.textContent).toBe('');
+        expect(body.querySelector('.msg__placeholder')).toBeNull();
+    });
+
+    it('keeps the hint out of the editor seed and writes nothing on blur', () => {
+        const onEditEnd = vi.fn();
+        const view = mount({ index: 0, role: 'user', content: '', editing: true }, { onEditEnd });
+        const editor = screen.getByTestId('message-content-0');
+
+        // The editor seeds from `message.content` (''), never from the view hint.
+        expect(editor.getAttribute('contenteditable')).toBe('true');
+        expect(editor.textContent).toBe('');
+
+        fireEvent.blur(editor);
+        // Blank commit === the persisted value: no history rewrite, edit closes.
+        expect(view.callsOf('chat.message.update')).toEqual([]);
+        expect(onEditEnd).toHaveBeenCalledTimes(1);
+    });
+
+    it('cancels an untouched editor on Escape and keeps the hint out of a real commit', () => {
+        cleanup();
+        const escaped = mount({ index: 0, role: 'user', content: '', editing: true });
+        fireEvent.keyDown(screen.getByTestId('message-content-0'), { key: 'Escape' });
+        expect(escaped.callsOf('chat.message.update')).toEqual([]);
+
+        // Typing real text still commits THAT text only: the placeholder is a
+        // view-only node and can never become model content.
+        cleanup();
+        const typed = mount({ index: 0, role: 'user', content: '', editing: true });
+        const editor = screen.getByTestId('message-content-0');
+        editor.textContent = 'real text';
+        fireEvent.blur(editor);
+        expect(typed.callsOf('chat.message.update')).toEqual([{ index: 0, content: 'real text' }]);
+    });
+});
+
 describe('controlsShouldFloat (the pure sticky gate)', () => {
     // Geometry vocabulary: pinBottom is the list's bottom PADDING edge, and the
     // strip's natural slot is flush with the turn's bottom edge.

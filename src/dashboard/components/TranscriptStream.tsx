@@ -23,7 +23,7 @@
 // NO MARKDOWN: every body is one text node; the streaming text is the provider's
 // accumulated snapshot rendered the same way.
 import { useCallback, useRef, useState } from 'react';
-import type { RefObject } from 'react';
+import type { MouseEvent, RefObject } from 'react';
 import type { ChatTurn } from '../contract';
 import {
     CHAT_ACTIVE_SESSION_STATE,
@@ -62,6 +62,16 @@ import { useCopyFeedback } from './useCopyFeedback';
 const NO_TURNS: readonly ChatTurn[] = [];
 /** Same, for the fold set the live streaming row reads its own sentinel from. */
 const NO_COLLAPSED_TURNS: readonly number[] = [];
+/**
+ * The system-prompt DRAFT turn's identity inside `chat.collapsedTurns` — the
+ * same `-1` sentinel the plugins document (plugins/system-prompt.ts:14-19,
+ * contract.ts:483-492) and that `chat.turn.toggle` already accepts
+ * (plugins/transcript.ts:509-522). The draft is NOT a transcript row (core.ts
+ * `buildTurns` excludes it), so it cannot be folded through a `ChatTurn.index`;
+ * this constant is the row's own handle. There is no exported contract
+ * constant for it (only the streaming `-2` is exported), hence the local value.
+ */
+const SYSTEM_PROMPT_DRAFT_TURN = -1;
 
 export type TranscriptStreamProps = {
     /** The stage's ref to the `[data-testid="transcript"]` scroll container. */
@@ -97,6 +107,10 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
     const collapsedTurns =
         useDashboardValue<readonly number[]>(CHAT_COLLAPSED_TURNS_STATE) ?? NO_COLLAPSED_TURNS;
     const streamingCollapsed = collapsedTurns.includes(CHAT_STREAMING_TURN_SENTINEL);
+    // The DRAFT row's fold flag rides the same cell under its own `-1` sentinel
+    // (see SYSTEM_PROMPT_DRAFT_TURN above): the state layer was designed for this
+    // fold, only the view was left unwired (issue 0001).
+    const draftCollapsed = collapsedTurns.includes(SYSTEM_PROMPT_DRAFT_TURN);
     const { labelFor } = useModelLabels();
     // R3: the draft prompt's copy button shares the message strip's tick contract.
     // The clipboard work runs through `chat.message.copy` at the -1 sentinel, so
@@ -143,6 +157,22 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
     // A regeneration target IS a real transcript row, so its live row folds
     // through the same command at its own index: the fold therefore survives the
     // settle (the persisted turn shows the state the live row had).
+    //
+    // The DRAFT row folds the same way, at its own `-1` sentinel. Folding is NOT
+    // disabled while the draft editor is open (unlike MessageTurn, whose live edit
+    // would be lost with no save seam): the draft's blur already commits the typed
+    // text through `saveSystemDraft` before this click's toggle runs, and unfolding
+    // remounts the editor from `chat.systemDraft`.
+    const toggleDraft = () => instance.execute<number>(CHAT_TURN_TOGGLE_COMMAND, SYSTEM_PROMPT_DRAFT_TURN);
+    // Same one-target header rule as StreamingTurn/MessageTurn: the blank space in
+    // the header row toggles, a click that lands on a button (the label itself, the
+    // preview) is that button's own action and must not fire a second toggle by
+    // bubbling into this handler.
+    const toggleDraftFromHeader = (event: MouseEvent<HTMLDivElement>) => {
+        const target = event.target;
+        if (target instanceof Element && target.closest('button') !== null) return;
+        toggleDraft();
+    };
 
     const anyEditing = editingIndex !== null || editingSystem || turns.some((turn) => turn.editing);
 
@@ -171,8 +201,20 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
     // rendering turn 0 as the system row.
     const draftRef = useRef<HTMLLIElement | null>(null);
     const draftControlsRef = useRef<HTMLDivElement | null>(null);
-    const draftFloating = useStickyStrip(draftRef, draftControlsRef, `${editingSystem}:${systemDraft.length}`);
+    // `draftCollapsed` is part of the revision because folding removes the strip
+    // from the flow: the gate must re-measure when the row unfolds.
+    const draftFloating = useStickyStrip(
+        draftRef,
+        draftControlsRef,
+        `${editingSystem}:${systemDraft.length}:${draftCollapsed}`
+    );
     const systemEmpty = systemDraft.trim() === '';
+    // Folded preview rule (issue 0001 polish): the FIRST line that actually carries
+    // text, not blindly line 0. `systemDraft.split('\n')[0]` rendered an empty label
+    // button when a prompt opened with a blank line (or only whitespace); scanning
+    // for the first non-blank line keeps the folded row readable, and an all-blank
+    // draft falls back to the same literal as the empty body.
+    const systemPreview = systemDraft.split('\n').find((line) => line.trim() !== '') ?? 'no prompt';
     // Mutation chrome visibility: an explicit prop wins, otherwise the status
     // rule — a history-rewriting save owns the record, provider waiting and
     // streaming deliberately do NOT (the dashboard must not look frozen).
@@ -226,24 +268,64 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
                     className="msg msg--system"
                     data-editing={editingSystem ? 'true' : 'false'}
                     data-phase="draft"
+                    // The draft's fold flag lives under the `-1` sentinel; the
+                    // attribute lets the `.msg[data-collapsed='true']` skin rules
+                    // (compact row, one-line lead) apply exactly as on a persisted row.
+                    data-collapsed={draftCollapsed ? 'true' : 'false'}
                     data-testid="system-prompt-turn"
                 >
                     {/* First child = the header row the sticky gate measures
-                        against (same shape as every persisted turn). */}
-                    <div className="msg__head">
+                        against (same shape as every persisted turn). The whole
+                        header is one fold target (see `toggleDraftFromHeader`). */}
+                    <div className="msg__head" onClick={toggleDraftFromHeader}>
                         <div className="msg__lead" data-align="left">
-                            {/* Nothing to fold on a draft row, so the label is a
-                                plain span (oracle 4900-4913). */}
-                            <span className="msg__role" data-testid="system-prompt-label">
-                                system
-                            </span>
+                            {/* The draft DOES fold: `-1` is its identity inside
+                                `chat.collapsedTurns` (plugins/system-prompt.ts:14-19,
+                                contract.ts:483-492), so the label is the same
+                                button-shaped toggle a settled row uses. The old
+                                "nothing to fold on a draft row" comment predated
+                                that sentinel and contradicted the plugins. */}
+                            <button
+                                type="button"
+                                className="msg__label"
+                                aria-expanded={!draftCollapsed}
+                                aria-label={
+                                    draftCollapsed ? 'Expand system prompt' : 'Collapse system prompt'
+                                }
+                                title={draftCollapsed ? 'Expand system prompt' : 'Collapse system prompt'}
+                                data-testid="collapse-system-prompt-message"
+                                onClick={toggleDraft}
+                            >
+                                <span className="msg__role" data-testid="system-prompt-label">
+                                    system
+                                </span>
+                            </button>
+                            {draftCollapsed ? (
+                                // Folded: the content's first NON-BLANK line rides the
+                                // label line, exactly like a settled folded turn. An
+                                // EMPTY draft keeps the 'no prompt' literal so the row
+                                // keeps height and a visible (clickable) preview.
+                                <button
+                                    type="button"
+                                    className="msg__preview"
+                                    data-align="left"
+                                    title="Expand system prompt"
+                                    data-testid="system-prompt-preview"
+                                    onClick={toggleDraft}
+                                >
+                                    {systemPreview}
+                                </button>
+                            ) : null}
                         </div>
                     </div>
 
                     {/* Keyed view/edit remount: abandoning the edit reverts the DOM,
                         which React reconciliation cannot do to a mutated
-                        contentEditable node. */}
-                    {editingSystem ? (
+                        contentEditable node. A FOLDED draft paints neither branch:
+                        the whole body (and its editor) is unreachable while folded,
+                        and unfolding remounts the editor from `chat.systemDraft`
+                        when `chat.editingSystem` is still true. */}
+                    {draftCollapsed ? null : editingSystem ? (
                         <InlineEdit
                             key="edit"
                             element="div"
@@ -279,8 +361,13 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
                     {/* The draft row's strip: copy only (a draft has no fork/role/
                         delete), and it STAYS RENDERED while its own editor is
                         open, greyed + disabled — the producing-chrome-never-
-                        disappears rule (oracle 4975-4981). */}
-                    {!systemEmpty && controlsShown ? (
+                        disappears rule (oracle 4975-4981). A FOLDED row hides the
+                        strip with its body, which is exactly what a settled folded
+                        turn does (`controlsVisible = expanded && showControls`,
+                        MessageTurn.tsx:272-273). The copy command resolves the
+                        draft at `-1` (transcript.ts:218-226), so nothing else
+                        changes when it is shown again on unfold. */}
+                    {!systemEmpty && !draftCollapsed && controlsShown ? (
                         <div
                             ref={draftControlsRef}
                             className={draftFloating ? 'msg__controls is-floating' : 'msg__controls'}

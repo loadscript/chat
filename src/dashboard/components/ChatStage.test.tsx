@@ -15,6 +15,7 @@ import {
     CHAT_DRAFT_STATE,
     CHAT_ERROR_STATE,
     CHAT_PENDING_STATE,
+    CHAT_SESSION_CLEAR_COMMAND,
     CHAT_STREAMING_STATE,
     CHAT_TURNS_STATE,
     type ChatPendingTurn,
@@ -208,6 +209,87 @@ describe('the stage surface', () => {
         expect(screen.getByTestId('error-banner').textContent).toBe('Provider stream failed');
         act(() => view.write<string>(CHAT_ERROR_STATE, ''));
         expect(screen.queryByTestId('error-banner')).toBeNull();
+    });
+});
+
+// ——— issue 0003: the explicit return to the overview ————————————————————————
+//
+// The selected-row toggle from the issue's proposal was rejected on review (F1):
+// the one visible gesture is this stage-level control, which executes the
+// client-only `chat.session.clear` reset. It exists ONLY while a conversation is
+// open, and it refuses to dispatch while a save or a reply owns the record.
+describe('back to overview (issue 0003)', () => {
+    it('offers the explicit control while a conversation is open and clears exactly once', () => {
+        const view = renderWithHarness(<ChatStage />, { ...SEED, activeSessionId: 'conv-1' });
+        const control = screen.getByTestId('back-to-overview');
+
+        // A labeled, ghost-styled control ABOVE the log, in the stage's first child.
+        expect(control.tagName).toBe('BUTTON');
+        expect(control.className).toBe('btn btn--ghost');
+        expect(control.textContent).toBe('Back to overview');
+        expect(control.getAttribute('title')).toBe('Back to overview');
+        expect((control as HTMLButtonElement).disabled).toBe(false);
+        expect(control.parentElement?.className).toBe('stage__head');
+        expect(control.parentElement?.parentElement?.getAttribute('data-testid')).toBe('stage');
+        expect(control.parentElement?.nextElementSibling?.getAttribute('data-testid')).toBe('transcript');
+
+        fireEvent.click(control);
+        // EXACTLY one dispatch, and the harness publishes the navigation result, so
+        // the control disappears with the selection.
+        expect(view.callsOf(CHAT_SESSION_CLEAR_COMMAND)).toEqual([undefined]);
+        expect(view.read<string | null>(CHAT_ACTIVE_SESSION_STATE)).toBe(null);
+        expect(screen.queryByTestId('back-to-overview')).toBeNull();
+    });
+
+    it('does not render on the null surface, where there is nothing to clear', () => {
+        renderWithHarness(<ChatStage />, { ...SEED, activeSessionId: null });
+        expect(screen.queryByTestId('back-to-overview')).toBeNull();
+        expect(document.querySelector('.stage__head')).toBeNull();
+    });
+
+    it('renders disabled while a reply is in flight and dispatches nothing', () => {
+        const view = renderWithHarness(<ChatStage />, {
+            ...SEED,
+            activeSessionId: 'conv-1',
+            status: 'sending'
+        });
+        const control = screen.getByTestId('back-to-overview') as HTMLButtonElement;
+        expect(control.disabled).toBe(true);
+        expect(control.getAttribute('title')).toBe('Stop the reply before returning to overview');
+
+        fireEvent.click(control);
+        expect(view.callsOf(CHAT_SESSION_CLEAR_COMMAND)).toEqual([]);
+        expect(view.read<string | null>(CHAT_ACTIVE_SESSION_STATE)).toBe('conv-1');
+    });
+
+    it('renders disabled while a stream is labelled streaming', () => {
+        const view = renderWithHarness(<ChatStage />, {
+            ...SEED,
+            activeSessionId: 'conv-1',
+            status: 'streaming'
+        });
+        const control = screen.getByTestId('back-to-overview') as HTMLButtonElement;
+        expect(control.disabled).toBe(true);
+        expect(control.getAttribute('title')).toBe('Stop the reply before returning to overview');
+
+        fireEvent.click(control);
+        expect(view.callsOf(CHAT_SESSION_CLEAR_COMMAND)).toEqual([]);
+    });
+
+    it('renders disabled while a save owns the record, with its own explanation', () => {
+        const view = renderWithHarness(<ChatStage />, {
+            ...SEED,
+            activeSessionId: 'conv-1',
+            status: 'saving'
+        });
+        const control = screen.getByTestId('back-to-overview') as HTMLButtonElement;
+        expect(control.disabled).toBe(true);
+        expect(control.getAttribute('title')).toBe(
+            'Wait for the save to finish before returning to overview'
+        );
+
+        fireEvent.click(control);
+        expect(view.callsOf(CHAT_SESSION_CLEAR_COMMAND)).toEqual([]);
     });
 });
 

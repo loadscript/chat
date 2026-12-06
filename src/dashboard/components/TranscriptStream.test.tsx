@@ -8,6 +8,7 @@
 import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+    CHAT_COLLAPSED_TURNS_STATE,
     CHAT_EDITING_INDEX_STATE,
     CHAT_MESSAGE_ADD_COMMAND,
     CHAT_MESSAGE_COPY_COMMAND,
@@ -15,6 +16,8 @@ import {
     CHAT_STREAMING_STATE,
     CHAT_STREAMING_TURN_SENTINEL,
     CHAT_SYSTEM_BEGIN_COMMAND,
+    CHAT_SYSTEM_DRAFT_STATE,
+    CHAT_SYSTEM_SAVE_COMMAND,
     CHAT_TURN_TOGGLE_COMMAND,
     CHAT_TURNS_STATE,
     type ChatStatus,
@@ -132,6 +135,158 @@ describe('empty state', () => {
     });
 });
 
+// ——— issue 0001: the draft row folds through its own -1 sentinel ————————————
+//
+// The draft is NOT a `chat.turns` row (plugins/core.ts `buildTurns` excludes it),
+// so its fold identity is the -1 sentinel inside `chat.collapsedTurns`
+// (plugins/system-prompt.ts:14-19, contract.ts:483-492). The row must behave
+// exactly like a settled folded turn: same label-button affordance, same one-line
+// preview on the label line, same hidden body, same hidden copy strip.
+describe('system prompt draft collapse (issue 0001)', () => {
+    it('labels the draft with a real toggle control that folds once at -1', () => {
+        const view = renderWithHarness(<TranscriptStream />, { ...providerSeed, systemDraft: 'Be terse.' });
+        const row = screen.getByTestId('system-prompt-turn');
+        const label = screen.getByTestId('collapse-system-prompt-message');
+
+        expect(row.getAttribute('data-collapsed')).toBe('false');
+        expect(label.tagName).toBe('BUTTON');
+        expect(label.getAttribute('aria-expanded')).toBe('true');
+        expect(label.getAttribute('aria-label')).toBe('Collapse system prompt');
+        expect(label.getAttribute('title')).toBe('Collapse system prompt');
+
+        fireEvent.click(label);
+        // EXACTLY one dispatch: the label's own click must not be repeated by the
+        // header's blank-space handler through bubbling (the `closest('button')`
+        // guard StreamingTurn already uses).
+        expect(view.callsOf(CHAT_TURN_TOGGLE_COMMAND)).toEqual([-1]);
+    });
+
+    it('toggles from the blank header space too, exactly once', () => {
+        const view = renderWithHarness(<TranscriptStream />, { ...providerSeed, systemDraft: 'Be terse.' });
+        const head = screen.getByTestId('system-prompt-turn').querySelector('.msg__head') as HTMLElement;
+        fireEvent.click(head);
+        expect(view.callsOf(CHAT_TURN_TOGGLE_COMMAND)).toEqual([-1]);
+    });
+
+    it('paints a seeded fold as label + first-line preview, with no body or copy strip', () => {
+        const view = renderWithHarness(<TranscriptStream />, {
+            ...providerSeed,
+            systemDraft: 'first line\nsecond line',
+            collapsedTurns: [-1]
+        });
+        const row = screen.getByTestId('system-prompt-turn');
+
+        expect(row.getAttribute('data-collapsed')).toBe('true');
+        // The WHOLE body is gone, full text included: only the label + preview remain.
+        expect(screen.queryByTestId('system-prompt-value')).toBeNull();
+        expect(row.textContent).toBe('systemfirst line');
+        expect(screen.getByTestId('system-prompt-preview').textContent).toBe('first line');
+        const label = screen.getByTestId('collapse-system-prompt-message');
+        expect(label.getAttribute('aria-expanded')).toBe('false');
+        expect(label.getAttribute('aria-label')).toBe('Expand system prompt');
+        expect(label.getAttribute('title')).toBe('Expand system prompt');
+        // The preview is the same unfold control and carries the same name.
+        expect(screen.getByTestId('system-prompt-preview').getAttribute('title')).toBe(
+            'Expand system prompt'
+        );
+        // A settled folded row hides its copy/actions strip; the draft matches.
+        expect(screen.queryByTestId('copy-system-prompt')).toBeNull();
+
+        // The preview is the unfold control, exactly like a settled turn's.
+        fireEvent.click(screen.getByTestId('system-prompt-preview'));
+        expect(view.callsOf(CHAT_TURN_TOGGLE_COMMAND)).toEqual([-1]);
+    });
+
+    it('keeps the no-prompt literal as the folded preview of an empty draft', () => {
+        renderWithHarness(<TranscriptStream />, { ...providerSeed, collapsedTurns: [-1] });
+        const row = screen.getByTestId('system-prompt-turn');
+        expect(row.getAttribute('data-collapsed')).toBe('true');
+        // The empty draft still fills the label line: the row keeps height and a
+        // visible click target (the same trap issue 0002 fixes for blank turns).
+        expect(row.textContent).toBe('systemno prompt');
+        expect(screen.getByTestId('system-prompt-preview').textContent).toBe('no prompt');
+        expect(screen.queryByTestId('system-prompt-value')).toBeNull();
+    });
+
+    it('previews the first NON-BLANK line, not a leading blank line', () => {
+        // Issue 0001 polish (NIT): a prompt may open with a blank line (a formatting
+        // habit, or a copied block). Blindly taking line 0 painted an EMPTY preview
+        // button, the same invisible row issue 0002 fixes for blank turns.
+        renderWithHarness(<TranscriptStream />, {
+            ...providerSeed,
+            systemDraft: '\n   \nSecond line wins\nthird line',
+            collapsedTurns: [-1]
+        });
+        const row = screen.getByTestId('system-prompt-turn');
+        expect(row.getAttribute('data-collapsed')).toBe('true');
+        expect(screen.getByTestId('system-prompt-preview').textContent).toBe('Second line wins');
+        expect(row.textContent).toBe('systemSecond line wins');
+        expect(screen.queryByTestId('system-prompt-value')).toBeNull();
+    });
+
+    it('never folds the draft when its copy control is clicked', () => {
+        const view = renderWithHarness(<TranscriptStream />, { ...providerSeed, systemDraft: 'Be terse.' });
+        fireEvent.click(screen.getByTestId('copy-system-prompt'));
+        expect(view.callsOf(CHAT_TURN_TOGGLE_COMMAND)).toEqual([]);
+    });
+
+    it('unfolds to the body, and to the open editor while chat.editingSystem is true', () => {
+        const view = renderWithHarness(<TranscriptStream />, {
+            ...providerSeed,
+            systemDraft: 'Be terse.',
+            editingSystem: true,
+            collapsedTurns: [-1]
+        });
+        expect(screen.queryByTestId('system-prompt-value')).toBeNull();
+
+        act(() => {
+            view.write<readonly number[]>(CHAT_COLLAPSED_TURNS_STATE, []);
+        });
+
+        const editor = screen.getByTestId('system-prompt-value');
+        expect(editor.getAttribute('contenteditable')).toBe('true');
+        expect(editor.textContent).toBe('Be terse.');
+        expect(screen.getByTestId('system-prompt-turn').getAttribute('data-collapsed')).toBe('false');
+    });
+
+    it('folds right after a blur commit without losing the typed prompt (F6)', () => {
+        // The gap the issue's acceptance asks about: folding while the draft editor
+        // is open. The blur shown here is the browser's real order for the click's
+        // focus change (blur -> commit -> click -> toggle), so the save must carry
+        // the TYPED text exactly once before the row collapses, and the collapsed
+        // row must hide the editor while previewing that same text.
+        const view = renderWithHarness(<TranscriptStream />, {
+            ...providerSeed,
+            systemDraft: 'Be terse.',
+            editingSystem: true
+        });
+        const editor = screen.getByTestId('system-prompt-value');
+        expect(editor.getAttribute('contenteditable')).toBe('true');
+        expect(editor.textContent).toBe('Be terse.');
+
+        editor.textContent = 'Typed while editing.';
+        fireEvent.blur(editor);
+        // The blur commit published the DOM text and asked the plugin to save once.
+        expect(view.callsOf(CHAT_SYSTEM_SAVE_COMMAND)).toEqual([undefined]);
+        expect(view.read<string>(CHAT_SYSTEM_DRAFT_STATE)).toBe('Typed while editing.');
+
+        fireEvent.click(screen.getByTestId('collapse-system-prompt-message'));
+
+        // One toggle at the draft sentinel, one save, and the typed draft intact.
+        expect(view.callsOf(CHAT_TURN_TOGGLE_COMMAND)).toEqual([-1]);
+        expect(view.callsOf(CHAT_SYSTEM_SAVE_COMMAND)).toEqual([undefined]);
+        expect(view.read<string>(CHAT_SYSTEM_DRAFT_STATE)).toBe('Typed while editing.');
+
+        // The row is folded: no editor/body, and the preview carries the typed text.
+        const row = screen.getByTestId('system-prompt-turn');
+        expect(row.getAttribute('data-collapsed')).toBe('true');
+        expect(screen.queryByTestId('system-prompt-value')).toBeNull();
+        expect(screen.getByTestId('system-prompt-preview').textContent).toBe(
+            'Typed while editing.'
+        );
+    });
+});
+
 describe('persisted turns', () => {
     it('renders every turn in order with its role rail and attribution', async () => {
         const turns = [
@@ -156,6 +311,27 @@ describe('persisted turns', () => {
         expect(screen.queryByTestId('message-content-0')).toBeNull();
         fireEvent.click(screen.getByTestId('message-preview-0'));
         expect(view.callsOf('chat.turn.toggle')).toEqual([0]);
+    });
+
+    // ——— issue 0002: a `+`-added blank row is pointer-reopenable ——————————————
+    it('opens the editor of a blank added turn from its body click', () => {
+        // The `+` command appends `{ content: '', included: false }` (transcript.ts
+        // 307-317): the body paints no text, so the old zero-height box had no hit
+        // area after the auto-opened editor closed. The marker + placeholder make
+        // it a visible click target; jsdom cannot prove the painted box, but it can
+        // prove the pointer path reaches the store cell.
+        const turns = [makeTurn(0, 'user', '')];
+        const view = renderWithHarness(<TranscriptStream />, { ...providerSeed, turns });
+        const body = screen.getByTestId('message-content-0');
+        expect(body.getAttribute('data-empty')).toBe('true');
+        expect(body.getAttribute('data-editable')).toBe('true');
+
+        fireEvent.click(body);
+        expect(view.read<number | null>(CHAT_EDITING_INDEX_STATE)).toBe(0);
+        // The mounted editor is seeded from the wire value: '' — never the hint.
+        const editor = screen.getByTestId('message-content-0');
+        expect(editor.getAttribute('contenteditable')).toBe('true');
+        expect(editor.textContent).toBe('');
     });
 
     it('keeps one editor across the whole list and routes the commit to chat.message.update', async () => {

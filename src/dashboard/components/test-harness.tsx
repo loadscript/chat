@@ -165,6 +165,7 @@ const DEFAULTS = {
 const COMMAND_RETURNS: Record<string, unknown> = {
     [ids.CHAT_SESSION_CREATE_COMMAND]: 'session-created',
     [ids.CHAT_SESSION_SELECT_COMMAND]: undefined,
+    [ids.CHAT_SESSION_CLEAR_COMMAND]: undefined,
     [ids.CHAT_SESSION_DELETE_COMMAND]: undefined,
     [ids.CHAT_SESSION_RENAME_COMMAND]: undefined,
     [ids.CHAT_MESSAGE_SEND_COMMAND]: Promise.resolve(),
@@ -253,7 +254,15 @@ export function createHarness(seed: HarnessSeed = {}): Harness {
         id: 'harness',
         setup(api) {
             api.state<readonly ConversationSummary[]>(ids.CHAT_SESSIONS_STATE, values.sessions);
-            api.state<string | null>(ids.CHAT_ACTIVE_SESSION_STATE, values.activeSessionId);
+            // Handle kept: `chat.session.clear` must publish its observable result
+            // (the selection cell becomes null), exactly like the real plugin's
+            // `adoptRecord(cells, null, [], null)`. A recorded-only stub would let an
+            // integrated rendered-state test "pass" while every surface still paints
+            // the open chat — the clear is a navigation, so the cell IS the assertion.
+            const activeSessionCell = api.state<string | null>(
+                ids.CHAT_ACTIVE_SESSION_STATE,
+                values.activeSessionId
+            );
             api.state<readonly ChatMessage[]>(ids.CHAT_TRANSCRIPT_STATE, values.transcript);
             api.state<readonly ids.ChatTurn[]>(ids.CHAT_TURNS_STATE, values.turns);
             api.state<ids.ChatStatus>(ids.CHAT_STATUS_STATE, values.status);
@@ -294,7 +303,15 @@ export function createHarness(seed: HarnessSeed = {}): Harness {
             // W3: TranscriptStream reads this to swap the target row for the live
             // regeneration row, so an unregistered id would throw `unknown-state`.
             api.state<number | null>(ids.CHAT_REGENERATING_INDEX_STATE, values.regeneratingIndex);
-            api.state<readonly number[]>(ids.CHAT_COLLAPSED_TURNS_STATE, values.collapsedTurns);
+            // Handle kept: `chat.turn.toggle` is a client-only fold (plugins/
+            // transcript.ts toggles the sorted immutable set), and the draft row
+            // (-1) and streaming row (-2) read the result back through this cell.
+            // A recorded-only stub would make a fold test assert the dispatch but
+            // never the collapsed rendering the operator sees.
+            const collapsedCell = api.state<readonly number[]>(
+                ids.CHAT_COLLAPSED_TURNS_STATE,
+                values.collapsedTurns
+            );
             api.state<boolean>(ids.CHAT_LISTENING_STATE, values.listening);
             // T4: `chat.agent.create` / `chat.tool.create` move the rail to their own
             // tab (plugins/agents.ts, plugins/tools.ts), so the handle is needed.
@@ -376,11 +393,36 @@ export function createHarness(seed: HarnessSeed = {}): Harness {
                     const recorded = calls.get(commandId);
                     if (recorded === undefined) calls.set(commandId, [input]);
                     else recorded.push(input);
-                    // The two commands whose contract is "publish the value into the
-                    // cell the views read back". A constant stub would let a test
-                    // pass against behaviour the real plugin never produces: typing
-                    // must actually change `chat.draft`, and toggling the follow
-                    // switch must actually flip `chat.autoscroll`.
+                    // Commands whose contract is "publish the value into the cell the
+                    // views read back". A constant stub would let a test pass against
+                    // behaviour the real plugin never produces: typing must actually
+                    // change `chat.draft`, the follow switch must flip, a fold must
+                    // change `chat.collapsedTurns`, and a clear must deselect.
+                    if (commandId === ids.CHAT_TURN_TOGGLE_COMMAND) {
+                        // Mirror plugins/transcript.ts: an immutable, sorted set; -1
+                        // (draft) and -2 (streaming) are valid handles too. No
+                        // request, and NaN is ignored exactly like production.
+                        const index = Number(input);
+                        if (Number.isNaN(index)) return undefined;
+                        collapsedCell.set((previous) =>
+                            Object.freeze(
+                                previous.includes(index)
+                                    ? previous.filter((candidate) => candidate !== index)
+                                    : [...previous, index].sort((left, right) => left - right)
+                            )
+                        );
+                        return undefined;
+                    }
+                    if (commandId === ids.CHAT_SESSION_CLEAR_COMMAND) {
+                        // Issue 0003: the clear is a NAVIGATION, so the harness
+                        // publishes the same observable result production's
+                        // `adoptRecord(cells, null, [], null)` publishes: the
+                        // selection cell becomes null and every surface repaints
+                        // from it. Recorded-only would let a rendered-state test
+                        // pass while the open chat stayed open.
+                        activeSessionCell.set(null);
+                        return undefined;
+                    }
                     if (commandId === ids.CHAT_AUTOSCROLL_TOGGLE_COMMAND) {
                         autoscrollCell.set(!autoscrollCell.get());
                         return autoscrollCell.get();

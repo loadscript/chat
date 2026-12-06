@@ -422,6 +422,15 @@ export function MessageTurn({
     // The bubble is only a click target while an edit could start (the affordance
     // and the cursor hint must agree — oracle 2090-2102).
     const canEdit = expanded && showControls && !locked && onEditStart !== undefined;
+    // Issue 0002: an EMPTY, editable body used to be a zero-height, invisible box
+    // (its only child is the '' text node or an empty `.msg__markdown`), so the
+    // `+`-added row could not be reopened with the pointer after its auto-opened
+    // editor closed. The marker drives the `min-height`/rail CSS, and the
+    // placeholder gives the row visible words. ONLY the editable case gets the
+    // placeholder: an empty read-only row (saving, a locked edit elsewhere, no
+    // edit seam) must render exactly as before.
+    const emptyBody = message.content === '';
+    const emptyEditable = emptyBody && canEdit;
 
     return (
         <li
@@ -543,6 +552,10 @@ export function MessageTurn({
                         tabIndex={canEdit ? 0 : undefined}
                         title={canEdit ? 'Click to edit' : undefined}
                         data-editable={canEdit ? 'true' : 'false'}
+                        // Issue 0002: the CSS keys the empty-row hit area on this
+                        // marker; it is set for EVERY empty body (the rule itself is
+                        // scoped to `[data-editable='true']`).
+                        data-empty={emptyBody ? 'true' : 'false'}
                         data-testid={`message-content-${index}`}
                         onClick={openEditor}
                         onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
@@ -574,6 +587,16 @@ export function MessageTurn({
                         ) : (
                             message.content
                         )}
+                        {/* Issue 0002: the VIEW-ONLY placeholder for an empty editable
+                            body. It is a child of this bubble only — never of
+                            `InlineEdit` — so the editor still seeds from
+                            `message.content` ('' here) and a blur/Escape commit
+                            writes nothing (`commit` compares against the same '').
+                            The same node serves both branches: an assistant row
+                            keeps its empty `.msg__markdown` wrapper above it. */}
+                        {emptyEditable ? (
+                            <span className="msg__placeholder">Empty message — click to edit</span>
+                        ) : null}
                     </div>
                 )
             ) : null}

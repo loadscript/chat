@@ -27,6 +27,7 @@ import {
     CHAT_DRAFT_STATE,
     CHAT_ERROR_STATE,
     CHAT_PENDING_STATE,
+    CHAT_SESSION_CLEAR_COMMAND,
     CHAT_STATUS_STATE,
     CHAT_STREAMING_STATE,
     CHAT_TRANSCRIPT_STATE,
@@ -309,8 +310,47 @@ export function ChatStage() {
     // 'sending') rather than in this status-only computation.
     const showControls = status !== 'saving';
 
+    // ——— back to the overview (issue 0003) ————————————————————————————————
+    // The explicit non-destructive return gesture. It is the selected-row toggle's
+    // replacement after the independent review (F1): one visible, labeled control
+    // that executes the client-only `chat.session.clear` reset, instead of making
+    // the sidebar row mean two different things. The control only exists while a
+    // conversation is open; on the null surface it is not rendered at all.
+    //
+    // The clear is refused while a reply or a save owns the record (the plugin's
+    // `clearSession` guard), so the button mirrors that refusal: a disabled button
+    // never dispatches, and its title explains what to do first. A disabled native
+    // button also drops pointer events, which is exactly the intent — abandoning a
+    // live stream by navigating away is not offered here.
+    const clearRefused =
+        status === 'sending' || status === 'streaming' || status === 'saving';
+    const clearTitle = clearRefused
+        ? status === 'saving'
+            ? 'Wait for the save to finish before returning to overview'
+            : 'Stop the reply before returning to overview'
+        : 'Back to overview';
+
     return (
         <div className="stage" data-status={status} data-testid="stage">
+            {/* The stage's own header row, first child of the column so the
+                `Back to overview` affordance sits above the log and never covers
+                it. `.stage__head` only exists while a conversation is open, which
+                is also the only time the control has anything to clear. */}
+            {sessionId !== null ? (
+                <div className="stage__head">
+                    <button
+                        type="button"
+                        className="btn btn--ghost"
+                        title={clearTitle}
+                        disabled={clearRefused}
+                        data-testid="back-to-overview"
+                        onClick={() => instance.execute<void>(CHAT_SESSION_CLEAR_COMMAND)}
+                    >
+                        Back to overview
+                    </button>
+                </div>
+            ) : null}
+
             <TranscriptStream
                 listRef={listRef as RefObject<HTMLOListElement>}
                 onJumpTurnEdge={jumpTurnEdge}
