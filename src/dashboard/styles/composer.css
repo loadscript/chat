@@ -204,7 +204,7 @@
     padding: 9px 46px 9px 42px;
     /* Deep left/right padding is what keeps the draft clear of the docked mic and
        the docked arrow — text never slides under either. */
-    border: 1px solid var(--line);
+    border: 1px solid var(--line-strong);
     border-radius: var(--radius-sm);
     background: var(--surface);
     color: var(--text);
@@ -241,7 +241,9 @@
     height: 30px;
     margin: 0;
     padding: 0;
-    border: 1px solid var(--line);
+    /* Icon-only controls keep a >=3:1 boundary; the glyph itself is --muted,
+       which clears the same floor against the input surface. */
+    border: 1px solid var(--line-strong);
     border-radius: 999px;
     background: color-mix(in srgb, var(--surface) 70%, transparent);
     color: var(--muted);

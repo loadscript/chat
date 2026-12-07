@@ -435,7 +435,11 @@ export const CHAT_SESSIONS_STATE = 'chat.sessions';
 export const CHAT_ACTIVE_SESSION_STATE = 'chat.activeSessionId';
 /** ChatTranscript — message list of the open session (wire truth). */
 export const CHAT_TRANSCRIPT_STATE = 'chat.transcript';
-/** ChatStatus — activity label for the bar chip. */
+/**
+ * ChatStatus — activity label for the bar chip. R3: this is the ACTIVE
+ * conversation key's phase (runtime.ts), so a background run never makes the
+ * visible chat look busy.
+ */
 export const CHAT_STATUS_STATE = 'chat.status';
 /** string — last failure's message, '' = none (error-banner). */
 export const CHAT_ERROR_STATE = 'chat.error';
@@ -482,9 +486,16 @@ export const CHAT_ACTIVE_AGENT_STATE = 'chat.activeAgentId';
 export const CHAT_ACTIVE_TOOL_STATE = 'chat.activeToolId';
 /** ChatUsage | null — token counters of the open session. */
 export const CHAT_USAGE_STATE = 'chat.usage';
-/** ChatPendingTurn | null — user text whose reply is in flight, null = none. */
+/**
+ * ChatPendingTurn | null — user text whose reply is in flight, null = none.
+ * R3: the ACTIVE conversation's keyed overlay; switching conversations projects
+ * that conversation's own pending turn (or null) and never discards it.
+ */
 export const CHAT_PENDING_STATE = 'chat.pending';
-/** string — partial assistant text, '' = not streaming. */
+/**
+ * string — partial assistant text, '' = not streaming. R3: keyed with the run
+ * that produced it; a background stream keeps writing its own entry.
+ */
 export const CHAT_STREAMING_STATE = 'chat.streaming';
 /** boolean — the speech recognizer is listening. */
 export const CHAT_LISTENING_STATE = 'chat.listening';
@@ -565,6 +576,24 @@ export const CHAT_TOOL_STORE_SERVICE = 'chat.toolStore';
  * not need this service.
  */
 export const CHAT_CELLS_SERVICE = 'chat.cells';
+/**
+ * ChatRuntime — the R3 conversation-keyed runtime published by the chat core
+ * plugin (src/dashboard/runtime.ts). The `chat.*` cells above are the ACTIVE
+ * surface's projection of this store; the store itself is authoritative for
+ * every conversation that is not in front of the operator.
+ *
+ * Why a service rather than more cells: every `chat.*` STATE id belongs to the
+ * core, and the keyed value is a MAP (one entry per `namespace/surface`), not a
+ * single cell value. Components and plugins use it for three jobs:
+ *   - capture the surface key of an async gesture (a file read, a send) so the
+ *     completion lands in the conversation that started it;
+ *   - take one run/phase lock for a specific conversation instead of the global
+ *     `chat.status` gate;
+ *   - guarantee the latest-select-wins rule through `beginSelection` /
+ *     `selectionCurrent` tokens.
+ * The shape is `ChatRuntime` in ../runtime (imported as a type by consumers).
+ */
+export const CHAT_RUNTIME_SERVICE = 'chat.runtime';
 /**
  * ChatEpoch — the R7 staleness guard published by the chat core plugin
  * (plugins/core.ts): `{ capture, namespaceCurrent, surfaceCurrent }`. Every
@@ -663,7 +692,9 @@ export const CHAT_PRELOAD_SERVICE = 'chat.preloads';
 //                                                 the view pulses the system turn green
 //                                                 on true (no notice row)
 //   chat.system.cancel       void              -> void
-//   chat.draft.set           string            -> void
+//   chat.draft.set           string            -> void                ACTIVE key
+//   chat.attachments.set     readonly ChatDraftAttachment[] -> void    ACTIVE key (R3)
+//   chat.system.draft.set    string            -> void                ACTIVE key (R3)
 //   chat.model.set           string            -> void
 //   chat.agent.set           string            -> void                '' clears
 //   chat.agent.create        void              -> string
@@ -759,6 +790,22 @@ export const CHAT_SYSTEM_SAVE_COMMAND = 'chat.system.save';
 export const CHAT_SYSTEM_CANCEL_COMMAND = 'chat.system.cancel';
 
 export const CHAT_DRAFT_SET_COMMAND = 'chat.draft.set';
+/**
+ * `readonly ChatDraftAttachment[] -> void` — replace the ACTIVE surface's staged
+ * attachment list (R3). The old graph wrote `chat.attachments` directly from the
+ * component, which made a FileReader completion for conversation A overwrite
+ * whatever B had staged after a switch. The command routes through the keyed
+ * runtime; the component's read completion uses the keyed runtime API directly
+ * when it must target the surface captured at paste time.
+ */
+export const CHAT_ATTACHMENTS_SET_COMMAND = 'chat.attachments.set';
+/**
+ * `string -> void` — replace the ACTIVE surface's system-prompt draft text. The
+ * system-prompt plugin owns it (the draft text is conversation-keyed under R3);
+ * TranscriptStream commits the DOM editor through this command before
+ * `chat.system.save`.
+ */
+export const CHAT_SYSTEM_DRAFT_SET_COMMAND = 'chat.system.draft.set';
 export const CHAT_MODEL_SET_COMMAND = 'chat.model.set';
 
 export const CHAT_AGENT_SET_COMMAND = 'chat.agent.set';
@@ -861,7 +908,14 @@ export const UI_THEME_CHANGED_EVENT = 'ui.theme.changed';
 
 export type SessionCreatedEvent = { sessionId: string; title: string };
 export type SessionSelectedEvent = { sessionId: string };
-export type NoticeEvent = { message: string };
+/**
+ * One banner announcement. `key` (R3) names the conversation the failure belongs
+ * to when the emitter scopes it: the notices mirror writes `chat.error` only for
+ * the ACTIVE key, so a background run's failure can never paint the chat the
+ * operator is reading. Omitted = a genuinely global failure (catalog, settings,
+ * a sidebar listing), which is always surfaced.
+ */
+export type NoticeEvent = { message: string; key?: string };
 /**
  * One row of the transient notice strip (`chat.notices` service), added by T5.
  * NOT a state cell: every `chat.*` state id belongs to the chat core, so the

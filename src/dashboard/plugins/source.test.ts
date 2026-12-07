@@ -17,6 +17,7 @@
 //     message is `{role, content}`), so the online transcript assertions spell that.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Dashboard } from '@rightless/dashboards';
+import type { ChatRuntime } from '../runtime';
 import {
     CHAT_ACTIVE_SESSION_STATE,
     CHAT_CELLS_SERVICE,
@@ -32,6 +33,7 @@ import {
     CHAT_PENDING_STATE,
     CHAT_PROVIDER_BASE_STATE,
     CHAT_PROVIDER_SERVICE,
+    CHAT_RUNTIME_SERVICE,
     CHAT_SESSION_CREATED_EVENT,
     CHAT_SESSION_SELECT_COMMAND,
     CHAT_SESSIONS_STATE,
@@ -707,20 +709,42 @@ describe('chat source — the send pipeline', () => {
         cells.draft.set('Hello there');
         await instance.execute<void, Promise<void>>(CHAT_MESSAGE_SEND_COMMAND);
 
-        // A generation that never produced a reply saves nothing: the record is
-        // deleted, the row disappears, the tracked cache is clean, the draft is back
-        // for a retry, and the banner carries the provider's own message.
+        // B1: a generation that never produced a reply now KEEPS the empty pending
+        // record. It is the sidebar row that makes the restored draft reachable
+        // later; deleting it (the pre-R3 behaviour) also deleted the only selectable
+        // destination of a first-turn draft. Nothing is persisted in the transcript,
+        // the draft is back for a retry, and the banner carries the provider's own
+        // message.
+        const runtime = instance!.service<ChatRuntime>(CHAT_RUNTIME_SERVICE);
         expect(cells.error.get()).toBe("Model 'alpha/flash' not found");
+        // The failure belongs to the conversation key the send migrated onto; the
+        // keyed event payload is what keeps the notice mirror off a background chat.
         expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([
-            { message: "Model 'alpha/flash' not found" } satisfies NoticeEvent
+            { message: "Model 'alpha/flash' not found", key: runtime.activeKey() } satisfies NoticeEvent
         ]);
         expect(cells.draft.get()).toBe('Hello there');
         expect(cells.pending.get()).toBeNull();
         expect(cells.streaming.get()).toBe('');
         expect(cells.status.get()).toBe('idle');
-        expect(cells.sessions.get()).toEqual([]);
+        // The kept row is pending, empty, selected, and still tracked: the retry
+        // destination the draft/error are keyed to.
+        const kept = cells.sessions.get();
+        expect(kept).toHaveLength(1);
+        expect(kept[0]).toMatchObject({
+            title: 'New conversation',
+            model: 'alpha/flash',
+            status: 'pending',
+            messageCount: 0
+        });
+        const keptId = kept[0].conversationId;
+        expect(cells.activeSessionId.get()).toBe(keptId);
+        expect(runtime.sessionSurface(keptId)).toBe(runtime.surface());
+        expect(readTrackedIds()).toEqual([keptId]);
         expect(cells.transcript.get()).toEqual([]);
-        expect(readTrackedIds()).toEqual([]);
+        expect((await getLocalConversation(keptId)).conversation).toMatchObject({
+            status: 'pending',
+            messages: []
+        });
     });
 
     it('cancels mid-stream: nothing is persisted, the draft comes back', async () => {
@@ -776,12 +800,14 @@ describe('chat source — the send pipeline', () => {
 
         await send;
 
-        // `sessionId: ''` is the OFFLINE new-chat rule, not a defect: the browser has no
-        // id for the turn until the completed pair is persisted, so the stream events
-        // carry the request id only (src/dashboard/plugins/source.ts:541-544, and the
-        // online flagship case above shows a real id because the session POST answers one).
+        // R3: an OFFLINE first turn materializes an addressable pending record BEFORE
+        // streaming, so the cancelled event carries that id (not the old empty
+        // placeholder). B1 KEEPS that record: it is the row the restored draft is
+        // keyed to (Stop is not a failure, so no banner is asserted here).
+        const runtime = instance!.service<ChatRuntime>(CHAT_RUNTIME_SERVICE);
+        const pendingId = runtime.surface().replace('session:', '');
         expect(payloadsOf(events, CHAT_STREAM_CANCELLED_EVENT)).toEqual([
-            { sessionId: '', requestId: 'request-1', text: 'One' }
+            { sessionId: pendingId, requestId: 'request-1', text: 'One' }
         ]);
         expect(payloadsOf(events, CHAT_STREAM_COMPLETED_EVENT)).toEqual([]);
         // The partial reply is DISCARDED (nothing is persisted), the draft returns.
@@ -790,8 +816,15 @@ describe('chat source — the send pipeline', () => {
         expect(cells.pending.get()).toBeNull();
         expect(cells.streaming.get()).toBe('');
         expect(cells.status.get()).toBe('idle');
-        expect(cells.sessions.get()).toEqual([]);
-        expect(readTrackedIds()).toEqual([]);
+        const kept = cells.sessions.get();
+        expect(kept).toHaveLength(1);
+        expect(kept[0]).toMatchObject({ conversationId: pendingId, status: 'pending', messageCount: 0 });
+        expect(cells.activeSessionId.get()).toBe(pendingId);
+        expect(readTrackedIds()).toEqual([pendingId]);
+        expect((await getLocalConversation(pendingId)).conversation).toMatchObject({
+            status: 'pending',
+            messages: []
+        });
     });
 
     it('attaches the system-prompt draft as the leading block and rewrites by PUT', async () => {
@@ -1079,7 +1112,14 @@ describe('chat source — the epoch guard mid-flight (R7)', () => {
 
         seedSettings('offline', TEST_PROVIDER_URL);
         upsertLocalConversation(record);
-        double = installFetch([catalogRoute(), pacedCompletionRoute(['One', 'Two'])]);
+        double = installFetch([
+            catalogRoute(),
+            pacedCompletionRoute(['One', 'Two'], {
+                prompt_tokens: 3,
+                completion_tokens: 4,
+                total_tokens: 7
+            })
+        ]);
         instance = createTestChat({ pollIntervalMs: 5_000 });
         const cells = instance.service<ChatCells>(CHAT_CELLS_SERVICE);
         await vi.waitFor(() => {
@@ -1087,7 +1127,7 @@ describe('chat source — the epoch guard mid-flight (R7)', () => {
         });
 
         cells.draft.set('Hello there');
-        void instance.execute<void, Promise<void>>(CHAT_MESSAGE_SEND_COMMAND);
+        const send = instance.execute<void, Promise<void>>(CHAT_MESSAGE_SEND_COMMAND);
         await vi.waitFor(() => {
             expect(cells.streaming.get()).toBe('One');
         }, { interval: 1, timeout: 5_000 });
@@ -1101,14 +1141,40 @@ describe('chat source — the epoch guard mid-flight (R7)', () => {
         expect(cells.streaming.get()).toBe('');
         expect(cells.pending.get()).toBeNull();
         expect(cells.activeSessionId.get()).toBe('conv-2');
-        // The abandoned turn wrote nothing into the map either: an OFFLINE new chat has no
-        // id while the stream runs (source.ts:541-544), so its record is created at
-        // completion — inside the surface guard the switch just invalidated. That is the
-        // offline namespace's own pre-rebuild rule (unchanged by the rebuild), and the
-        // mirror image of the online case above, where the session already exists and the
-        // append therefore survives the switch.
-        expect(Object.keys(readLocalConversations())).toEqual(['conv-2']);
         expect(cells.transcript.get()).toEqual(record.messages);
+
+        // R3: an OFFLINE first turn now MATERIALIZES an addressable pending record
+        // before streaming, then migrates its `new:<n>` key onto that id. Switching
+        // away therefore leaves a real sidebar destination; the run finishes into
+        // its own record while the visible conv-2 surface stays untouched.
+        await send;
+        const conversations = readLocalConversations();
+        const backgroundId = Object.keys(conversations).find((id) => id !== 'conv-2');
+        expect(backgroundId).toBeDefined();
+        expect(Object.keys(conversations).sort()).toEqual(['conv-2', backgroundId].sort());
+        // The offline map stores the RECORD directly (no `{conversation}` envelope):
+        // the background turn's pair and usage land there, and nowhere else.
+        const background = conversations[backgroundId as string];
+        expect(background.messages).toEqual([
+            { role: 'user', content: 'Hello there' },
+            { role: 'assistant', content: 'OneTwo', model: 'alpha/flash' }
+        ]);
+        expect(background.usage).toEqual({
+            prompt_tokens: 3,
+            completion_tokens: 4,
+            total_tokens: 7
+        });
+        // The selected conversation is byte-identical to its pre-send record: the
+        // background settlement touched neither its history nor its usage fold.
+        expect(conversations['conv-2']).toEqual(record);
+        expect(cells.usage.get()).toBeNull();
+        // The background settlement touched only its OWN sidebar row and record.
+        expect(cells.sessions.get().map((row) => row.conversationId).sort()).toEqual(
+            ['conv-2', backgroundId].sort()
+        );
+        expect(cells.transcript.get()).toEqual(record.messages);
+        expect(cells.streaming.get()).toBe('');
+        expect(cells.pending.get()).toBeNull();
         // Two requests, exactly: the catalog the mount read, and the one provider
         // completion the send issued. The abandoned stream opened no second request.
         expect(

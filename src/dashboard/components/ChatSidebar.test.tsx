@@ -220,12 +220,14 @@ describe('the chat registry', () => {
         expect(screen.getByTestId('session-entry-conv-2')).not.toBeNull();
     });
 
-    it('disables the row controls while a save owns the record', () => {
+    it('keeps the rows live while ANOTHER conversation saves', () => {
+        // R3: the row gate is per conversation. A save in A must not block opening
+        // B (the delete/rename commands refuse only the conversation they own).
         renderWithHarness(<ChatSidebar />, { ...SEED, status: 'saving' });
-        expect((screen.getByTestId('session-delete-conv-1') as HTMLButtonElement).disabled).toBe(true);
+        expect((screen.getByTestId('session-delete-conv-1') as HTMLButtonElement).disabled).toBe(false);
         expect(
             (screen.getByTestId('session-entry-conv-1').querySelector('.rail__item') as HTMLButtonElement).disabled
-        ).toBe(true);
+        ).toBe(false);
     });
 
     it('leaves the rows live while a reply is merely generating', () => {

@@ -8,6 +8,7 @@
  *   .rail                    the column itself, data-testid="sidebar"
  *   .rail__tabs              the registry tab strip (children are .rail__tab)
  *   .rail__item              a row's select control (fills .rail__entry)
+ *   .rail__title-row         the one line holding .rail__title and the preload icon
  *   .rail__title             row title line
  *   .rail__meta              row secondary line
  *   --- extensions (all emitted by the two components above) ---
@@ -27,8 +28,8 @@
  *   .rail__pick .rail__pick-title .rail__pick-hint .rail__pick-actions
  *                            T3 selection-mode strip: "Choose a conversation to
  *                            preload" + Cancel / Remove controls, above the board
- *   .rail__badge             T3 non-interactive "Preloaded" text + icon badge inside
- *                            a source row's label
+ *   .rail__badge             R2 icon-only, non-interactive preloaded marker on the
+ *                            title line (its words are visually hidden)
  *   .rail__scrim             mobile drawer dismiss target (a <button>), a SIBLING
  *                            of the rail so it covers the whole viewport
  *   .rail__settings .rail__row .rail__hint  the Settings tab's readouts
@@ -250,7 +251,9 @@
     /* 56px of right padding is exactly the overlaid control strip's width, so the
        title never sits under the rename/delete glyphs. */
     padding: 7px 56px 7px 10px;
-    border: 1px solid var(--line);
+    /* The row is a control, so its frame takes the >=3:1 boundary token rather
+       than the quiet decorative --line (tokens.css). */
+    border: 1px solid var(--line-strong);
     border-left: var(--rail) solid transparent;
     border-radius: var(--radius-sm);
     background: var(--surface);
@@ -266,9 +269,12 @@
     border-color: var(--accent);
 }
 
-/* The selected row reads by rail AND by tint, so the state survives a colour-blind
-   or greyscale display (the token pair is --accent + --accent-soft). */
+/* The selected row reads by rail, tint AND a full accent frame, so the state
+   survives a colour-blind or greyscale display (aria-current supplies the
+   non-visual equivalent). The accent frame also clears 3:1 inside the tinted
+   fill, where --line-strong would not (accent-soft is lighter than --surface). */
 .station .rail__item[data-selected='true'] {
+    border-color: var(--accent);
     border-left-color: var(--accent);
     background: var(--accent-soft);
 }
@@ -284,7 +290,18 @@
     cursor: default;
 }
 
+/* R2: the title and the preloaded marker share ONE line. The title is the
+   flexible track (it wraps/ellipsises inside the row) and the icon is `flex:none`
+   so the marker can never be pushed onto a line of its own or shrink away. */
+.station .rail__title-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+}
+
 .station .rail__title {
+    min-width: 0;
     overflow-wrap: anywhere;
     font-weight: 600;
 }
@@ -294,26 +311,33 @@
     font-size: 11px;
 }
 
-/* T3 preload source badge: a NON-INTERACTIVE text + icon token inside the row
-   label. It is a <span> (no button, no nested interactive content), so the row's
-   select/actions sibling structure is unchanged. The text is the accessible
-   meaning; the book glyph is decorative (the icon package marks every SVG
-   aria-hidden) and colour is never the only signal. */
+/* R2 preloaded marker: the book icon ALONE on the title line. Deliberately no
+   pill treatment — no border, padding, background or uppercase text — because the
+   visible state is the glyph; the badge is still a <span> (never a button), and its
+   words live in `.rail__badge-text` for assistive tech. The icon paints in
+   --accent, which clears 3:1 on both --surface and the selected --accent-soft
+   fill; the glyph shape (not colour alone) carries the state. */
 .station .rail__badge {
     display: inline-flex;
-    align-self: flex-start;
+    flex: none;
     align-items: center;
-    gap: 4px;
-    padding: 1px 7px 1px 5px;
-    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
-    border-radius: 999px;
-    background: var(--accent-soft);
     color: var(--accent);
-    font-size: 10px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    line-height: 1.5;
-    text-transform: uppercase;
+}
+
+/* Visually hidden, screen-reader available: the icon's accessible counterpart.
+   The same text is referenced by aria-describedby on the row's select control
+   (SessionsBoard.tsx), so the status survives an aria-label that does not repeat
+   "(preloaded)" — the standalone-board case. */
+.station .rail__badge-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
 }
 
 /* ????????? Overlaid row controls (siblings of the select control) ??????????????????????????????????????? */

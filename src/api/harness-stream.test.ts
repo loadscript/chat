@@ -19,6 +19,7 @@ import {
     HARNESS_WS_SUBPROTOCOL,
     createHarnessStream,
     isTerminalTurnStatus,
+    type HarnessTurnSeed,
     type StreamScheduler,
     type StreamSocket,
     type StreamSocketFactory
@@ -142,12 +143,57 @@ const TURN_ID = 'turn-1';
 // a child section, parentless or not.
 const ENTRY_AGENT = 'instruct';
 
-/** Open a client, connect it, and accept the two subscriptions it asks for. */
-const connected = (
+// One canonical display seed, in the exact shape `readHarnessTurnSeed` answers.
+// `sections` carries the classification; `nodes` the DISPLAY order; `text` /
+// `reasoning` the whole-body accumulators the transport installs verbatim.
+const seedOf = (overrides: Partial<HarnessTurnSeed> = {}): HarnessTurnSeed => ({
+    turnId: TURN_ID,
+    sections: [{ id: 'sec-seed', answer: true }],
+    nodes: [{ id: 'seeded', sectionId: 'sec-seed', kind: 'text', text: 'canonical answer', preview: false }],
+    text: 'canonical answer',
+    reasoning: '',
+    ...overrides
+});
+
+// The bounded REST re-read the seed paths call. Every call is recorded so "a
+// read happened / did not happen" is an assertion, not a hope.
+const reads: Array<{ sessionId: string; turnId: string; entryAgent: string }> = [];
+let readSeed: (sessionId: string, turnId: string, entryAgentId: string) => Promise<HarnessTurnSeed | null> =
+    async () => null;
+
+beforeEach(() => {
+    sockets.length = 0;
+    timers = [];
+    reads.length = 0;
+    readSeed = async () => null;
+});
+
+/**
+ * Open a client, connect it, accept every subscription it asks for, and let the
+ * opening canonical seed settle (it is requested for every pre-subscribed turn).
+ *
+ * The default `readSeed` resolves `null` — "no canonical document" — so a test
+ * that is about the OP FOLD keeps an empty starting fold, exactly as a display
+ * route answering 404 leaves it. Tests about recovery pass a real seed through
+ * `options.seed`.
+ */
+const connected = async (
     events: HarnessStreamEvents = {},
     turnIds: readonly string[] = [TURN_ID],
-    entryAgentId: string = ENTRY_AGENT
+    entryAgentId: string = ENTRY_AGENT,
+    options: {
+        seed?: HarnessTurnSeed | null;
+        read?: (sessionId: string, turnId: string, entryAgentId: string) => Promise<HarnessTurnSeed | null>;
+    } = {}
 ) => {
+    readSeed =
+        options.read ??
+        (async (sessionId: string, turnId: string, entryAgentId: string) => {
+            reads.push({ sessionId, turnId, entryAgent: entryAgentId });
+
+            return options.seed ?? null;
+        });
+
     const handle = createHarnessStream({
         sessionId: SESSION_ID,
         entryAgentId,
@@ -155,7 +201,7 @@ const connected = (
         socketUrl: '/v1/harness/stream',
         socketFactory: fakeFactory,
         schedule: scheduler,
-        readText: readText,
+        readSeed,
         events
     });
 
@@ -172,32 +218,21 @@ const connected = (
         socket.receive(state(frame.subscription_id, frame.scope));
     });
 
+    // Let the opening seed's read settle so later frames are applied live rather
+    // than buffered. Two turns keeps the ordering deterministic.
+    await Promise.resolve();
+    await Promise.resolve();
+
     return { handle, socket, sessionSub: subscriptions[0].subscription_id, turnSub: subscriptions[1]?.subscription_id };
 };
-
-// The bounded REST re-read the gap/resync paths call. Every call is recorded so
-// "a re-read happened" is an assertion, not a hope.
-const reads: Array<{ sessionId: string; turnId: string }> = [];
-let readText = async (_sessionId: string, _turnId: string): Promise<string> => 'canonical answer';
-
-beforeEach(() => {
-    sockets.length = 0;
-    timers = [];
-    reads.length = 0;
-    readText = async (sessionId: string, turnId: string): Promise<string> => {
-        reads.push({ sessionId, turnId });
-
-        return 'canonical answer';
-    };
-});
 
 afterEach(() => {
     vi.restoreAllMocks();
 });
 
 describe('connecting and subscribing', () => {
-    it('dials this origin on the harness stream path with the harness subprotocol', () => {
-        connected();
+    it('dials this origin on the harness stream path with the harness subprotocol', async () => {
+        await connected();
 
         expect(sockets).toHaveLength(1);
         // A root-relative path upgrades on the PAGE origin, scheme-matched: the
@@ -206,8 +241,8 @@ describe('connecting and subscribing', () => {
         expect(HARNESS_WS_SUBPROTOCOL).toBe('harness.v1');
     });
 
-    it('subscribes the session scope and each turn scope, in the contract spelling', () => {
-        const { socket } = connected();
+    it('subscribes the session scope and each turn scope, in the contract spelling', async () => {
+        const { socket } = await connected();
 
         expect(socket.sent).toEqual([
             { type: 'subscribe', subscription_id: 'ca-1', scope: 'session', session_id: SESSION_ID, pace: 'ordered' },
@@ -215,8 +250,8 @@ describe('connecting and subscribing', () => {
         ]);
     });
 
-    it('sends hello FIRST on a reconnect, and only when there is a position to resume', () => {
-        const { handle, socket } = connected();
+    it('sends hello FIRST on a reconnect, and only when there is a position to resume', async () => {
+        const { handle, socket } = await connected();
 
         // A first connection has nothing to resume: no hello frame at all.
         expect(socket.sent.some((frame) => frame.type === 'hello')).toBe(false);
@@ -240,8 +275,8 @@ describe('connecting and subscribing', () => {
         expect(next.sent.filter((frame) => frame.type === 'subscribe')).toHaveLength(2);
     });
 
-    it('reports the epoch and cursor it applied', () => {
-        const { handle, socket } = connected();
+    it('reports the epoch and cursor it applied', async () => {
+        const { handle, socket } = await connected();
 
         // Every `subscription_state` stamps the resume position, so both baselines
         // (session, then turn) have already moved it.
@@ -253,9 +288,9 @@ describe('connecting and subscribing', () => {
 });
 
 describe('the display fold', () => {
-    it('folds own-flow text-node appends into one accumulating answer', () => {
+    it('folds own-flow text-node appends into one accumulating answer', async () => {
         const deltas: string[] = [];
-        const { socket } = connected({ onText: (text) => deltas.push(text) });
+        const { socket } = await connected({ onText: (text) => deltas.push(text) });
 
         socket.receive(
             update('ca-2', 1, {
@@ -278,10 +313,10 @@ describe('the display fold', () => {
         expect(deltas).toEqual(['Two ', 'Two and two ', 'Two and two make four.']);
     });
 
-    it('keeps reasoning and delegated-child text out of the answer', () => {
+    it('keeps reasoning and delegated-child text out of the answer', async () => {
         const answers: string[] = [];
         const thoughts: string[] = [];
-        const { socket } = connected({ onText: (text) => answers.push(text), onReasoning: (text) => thoughts.push(text) });
+        const { socket } = await connected({ onText: (text) => answers.push(text), onReasoning: (text) => thoughts.push(text) });
 
         socket.receive(
             update('ca-2', 1, {
@@ -306,7 +341,7 @@ describe('the display fold', () => {
         expect(answers).toEqual(['Four.']);
     });
 
-    it('groups the answer by NESTING and never by the rank letter', () => {
+    it('groups the answer by NESTING and never by the rank letter', async () => {
         // WHY THIS TEST EXISTS (R83, the two scenarios the rank model allows): the
         // fold used to read `section.role === 'primary'`, which collapses two facts
         // the new model separates — "whose answer is this" and "how much authority
@@ -318,7 +353,7 @@ describe('the display fold', () => {
         //     carries Rank A here — a rank filter would fold its text into the
         //     answer and print a delegated child's prose as the assistant's reply.
         const answers: string[] = [];
-        const { handle, socket } = connected({ onText: (text) => answers.push(text) });
+        const { handle, socket } = await connected({ onText: (text) => answers.push(text) });
 
         socket.receive(
             update('ca-2', 1, {
@@ -339,7 +374,7 @@ describe('the display fold', () => {
         expect(handle.textOf(TURN_ID)).toBe('the answer');
     });
 
-    it('keeps a PARENTLESS lane belonging to a NON-entry agent out of the answer', () => {
+    it('keeps a PARENTLESS lane belonging to a NON-entry agent out of the answer', async () => {
         // R85/R86, the streaming twin of the REST read: a DELEGATED lane can arrive
         // with NO lineage on its frames — the projector documents that the runtime
         // records some of them with no parent/call/kind/branch (harness
@@ -348,7 +383,7 @@ describe('the display fold', () => {
         // folded 'HELPER PROSE. ' into the chat answer; the entry agent's IDENTITY is
         // what keeps it in the lane's own pane.
         const answers: string[] = [];
-        const { handle, socket } = connected({ onText: (text) => answers.push(text) });
+        const { handle, socket } = await connected({ onText: (text) => answers.push(text) });
 
         socket.receive(
             update('ca-2', 1, {
@@ -372,13 +407,13 @@ describe('the display fold', () => {
         expect(handle.textOf(TURN_ID)).toBe('ROOT ANSWER. ');
     });
 
-    it('keeps a threadless `inline:<non-entry>` stream out of the answer', () => {
+    it('keeps a threadless `inline:<non-entry>` stream out of the answer', async () => {
         // R85, reviewer case C: a stream with NO `thread` metadata at all from a
         // non-entry agent mints the projector's `inline:<agent>` section
         // (turn-projector.ts:1420/inlineSection), which is parentless BY CONSTRUCTION.
         // Under the nesting-only rule its prose was printed as the assistant's reply.
         const answers: string[] = [];
-        const { handle, socket } = connected({ onText: (text) => answers.push(text) });
+        const { handle, socket } = await connected({ onText: (text) => answers.push(text) });
 
         socket.receive(
             update('ca-2', 1, {
@@ -397,7 +432,7 @@ describe('the display fold', () => {
         expect(handle.textOf(TURN_ID)).toBe('ROOT ANSWER. ');
     });
 
-    it('folds the ENTRY agent alone when TWO members hold Rank A and the entry is the SECOND roster member', () => {
+    it('folds the ENTRY agent alone when TWO members hold Rank A and the entry is the SECOND roster member', async () => {
         // R87: the scenario the reviewer showed is REACHABLE from this app's own
         // dashboard (`POST /sessions/{id}/agents`, and a runtime binding lands one
         // rank BELOW the lowest stated rank, so the roster spans two letters and
@@ -410,7 +445,7 @@ describe('the display fold', () => {
         // Only the entry identity `entryAgentId` resolves from the frozen definition
         // decides, so the answer is the entry's own flow.
         const answers: string[] = [];
-        const { handle, socket } = connected({ onText: (text) => answers.push(text) }, [TURN_ID], 'reviewer');
+        const { handle, socket } = await connected({ onText: (text) => answers.push(text) }, [TURN_ID], 'reviewer');
 
         socket.receive(
             update('ca-2', 1, {
@@ -429,17 +464,17 @@ describe('the display fold', () => {
         expect(handle.textOf(TURN_ID)).toBe('ENTRY ANSWER. ');
     });
 
-    it('sends a node whose `section:open` never arrived to the CHILD side, and the gap re-read replaces the fold', async () => {
+    it('sends a node whose `section:open` never arrived to the CHILD side, and a gap REPLAYS instead of wiping the fold', async () => {
         // R85, the tolerant default the reviewer called out: a node naming a section
         // this client never saw OPENED used to land on the answer side ("unknown ⇒
         // answer"), which is how foreign prose entered when the open frame was the one
         // that got dropped. The ordering contract (`section:open` precedes every op
         // naming its section) makes that case a DROPPED FRAME, and a dropped frame is
-        // a sequence gap: the fold stays conservative and the canonical display
-        // re-read replaces it a moment later.
+        // a sequence gap: the fold stays conservative and the gap RESUBSCRIBES from its
+        // cursor, so the server's retained window restores the missing open.
         const answers: string[] = [];
         const resyncs: string[] = [];
-        const { socket, handle } = connected({ onText: (text) => answers.push(text), onResync: (reason) => resyncs.push(reason) });
+        const { socket, handle } = await connected({ onText: (text) => answers.push(text), onResync: (reason) => resyncs.push(reason) });
 
         socket.receive(
             update('ca-2', 1, {
@@ -471,22 +506,44 @@ describe('the display fold', () => {
         );
 
         expect(resyncs).toEqual(['frames_dropped']);
-        // Neither foreign fragment is in either snapshot: 'ROOT ANSWER' is the whole
-        // answer the client can prove, and the provisional `t-9` delta never entered.
+        // The out-of-order frame is held back (the replay owns it), so the fold is
+        // still the last ordered state the client proved.
+        expect(answers).toEqual(['ROOT ']);
+
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // The gap is a REPLAY, not a read: the only REST call is the opening seed, and
+        // the fold the client proved is still the fold it continues from (a REST wipe
+        // here was the pre-R4 defect).
+        expect(reads).toEqual([{ sessionId: SESSION_ID, turnId: TURN_ID, entryAgent: ENTRY_AGENT }]);
+
+        // The retained window: sequence 2 (the dropped append) then sequence 3 (the
+        // frame the client held back). The `t-9` delta still names a section never
+        // opened, so it stays out of the answer while `t-1` grows in order.
+        socket.receive(state('ca-2', 'turn', 1, 'ca-2-1'));
+        socket.receive(
+            update('ca-2', 2, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [{ op: 'node:append', turnId: TURN_ID, sectionId: 'sec-entry', nodeId: 't-1', delta: 'ANSWER' }]
+            })
+        );
+        socket.receive(
+            update('ca-2', 3, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [{ op: 'node:append', turnId: TURN_ID, sectionId: 'sec-mystery', nodeId: 't-9', delta: 'FOREIGN ' }]
+            })
+        );
+
         expect(answers).toEqual(['ROOT ', 'ROOT ANSWER', 'ROOT ANSWER']);
-
-        await Promise.resolve();
-        await Promise.resolve();
-
-        // The bounded REST re-read is the authority: it replaces the fold with the
-        // canonical text, which is what the omission costs — nothing.
-        expect(reads).toEqual([{ sessionId: SESSION_ID, turnId: TURN_ID }]);
-        expect(handle.textOf(TURN_ID)).toBe('canonical answer');
+        expect(handle.textOf(TURN_ID)).toBe('ROOT ANSWER');
     });
 
-    it('drops exactly the nodes an attempt discard or a node removal names', () => {
+    it('drops exactly the nodes an attempt discard or a node removal names, and repaints', async () => {
         const answers: string[] = [];
-        const { socket } = connected({ onText: (text) => answers.push(text) });
+        const { socket } = await connected({ onText: (text) => answers.push(text) });
 
         socket.receive(
             update('ca-2', 1, {
@@ -508,8 +565,10 @@ describe('the display fold', () => {
             })
         );
 
-        // The fold recomputes from the nodes, so the discarded fragment cannot
-        // survive in the answer text.
+        // A removal REPAINTS: the surface must show 'kept ' immediately, not keep the
+        // discarded fragment until the next delta.
+        expect(answers).toEqual(['kept ', 'kept discarded', 'kept ']);
+
         socket.receive(
             update('ca-2', 3, {
                 kind: 'display.ops',
@@ -519,15 +578,15 @@ describe('the display fold', () => {
         );
 
         // An insert that carries text paints at once (a committed/replayed node is
-        // part of the answer from the moment it exists), and the discard removes
-        // exactly the node it names.
-        expect(answers).toEqual(['kept ', 'kept discarded', 'kept (and kept)']);
+        // part of the answer from the moment it exists), the discard removes exactly
+        // the node it names, and the next append grows the surviving node.
+        expect(answers).toEqual(['kept ', 'kept discarded', 'kept ', 'kept (and kept)']);
     });
 
-    it('routes a turn.upsert row and a usage patch to their own callbacks', () => {
+    it('routes a turn.upsert row and a usage patch to their own callbacks', async () => {
         const turns: any[] = [];
         const usages: any[] = [];
-        const { socket } = connected({ onTurn: (turn) => turns.push(turn), onUsage: (patch, turnId) => usages.push({ patch, turnId }) });
+        const { socket } = await connected({ onTurn: (turn) => turns.push(turn), onUsage: (patch, turnId) => usages.push({ patch, turnId }) });
 
         const row = { id: TURN_ID, index: 0, status: 'running', updatedAt: 5 };
 
@@ -540,16 +599,17 @@ describe('the display fold', () => {
         expect(socket.sent.filter((frame) => frame.type === 'unsubscribe')).toEqual([]);
     });
 
-    it('recognizes the terminal turn states', () => {
+    it('recognizes the terminal turn states', async () => {
         expect(['done', 'error', 'cancelled'].map(isTerminalTurnStatus)).toEqual([true, true, true]);
         expect(['queued', 'running'].map(isTerminalTurnStatus)).toEqual([false, false]);
     });
 });
 
 describe('loss recovery', () => {
-    it('detects a sequence gap, re-subscribes from the last cursor, and re-reads the answer', async () => {
+    it('detects a sequence gap, re-subscribes from the last cursor, and does NOT wipe the fold', async () => {
         const resyncs: string[] = [];
-        const { socket } = connected({ onResync: (reason) => resyncs.push(reason) });
+        const answers: string[] = [];
+        const { socket, handle } = await connected({ onResync: (reason) => resyncs.push(reason), onText: (text) => answers.push(text) });
 
         // Sequence 1, then 3: frame 2 was dropped somewhere between the broker and
         // this socket.
@@ -573,18 +633,40 @@ describe('loss recovery', () => {
             { type: 'unsubscribe', subscription_id: 'ca-2' },
             { type: 'subscribe', subscription_id: 'ca-2', scope: 'turn', session_id: SESSION_ID, turn_id: TURN_ID, pace: 'ordered', cursor: 'ca-2-1' }
         ]);
+        // The out-of-order frame is NOT applied: the retained window re-delivers it in
+        // order, and appending it now would duplicate the delta once the replay lands.
+        expect(handle.textOf(TURN_ID)).toBe('partial');
 
         await Promise.resolve();
         await Promise.resolve();
 
-        // The fold is REPLACED by the canonical display read, and the caller is
-        // told, because a gap means the local answer text was wrong.
-        expect(reads).toEqual([{ sessionId: SESSION_ID, turnId: TURN_ID }]);
+        // A gap NEVER issues a REST read: the only read is the opening seed.
+        expect(reads).toEqual([{ sessionId: SESSION_ID, turnId: TURN_ID, entryAgent: ENTRY_AGENT }]);
+
+        // The replayed window resumes at sequence 2 and appends to the SAME node id,
+        // which is what proves the fold (not just the text) survived the gap.
+        socket.receive(state('ca-2', 'turn', 1, 'ca-2-1'));
+        socket.receive(
+            update('ca-2', 2, { kind: 'display.ops', turn_id: TURN_ID, ops: [{ op: 'node:append', turnId: TURN_ID, sectionId: 'sec', nodeId: 'n', delta: ' tail' }] })
+        );
+
+        expect(answers).toEqual(['partial', 'partial tail']);
+        expect(handle.textOf(TURN_ID)).toBe('partial tail');
     });
 
-    it('honors a server-demanded resync and reports its reason', async () => {
+    it('honors a server-demanded resync by re-subscribing fresh and installing the canonical fold', async () => {
         const resyncs: string[] = [];
-        const { socket } = connected({ onResync: (reason) => resyncs.push(reason) });
+        const answers: string[] = [];
+        const { socket, handle } = await connected(
+            { onResync: (reason) => resyncs.push(reason), onText: (text) => answers.push(text) },
+            [TURN_ID],
+            ENTRY_AGENT,
+            { seed: seedOf() }
+        );
+
+        // The opening seed already painted the canonical prefix once.
+        expect(answers).toEqual(['canonical answer']);
+        answers.length = 0;
 
         socket.receive({
             type: 'resync_required',
@@ -596,18 +678,52 @@ describe('loss recovery', () => {
         });
 
         expect(resyncs).toEqual(['cursor_expired']);
+        // The server did NOT register the subscription it refused; the client
+        // re-subscribes FRESH (no cursor — sending the expired one back would loop).
+        expect(socket.sent[socket.sent.length - 1]).toEqual({
+            type: 'subscribe',
+            subscription_id: 'ca-2',
+            scope: 'turn',
+            session_id: SESSION_ID,
+            turn_id: TURN_ID,
+            pace: 'ordered'
+        });
+
         await Promise.resolve();
         await Promise.resolve();
-        expect(reads).toEqual([{ sessionId: SESSION_ID, turnId: TURN_ID }]);
+
+        // One read for the opening seed, one for the demanded resync. The resync's
+        // fold equals the one already held, so it does not repaint a duplicate.
+        expect(reads).toEqual([
+            { sessionId: SESSION_ID, turnId: TURN_ID, entryAgent: ENTRY_AGENT },
+            { sessionId: SESSION_ID, turnId: TURN_ID, entryAgent: ENTRY_AGENT }
+        ]);
+        expect(handle.textOf(TURN_ID)).toBe('canonical answer');
+        expect(answers).toEqual([]);
+
+        // The fresh registration resumes the live stream: the next delta extends the
+        // canonical node instead of being lost with the refused subscription.
+        socket.receive(state('ca-2', 'turn'));
+        socket.receive(
+            update('ca-2', 1, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [{ op: 'node:append', turnId: TURN_ID, sectionId: 'sec-seed', nodeId: 'seeded', delta: ' tail' }]
+            })
+        );
+
+        expect(answers).toEqual(['canonical answer tail']);
     });
 
-    it('closes the window a late turn subscription would otherwise leave', async () => {
-        // `requestResync` is what the send flow calls right after the receipt: the
-        // deltas published before the turn scope existed are already gone.
+    it('seeds a fresh follow, and an explicit requestResync re-seeds it', async () => {
+        // `followTurn` is what the send flow calls right after the receipt: the deltas
+        // published before the turn scope existed are already gone, so the follow
+        // OWNS a canonical seed (not an opt-in `requestResync` after a delta).
         // `connected(events, turnIds)`: the SECOND argument is the turn list, so an
-        // empty one is passed positionally — the point of the case is that the send
-        // follows its turn only AFTER the receipt, with nothing pre-subscribed.
-        const { socket, handle } = connected({}, []);
+        // empty one is passed positionally — the send follows its turn only AFTER the
+        // receipt, with nothing pre-subscribed.
+        const answers: string[] = [];
+        const { socket, handle } = await connected({ onText: (text) => answers.push(text) }, [], ENTRY_AGENT, { seed: seedOf() });
 
         handle.followTurn(TURN_ID);
         expect(socket.sent[socket.sent.length - 1]).toEqual({
@@ -619,25 +735,97 @@ describe('loss recovery', () => {
             pace: 'ordered'
         });
 
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // The follow's seed painted the prefix with no delta having arrived.
+        expect(answers).toEqual(['canonical answer']);
+        expect(handle.textOf(TURN_ID)).toBe('canonical answer');
+
         handle.requestResync(TURN_ID);
         await Promise.resolve();
         await Promise.resolve();
 
-        expect(reads).toEqual([{ sessionId: SESSION_ID, turnId: TURN_ID }]);
+        expect(reads).toEqual([
+            { sessionId: SESSION_ID, turnId: TURN_ID, entryAgent: ENTRY_AGENT },
+            { sessionId: SESSION_ID, turnId: TURN_ID, entryAgent: ENTRY_AGENT }
+        ]);
         expect(handle.textOf(TURN_ID)).toBe('canonical answer');
     });
 
-    it('ignores frames for a subscription it does not own', () => {
+    it('issues exactly ONE canonical seed when a follow races the socket open', async () => {
+        const answers: string[] = [];
+        readSeed = async (sessionId: string, turnId: string, entryAgentId: string) => {
+            reads.push({ sessionId, turnId, entryAgent: entryAgentId });
+
+            return seedOf();
+        };
+
+        const handle = createHarnessStream({
+            sessionId: SESSION_ID,
+            entryAgentId: ENTRY_AGENT,
+            turnIds: [],
+            socketUrl: '/v1/harness/stream',
+            socketFactory: fakeFactory,
+            schedule: scheduler,
+            readSeed,
+            events: { onText: (text) => answers.push(text) }
+        });
+
+        handle.connect();
+        const socket = last();
+
+        // The submit receipt beats the socket upgrade: the turn scope is followed while
+        // the connection is still `connecting`, so `onopen` walks the SAME subscription
+        // a moment later. This is the T4 integration race that used to emit two
+        // `GET .../display` legs for one new chat.
+        handle.followTurn(TURN_ID);
+        expect(reads).toEqual([{ sessionId: SESSION_ID, turnId: TURN_ID, entryAgent: ENTRY_AGENT }]);
+
+        socket.open();
+        socket.receive(WELCOME);
+
+        const subscriptions = socket.sent.filter((frame) => frame.type === 'subscribe');
+
+        expect(subscriptions).toEqual([
+            { type: 'subscribe', subscription_id: 'ca-1', scope: 'session', session_id: SESSION_ID, pace: 'ordered' },
+            { type: 'subscribe', subscription_id: 'ca-2', scope: 'turn', session_id: SESSION_ID, turn_id: TURN_ID, pace: 'ordered' }
+        ]);
+
+        subscriptions.forEach((frame) => socket.receive(state(frame.subscription_id, frame.scope)));
+
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // ONE recovery for ONE turn: the opening pass recognized the follow's seed and
+        // did not start a second read.
+        expect(reads).toEqual([{ sessionId: SESSION_ID, turnId: TURN_ID, entryAgent: ENTRY_AGENT }]);
+        expect(answers).toEqual(['canonical answer']);
+
+        // The fold is live: a post-seed append extends the seeded node.
+        socket.receive(
+            update('ca-2', 1, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [{ op: 'node:append', turnId: TURN_ID, sectionId: 'sec-seed', nodeId: 'seeded', delta: ' tail' }]
+            })
+        );
+
+        expect(answers).toEqual(['canonical answer', 'canonical answer tail']);
+        expect(handle.textOf(TURN_ID)).toBe('canonical answer tail');
+    });
+
+    it('ignores frames for a subscription it does not own', async () => {
         const turns: any[] = [];
-        const { socket } = connected({ onTurn: (turn) => turns.push(turn) });
+        const { socket } = await connected({ onTurn: (turn) => turns.push(turn) });
 
         socket.receive(update('someone-else', 1, { kind: 'turn.upsert', turn: { id: 'x', index: 0, status: 'done', updatedAt: 1 } }));
 
         expect(turns).toEqual([]);
     });
 
-    it('tolerates a frame it cannot parse instead of dropping the connection', () => {
-        const { socket, handle } = connected();
+    it('tolerates a frame it cannot parse instead of dropping the connection', async () => {
+        const { socket, handle } = await connected();
 
         socket.onmessage?.({ data: 'not json' });
         socket.onmessage?.({ data: JSON.stringify({ type: 'brand_new_frame' }) });
@@ -647,9 +835,498 @@ describe('loss recovery', () => {
     });
 });
 
+// A subscription baseline carrying the `turn_display` revision record the recovery
+// compares a seed read against (R4 evidence).
+const stateWithRevision = (
+    subscriptionId: string,
+    scope: string,
+    revision: number,
+    sequence = 0
+): unknown => ({
+    ...(state(subscriptionId, scope, sequence, `${subscriptionId}-${sequence}`) as Record<string, unknown>),
+    revisions: [{ resource: 'turn_display', id: TURN_ID, revision, epoch: 'epoch-1' }]
+});
+
+describe('canonical fold recovery (R4)', () => {
+    it('seeds a late join with the canonical prefix, then applies post-seed appends exactly once', async () => {
+        const answers: string[] = [];
+        const prefix = seedOf({
+            nodes: [{ id: 'seeded', sectionId: 'sec-seed', kind: 'text', text: 'Hello ', preview: false }],
+            text: 'Hello '
+        });
+        const { handle, socket } = await connected(
+            { onText: (text) => answers.push(text) },
+            [TURN_ID],
+            ENTRY_AGENT,
+            { seed: prefix }
+        );
+
+        // The turn scope registered AFTER 'Hello ' was published; the display seed is
+        // the only place that prefix exists, and it painted before any delta.
+        expect(answers).toEqual(['Hello ']);
+
+        socket.receive(
+            update('ca-2', 1, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [{ op: 'node:append', turnId: TURN_ID, sectionId: 'sec-seed', nodeId: 'seeded', delta: 'there' }]
+            })
+        );
+
+        // The append landed on the SEEDED node id: the answer continues the canonical
+        // prefix instead of starting a second copy.
+        expect(answers).toEqual(['Hello ', 'Hello there']);
+        expect(handle.textOf(TURN_ID)).toBe('Hello there');
+        expect(reads).toEqual([{ sessionId: SESSION_ID, turnId: TURN_ID, entryAgent: ENTRY_AGENT }]);
+    });
+
+    it('replaces a mid-stream fold on cursor loss without duplicating the prefix', async () => {
+        const answers: string[] = [];
+        let nextRead: HarnessTurnSeed | null = null;
+        const { handle, socket } = await connected(
+            { onText: (text) => answers.push(text), onResync: () => undefined },
+            [TURN_ID],
+            ENTRY_AGENT,
+            { read: async () => nextRead }
+        );
+
+        socket.receive(
+            update('ca-2', 1, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [
+                    { op: 'section:open', turnId: TURN_ID, section: { id: 'sec-1', rank: 'A', agent: ENTRY_AGENT } },
+                    { op: 'node:insert', turnId: TURN_ID, sectionId: 'sec-1', node: { id: 'node-1', kind: 'text', text: 'partial ' } }
+                ]
+            })
+        );
+
+        expect(answers).toEqual(['partial ']);
+
+        // The retained window is gone (cursor expired). The display is AHEAD of what
+        // this client holds: it replaces the fold wholesale instead of appending to
+        // the prefix already on screen.
+        nextRead = seedOf({
+            sections: [{ id: 'sec-1', answer: true }],
+            nodes: [{ id: 'node-1', sectionId: 'sec-1', kind: 'text', text: 'partial answer', preview: false }],
+            text: 'partial answer'
+        });
+        socket.receive({
+            type: 'resync_required',
+            subscription_id: 'ca-2',
+            reason: 'cursor_expired',
+            epoch: 'epoch-1',
+            cursor: 'ca-2-1',
+            resources: []
+        });
+
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(answers).toEqual(['partial ', 'partial answer']);
+        expect(handle.textOf(TURN_ID)).toBe('partial answer');
+
+        // The canonical node id is the append target, so the stream continues from
+        // the replacement rather than from a second prefix.
+        socket.receive(
+            update('ca-2', 2, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [{ op: 'node:append', turnId: TURN_ID, sectionId: 'sec-1', nodeId: 'node-1', delta: '!' }]
+            })
+        );
+
+        expect(answers).toEqual(['partial ', 'partial answer', 'partial answer!']);
+    });
+
+    it('quiesces ops during an in-flight seed and applies them in arrival order after it', async () => {
+        const answers: string[] = [];
+        let settleSeed: ((seed: HarnessTurnSeed | null) => void) | undefined;
+        const pending = new Promise<HarnessTurnSeed | null>((resolve) => {
+            settleSeed = resolve;
+        });
+        const { handle, socket } = await connected(
+            { onText: (text) => answers.push(text) },
+            [],
+            ENTRY_AGENT,
+            { read: () => pending }
+        );
+
+        handle.followTurn(TURN_ID);
+        socket.receive(state('ca-2', 'turn'));
+
+        // These frames arrive while the display read is outstanding: they are HELD,
+        // not dropped and not applied to an empty fold.
+        socket.receive(
+            update('ca-2', 1, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [{ op: 'node:append', turnId: TURN_ID, sectionId: 'sec-seed', nodeId: 'seeded', delta: 'one' }]
+            })
+        );
+        socket.receive(
+            update('ca-2', 2, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [{ op: 'node:append', turnId: TURN_ID, sectionId: 'sec-seed', nodeId: 'seeded', delta: ' two' }]
+            })
+        );
+
+        expect(answers).toEqual([]);
+        expect(handle.textOf(TURN_ID)).toBe('');
+
+        settleSeed?.(
+            seedOf({
+                nodes: [{ id: 'seeded', sectionId: 'sec-seed', kind: 'text', text: 'PREFIX ', preview: false }],
+                text: 'PREFIX '
+            })
+        );
+
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Seed first, then the buffered ops in the order they arrived: each snapshot
+        // is exact, and no chunk is dropped or printed twice.
+        expect(answers).toEqual(['PREFIX ', 'PREFIX one', 'PREFIX one two']);
+        expect(handle.textOf(TURN_ID)).toBe('PREFIX one two');
+    });
+
+    it('seeds only WHOLE bodies of answer sections, in display order', async () => {
+        const answers: string[] = [];
+        const reasonings: string[] = [];
+        const seed = seedOf({
+            sections: [
+                { id: 'sec-a', answer: true },
+                { id: 'sec-lane', answer: false },
+                { id: 'sec-b', answer: true }
+            ],
+            nodes: [
+                // A superseded answer: the display ships a bounded PREVIEW plus the
+                // exact recorded length. Concatenating it would persist 'OLD…'.
+                { id: 'old', sectionId: 'sec-a', kind: 'text', text: 'OLD…', preview: true, chars: 40 },
+                { id: 'think', sectionId: 'sec-a', kind: 'reasoning', text: 'thought ', preview: false },
+                { id: 'new', sectionId: 'sec-a', kind: 'text', text: 'New answer. ', preview: false },
+                // A parentless delegated lane's prose: classified OUT by section.
+                { id: 'lane', sectionId: 'sec-lane', kind: 'text', text: 'HELPER', preview: false },
+                { id: 'tail', sectionId: 'sec-b', kind: 'text', text: 'More.', preview: false }
+            ],
+            text: 'New answer. More.',
+            reasoning: 'thought '
+        });
+        const { handle, socket } = await connected(
+            { onText: (text) => answers.push(text), onReasoning: (text) => reasonings.push(text) },
+            [TURN_ID],
+            ENTRY_AGENT,
+            { seed }
+        );
+
+        expect(answers).toEqual(['New answer. More.']);
+        expect(reasonings).toEqual(['thought ']);
+        expect(handle.textOf(TURN_ID)).toBe('New answer. More.');
+
+        // A later append names the SECOND answer section; the fold order is the
+        // display order, so it appends at that node's position, not at the end of the
+        // lane's would-be text.
+        socket.receive(
+            update('ca-2', 1, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [{ op: 'node:append', turnId: TURN_ID, sectionId: 'sec-b', nodeId: 'tail', delta: ' And done.' }]
+            })
+        );
+
+        expect(answers).toEqual(['New answer. More.', 'New answer. More. And done.']);
+
+        // The seeded reasoning node is a real fold entry: an append extends it, and it
+        // stays out of the answer.
+        socket.receive(
+            update('ca-2', 2, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [{ op: 'node:append', turnId: TURN_ID, sectionId: 'sec-a', nodeId: 'think', delta: 'more' }]
+            })
+        );
+
+        expect(reasonings).toEqual(['thought ', 'thought more']);
+        expect(answers).toEqual(['New answer. More.', 'New answer. More. And done.']);
+    });
+
+    it('never blanks a recovered body with a stale insert or a plain text patch', async () => {
+        const answers: string[] = [];
+        const { handle, socket } = await connected(
+            { onText: (text) => answers.push(text) },
+            [TURN_ID],
+            ENTRY_AGENT,
+            {
+                seed: seedOf({
+                    nodes: [{ id: 'seeded', sectionId: 'sec-seed', kind: 'text', text: 'Hello ', preview: false }],
+                    text: 'Hello '
+                })
+            }
+        );
+
+        expect(answers).toEqual(['Hello ']);
+
+        // A replayed/stale `node:insert` carries the EMPTY opening text. An insert
+        // never shrinks a body it did not produce.
+        socket.receive(
+            update('ca-2', 1, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [{ op: 'node:insert', turnId: TURN_ID, sectionId: 'sec-seed', node: { id: 'seeded', kind: 'text', text: '' } }]
+            })
+        );
+
+        expect(handle.textOf(TURN_ID)).toBe('Hello ');
+        expect(answers).toEqual(['Hello ']);
+
+        // `node:set.text` on a prose node without a redaction marker is not a rewrite
+        // (content changes only through `node:append`): it must not blank the body.
+        socket.receive(
+            update('ca-2', 2, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [{ op: 'node:set', turnId: TURN_ID, nodeId: 'seeded', patch: { text: '' } }]
+            })
+        );
+
+        expect(handle.textOf(TURN_ID)).toBe('Hello ');
+        expect(answers).toEqual(['Hello ']);
+
+        // A supersession patch states a bounded PREVIEW. The live fold already holds
+        // the whole body the reader watched arrive, so it keeps it.
+        socket.receive(
+            update('ca-2', 3, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [
+                    {
+                        op: 'node:set',
+                        turnId: TURN_ID,
+                        nodeId: 'seeded',
+                        patch: { text: 'Hel…', chars: 6, redacted: true }
+                    }
+                ]
+            })
+        );
+
+        expect(handle.textOf(TURN_ID)).toBe('Hello ');
+        expect(answers).toEqual(['Hello ']);
+
+        // The kept body is still the append target: a later delta continues it rather
+        // than extending the preview.
+        socket.receive(
+            update('ca-2', 4, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [{ op: 'node:append', turnId: TURN_ID, sectionId: 'sec-seed', nodeId: 'seeded', delta: 'there' }]
+            })
+        );
+
+        expect(handle.textOf(TURN_ID)).toBe('Hello there');
+        expect(answers).toEqual(['Hello ', 'Hello there']);
+    });
+
+    it('never lets an empty or stale canonical read blank the recovered text', async () => {
+        const answers: string[] = [];
+        const readsSeen: string[] = [];
+        let nextRead: HarnessTurnSeed | null = null;
+        const { handle, socket } = await connected(
+            { onText: (text) => answers.push(text) },
+            [TURN_ID],
+            ENTRY_AGENT,
+            {
+                read: async () => {
+                    readsSeen.push('read');
+
+                    return nextRead;
+                }
+            }
+        );
+
+        // Build a live fold (the opening read answered "no document").
+        socket.receive(
+            update('ca-2', 1, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [
+                    { op: 'section:open', turnId: TURN_ID, section: { id: 'sec', rank: 'A', agent: ENTRY_AGENT } },
+                    { op: 'node:insert', turnId: TURN_ID, sectionId: 'sec', node: { id: 'n', kind: 'text', text: 'live ' } }
+                ]
+            })
+        );
+
+        expect(answers).toEqual(['live ']);
+
+        // An EMPTY display (the projector exists but the first body is not recorded
+        // yet) must not erase what the stream already delivered.
+        nextRead = seedOf({ sections: [], nodes: [], text: '', reasoning: '' });
+        handle.requestResync(TURN_ID);
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(handle.textOf(TURN_ID)).toBe('live ');
+        expect(answers).toEqual(['live ']);
+
+        // A read BELOW the subscription's `turn_display` baseline is stale evidence.
+        socket.receive(stateWithRevision('ca-2', 'turn', 9, 0));
+        nextRead = seedOf({ revision: 4, text: 'stale' });
+        handle.requestResync(TURN_ID);
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(handle.textOf(TURN_ID)).toBe('live ');
+        expect(answers).toEqual(['live ']);
+
+        // A `resync_required` frame's own resource record is a STRONGER baseline than
+        // the registration one: the client is stated to be behind revision 12, so an
+        // 11 read is stale even though the registration baseline was only 9.
+        nextRead = seedOf({ revision: 11, text: 'evidence-stale' });
+        socket.receive({
+            type: 'resync_required',
+            subscription_id: 'ca-2',
+            reason: 'frames_dropped',
+            epoch: 'epoch-1',
+            cursor: 'ca-2-1',
+            resources: [
+                {
+                    resource: 'turn_display',
+                    id: TURN_ID,
+                    revision: 12,
+                    epoch: 'epoch-1',
+                    link: '/v1/harness/sessions/sess-1/turns/turn-1/display'
+                }
+            ]
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(handle.textOf(TURN_ID)).toBe('live ');
+        expect(answers).toEqual(['live ']);
+
+        // A read at/above the baseline is the authority and installs.
+        nextRead = seedOf({
+            revision: 13,
+            nodes: [{ id: 'seed-1', sectionId: 'sec', kind: 'text', text: 'canonical', preview: false }],
+            text: 'canonical'
+        });
+        handle.requestResync(TURN_ID);
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(handle.textOf(TURN_ID)).toBe('canonical');
+        expect(answers).toEqual(['live ', 'canonical']);
+        expect(readsSeen).toEqual(['read', 'read', 'read', 'read', 'read']);
+    });
+
+    it('is silent after close, even when a seed read resolves later', async () => {
+        const answers: string[] = [];
+        let settleSeed: ((seed: HarnessTurnSeed | null) => void) | undefined;
+        const pending = new Promise<HarnessTurnSeed | null>((resolve) => {
+            settleSeed = resolve;
+        });
+        const { handle } = await connected(
+            { onText: (text) => answers.push(text) },
+            [],
+            ENTRY_AGENT,
+            { read: () => pending }
+        );
+
+        handle.followTurn(TURN_ID);
+        handle.close('page unload');
+        settleSeed?.(seedOf({ text: 'too late' }));
+
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(answers).toEqual([]);
+        expect(handle.textOf(TURN_ID)).toBe('');
+        expect(handle.status()).toBe('closed');
+    });
+
+    it('flushes buffered ops on a terminal row and ignores the seed that resolves afterwards', async () => {
+        const answers: string[] = [];
+        let settleSeed: ((seed: HarnessTurnSeed | null) => void) | undefined;
+        const pending = new Promise<HarnessTurnSeed | null>((resolve) => {
+            settleSeed = resolve;
+        });
+        const { handle, socket } = await connected(
+            { onText: (text) => answers.push(text) },
+            [],
+            ENTRY_AGENT,
+            { read: () => pending }
+        );
+
+        handle.followTurn(TURN_ID);
+        socket.receive(state('ca-2', 'turn'));
+        socket.receive(
+            update('ca-2', 1, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [
+                    { op: 'section:open', turnId: TURN_ID, section: { id: 'sec', rank: 'A', agent: ENTRY_AGENT } },
+                    { op: 'node:insert', turnId: TURN_ID, sectionId: 'sec', node: { id: 'n', kind: 'text', text: 'final' } }
+                ]
+            })
+        );
+
+        // The turn ends while the seed is outstanding: the buffered chunk is part of
+        // the settled answer, so it is flushed BEFORE the caller sees the terminal row.
+        socket.receive(
+            update('ca-1', 1, {
+                kind: 'turn.upsert',
+                turn: { id: TURN_ID, index: 1, status: 'done', updatedAt: 2 }
+            })
+        );
+
+        expect(answers).toEqual(['final']);
+        const settledAt = answers.length;
+
+        settleSeed?.(seedOf({ text: 'LATE SEED' }));
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // The read is a LATE read: the turn already settled, so it may not repaint.
+        expect(answers).toHaveLength(settledAt);
+        expect(handle.textOf(TURN_ID)).toBe('final');
+    });
+
+    it('keys an op by its OWN turn id, and drops an op that names no turn at all', async () => {
+        const answers: Array<{ text: string; turnId: string }> = [];
+        const { handle, socket } = await connected({ onText: (text, turnId) => answers.push({ text, turnId }) });
+
+        // A frame on the followed turn, carrying an op addressed to ANOTHER turn: the
+        // op belongs to that other fold, never to the focused one.
+        socket.receive(
+            update('ca-2', 1, {
+                kind: 'display.ops',
+                turn_id: TURN_ID,
+                ops: [{ op: 'node:append', turnId: 'turn-2', nodeId: 'x', delta: 'sibling' }]
+            })
+        );
+
+        expect(answers).toEqual([{ text: 'sibling', turnId: 'turn-2' }]);
+        expect(handle.textOf(TURN_ID)).toBe('');
+        expect(handle.textOf('turn-2')).toBe('sibling');
+
+        // No `turn_id` on the frame and no `turnId` on the op: not attributable, so it
+        // is dropped instead of being routed into the focused turn.
+        socket.receive(
+            update('ca-1', 1, {
+                kind: 'display.ops',
+                ops: [{ op: 'node:append', nodeId: 'y', delta: 'ghost' }]
+            })
+        );
+
+        expect(answers).toEqual([{ text: 'sibling', turnId: 'turn-2' }]);
+        expect(handle.textOf(TURN_ID)).toBe('');
+        expect(handle.textOf('turn-2')).toBe('sibling');
+    });
+});
+
 describe('liveness and teardown', () => {
-    it('gives up on a silent peer at the contract heartbeat budget, with the contract code', () => {
-        const { socket } = connected();
+    it('gives up on a silent peer at the contract heartbeat budget, with the contract code', async () => {
+        const { socket } = await connected();
 
         expect(timersFor('heartbeat')).toHaveLength(1);
         expect(timersFor('heartbeat')[0].ms).toBe(15_000 * 3);
@@ -659,8 +1336,8 @@ describe('liveness and teardown', () => {
         expect(socket.closedWith).toEqual({ code: 4408, reason: 'heartbeat timeout' });
     });
 
-    it('moves the heartbeat deadline on every inbound frame', () => {
-        const { socket } = connected();
+    it('moves the heartbeat deadline on every inbound frame', async () => {
+        const { socket } = await connected();
         const armed = timersFor('heartbeat')[0];
 
         socket.receive({ type: 'heartbeat', at: 2 });
@@ -671,7 +1348,7 @@ describe('liveness and teardown', () => {
         expect(rearmed[0]).not.toBe(armed);
     });
 
-    it('re-adopts the heartbeat numbers the welcome frame carries', () => {
+    it('re-adopts the heartbeat numbers the welcome frame carries', async () => {
         const handle = createHarnessStream({
             sessionId: SESSION_ID,
             entryAgentId: ENTRY_AGENT,
@@ -700,8 +1377,8 @@ describe('liveness and teardown', () => {
         expect(timers.map((timer) => timer.ms)).toEqual([2000]);
     });
 
-    it('reconnects with capped exponential backoff and jitter, and re-reads a followed turn', () => {
-        const { handle, socket } = connected();
+    it('reconnects with capped exponential backoff and jitter, and re-reads a followed turn', async () => {
+        const { handle, socket } = await connected();
 
         socket.shut();
         expect(handle.status()).toBe('reconnecting');
@@ -718,14 +1395,15 @@ describe('liveness and teardown', () => {
         const next = last();
 
         next.open();
-        // A reconnect re-reads the followed turn: the run kept going while the
-        // socket was down, so the local fold is stale by construction.
+        // A reconnect RESUMES by cursor (`hello` first): the server replays the
+        // retained window, so this client does not overwrite a correct fold with a
+        // REST read. Only a `resync_required` frame escalates to a seed.
         expect(next.sent.map((frame) => frame.type)).toEqual(['hello', 'subscribe', 'subscribe']);
-        expect(reads).toEqual([{ sessionId: SESSION_ID, turnId: TURN_ID }]);
+        expect(reads).toEqual([{ sessionId: SESSION_ID, turnId: TURN_ID, entryAgent: ENTRY_AGENT }]);
     });
 
-    it('says goodbye and stops, without reconnecting', () => {
-        const { handle, socket } = connected();
+    it('says goodbye and stops, without reconnecting', async () => {
+        const { handle, socket } = await connected();
 
         handle.close('page unload');
 
@@ -743,7 +1421,31 @@ describe('liveness and teardown', () => {
         expect(timers).toEqual([]);
     });
 
-    it('degrades to closed when the host has no WebSocket at all', () => {
+    it('is final: a follow, resync or connect after close cannot reopen or redial (B2)', async () => {
+        const { handle, socket } = await connected({}, [], ENTRY_AGENT);
+
+        handle.close('turn complete');
+
+        const framesAtClose = socket.sent.length;
+
+        // Every path a late continuation can take: the provider's post-receipt
+        // `followTurn`, an explicit resync, and a raw reconnect.
+        handle.connect();
+        handle.followTurn(TURN_ID);
+        handle.requestResync(TURN_ID);
+
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // No new socket, no subscribe/hello frame, no canonical seed read: the
+        // closed observation is inert.
+        expect(sockets).toHaveLength(1);
+        expect(socket.sent).toHaveLength(framesAtClose);
+        expect(reads).toEqual([]);
+        expect(handle.status()).toBe('closed');
+    });
+
+    it('degrades to closed when the host has no WebSocket at all', async () => {
         const saved = (globalThis as { WebSocket?: unknown }).WebSocket;
 
         delete (globalThis as { WebSocket?: unknown }).WebSocket;

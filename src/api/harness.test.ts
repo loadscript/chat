@@ -31,7 +31,9 @@ import {
     readHarnessSystemPrompt,
     readHarnessTranscript,
     readHarnessTranscriptEntries,
+    readHarnessTurnSeed,
     readHarnessTurnText,
+    seedOfTurnDisplay,
     selectConversationThread,
     setHarnessConversationModel,
     statusFromSession,
@@ -393,6 +395,183 @@ describe('projections (wire -> view model)', () => {
         };
 
         expect(textOfTurnDisplay(display as never, 'instruct')).toBe('the entry answer');
+    });
+
+    it('projects the COMPLETE fold a late stream join seeds from, keeping only whole bodies', () => {
+        // R4: the stream replaces its whole fold (sections + ordered nodes + the two
+        // accumulators) from this projection, so the shape is pinned exactly — a
+        // text-only read cannot serve that recovery.
+        const display = {
+            turnId: 'turn-7',
+            revision: 12,
+            epoch: 'epoch-4',
+            sections: [
+                {
+                    id: 'sec-entry',
+                    rank: 'A',
+                    agent: 'instruct',
+                    agentLabel: 'Instruct',
+                    state: 'done',
+                    nodes: [
+                        // A superseded thinking window: PREVIEW only, exact length stated.
+                        { id: 'r-old', kind: 'reasoning', text: 'thinking…', redacted: true, chars: 90 },
+                        { id: 'r-new', kind: 'reasoning', text: 'new thought ' },
+                        // A superseded answer: preview only. Concatenating it would
+                        // persist a truncated fragment.
+                        { id: 't-old', kind: 'text', text: 'OLD…', redacted: true, chars: 400 },
+                        { id: 'notice-1', kind: 'notice', tone: 'retry', text: 'retrying' },
+                        { id: 't-new', kind: 'text', text: 'New answer. ' }
+                    ]
+                },
+                {
+                    // Root-shaped, but NOT the entry agent: a delegated lane recorded
+                    // without lineage. Its prose belongs to its own pane.
+                    id: 'sec-lane',
+                    rank: 'B',
+                    agent: 'helper',
+                    agentLabel: 'Helper',
+                    state: 'done',
+                    nodes: [{ id: 't-lane', kind: 'text', text: 'HELPER ' }]
+                },
+                {
+                    // Nested entry flow: not the answer either.
+                    id: 'sec-child',
+                    rank: 'A',
+                    parentSectionId: 'sec-entry',
+                    agent: 'instruct',
+                    agentLabel: 'Instruct',
+                    state: 'done',
+                    nodes: [{ id: 't-child', kind: 'text', text: 'CHILD ' }]
+                },
+                {
+                    // A SECOND answer flow: its body follows the first in display order.
+                    id: 'sec-two',
+                    rank: 'A',
+                    agent: 'instruct',
+                    agentLabel: 'Instruct',
+                    state: 'done',
+                    nodes: [{ id: 't-two', kind: 'text', text: 'More.' }]
+                }
+            ]
+        };
+
+        expect(seedOfTurnDisplay(display as never, 'instruct')).toEqual({
+            turnId: 'turn-7',
+            revision: 12,
+            epoch: 'epoch-4',
+            sections: [
+                { id: 'sec-entry', answer: true },
+                { id: 'sec-lane', answer: false },
+                { id: 'sec-child', answer: false },
+                { id: 'sec-two', answer: true }
+            ],
+            nodes: [
+                { id: 'r-old', sectionId: 'sec-entry', kind: 'reasoning', text: 'thinking…', preview: true, chars: 90 },
+                { id: 'r-new', sectionId: 'sec-entry', kind: 'reasoning', text: 'new thought ', preview: false },
+                { id: 't-old', sectionId: 'sec-entry', kind: 'text', text: 'OLD…', preview: true, chars: 400 },
+                { id: 'notice-1', sectionId: 'sec-entry', kind: 'notice', text: 'retrying', preview: false },
+                { id: 't-new', sectionId: 'sec-entry', kind: 'text', text: 'New answer. ', preview: false },
+                { id: 't-lane', sectionId: 'sec-lane', kind: 'text', text: 'HELPER ', preview: false },
+                { id: 't-child', sectionId: 'sec-child', kind: 'text', text: 'CHILD ', preview: false },
+                { id: 't-two', sectionId: 'sec-two', kind: 'text', text: 'More.', preview: false }
+            ],
+            // Whole bodies only: the previews contribute neither to the answer nor to
+            // the reasoning accumulator.
+            text: 'New answer. More.',
+            reasoning: 'new thought '
+        });
+    });
+
+    it('skips a redacted preview when reading the answer text, so it can never be persisted', () => {
+        const display = {
+            turnId: 'turn-preview',
+            revision: 2,
+            sections: [
+                {
+                    id: 's-entry',
+                    rank: 'A',
+                    agent: 'instruct',
+                    agentLabel: 'Instruct',
+                    state: 'done',
+                    nodes: [
+                        { id: 'old', kind: 'text', text: 'first answer…', redacted: true, chars: 300 },
+                        { id: 'new', kind: 'text', text: 'final answer' }
+                    ]
+                }
+            ]
+        };
+
+        expect(textOfTurnDisplay(display as never, 'instruct')).toBe('final answer');
+    });
+
+    it('reads the seed from display first, and resolves the entry only when the caller did not', async () => {
+        const display = {
+            turnId: 'turn-seed',
+            revision: 3,
+            sections: [
+                {
+                    id: 's-entry',
+                    rank: 'A',
+                    agent: 'instruct',
+                    agentLabel: 'Instruct',
+                    state: 'done',
+                    nodes: [{ id: 'n-1', kind: 'text', text: 'seeded answer' }]
+                }
+            ]
+        };
+
+        installFetch([
+            {
+                match: (url) => url === `${ROOT}/sessions/sess-seed/turns/turn-seed/display`,
+                reply: () => jsonResponse(200, { display })
+            },
+            {
+                match: (url) => url === `${ROOT}/sessions/sess-seed/definition`,
+                reply: () =>
+                    jsonResponse(200, {
+                        definition: {
+                            session_id: 'sess-seed',
+                            name: 'chat',
+                            title: 'Chat',
+                            description: 'Plain one-on-one chat.',
+                            requires_endpoint: true,
+                            entry: 'instruct',
+                            ranks: { instruct: 'A' },
+                            agents: ['instruct'],
+                            tools: [],
+                            builtin: true,
+                            definition_revision: 0,
+                            revision: 0,
+                            frozen_at: 1_780_000_000_000,
+                            source_revision: 0,
+                            current_revision: 0,
+                            current: true
+                        }
+                    })
+            }
+        ]);
+
+        // The stream already resolved the entry, so the recovery costs ONE request.
+        const withEntry = await readHarnessTurnSeed('sess-seed', 'turn-seed', 'instruct');
+
+        expect(withEntry.text).toBe('seeded answer');
+        expect(withEntry.revision).toBe(3);
+        expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
+            `GET ${ROOT}/sessions/sess-seed/turns/turn-seed/display`
+        ]);
+
+        calls.length = 0;
+
+        // A caller that has not: display first (the streamed resource), definition
+        // second (the key that interprets it) — the same order `readHarnessTurnText`
+        // pins.
+        const resolved = await readHarnessTurnSeed('sess-seed', 'turn-seed');
+
+        expect(resolved.text).toBe('seeded answer');
+        expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
+            `GET ${ROOT}/sessions/sess-seed/turns/turn-seed/display`,
+            `GET ${ROOT}/sessions/sess-seed/definition`
+        ]);
     });
 
     it('selects the thread that holds the conversation, deterministically', () => {
@@ -1056,12 +1235,12 @@ describe('the conversation reads and writes', () => {
     });
 
     it('persists ONLY the entry agent\'s prose: a parentless foreign lane never reaches the turn record', async () => {
-        // R86: `readHarnessTurnText` is the PERSISTED-TEXT path — the stream's resync
-        // target (`recoverTurn`) and the terminal settle of a receipt that is already
-        // over (`services/provider.ts`), whose result is what the send flow writes into
-        // the answer. It shares the fold with `textOfTurnDisplay`, so reviewer case B
-        // used to be stored, not merely shown: the resync replaced the answer with
-        // 'ROOT ANSWER. HELPER PROSE. '.
+        // R86: `readHarnessTurnText` is the PERSISTED-TEXT path — the terminal settle
+        // of a receipt that is already over (`services/provider.ts`), whose result is
+        // what the send flow writes into the answer — and R4 keeps it sharing the ONE
+        // fold projection (`seedOfTurnDisplay`) with the stream's canonical seed, so
+        // reviewer case B used to be stored, not merely shown: the read replaced the
+        // answer with 'ROOT ANSWER. HELPER PROSE. '.
         const display = {
             turnId: 'turn-9',
             revision: 1,

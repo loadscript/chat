@@ -40,13 +40,11 @@ import {
     CHAT_SESSION_RENAME_COMMAND,
     CHAT_SESSION_SELECT_COMMAND,
     CHAT_SESSIONS_STATE,
-    CHAT_STATUS_STATE,
     type ChatPreloadClearInput,
     type ChatPreloadFeed,
     type ChatPreloadSetInput,
     type ChatPreloadState,
-    type ChatSession,
-    type ChatStatus
+    type ChatSession
 } from '../contract';
 import { PRELOAD_APPLYING_MESSAGE } from '../preload';
 import { useDashboardService, useDashboardState, useDashboardValue } from '../state-hooks';
@@ -88,7 +86,6 @@ export function ChatSidebar() {
     const sessions = useDashboardValue<readonly ChatSession[]>(CHAT_SESSIONS_STATE);
     const activeSessionId = useDashboardValue<string | null>(CHAT_ACTIVE_SESSION_STATE);
     const drawerOpen = useDashboardValue<boolean>(CHAT_DRAWER_OPEN_STATE);
-    const status = useDashboardValue<ChatStatus>(CHAT_STATUS_STATE);
     // T3: the hidden preload feed is a SERVICE whose value is state-shaped, so it
     // is subscribed exactly like a cell (NoticeStrip's pattern). The feed is the one
     // truth shared with the System block's PreloadControl: arming there opens this
@@ -99,10 +96,10 @@ export function ChatSidebar() {
     // ——— derived ——————————————————————————————————————————————————————————
     const viewport = useViewport();
     const mobile = viewport === 'mobile';
-    // Deletion owns its own guard so a second delete cannot race the active one,
-    // but provider waiting/streaming must NOT grey the rail
-    // (oracle 4305-4308: only `deleting()` disables the "x").
-    const busy = status === 'saving';
+    // R3: the rail is NEVER greyed by the ACTIVE conversation's status. A save or
+    // a run in A must not block opening/using B; the sessions/transcript/preload
+    // commands guard the operations that are genuinely unsafe for their own
+    // conversation. (Deleting a running record is refused by `chat.session.delete`.)
     // A non-null armed target means the sidebar is a SOURCE PICKER for that
     // conversation: row clicks dispatch `chat.preload.set` instead of navigation.
     const armedTargetId = preload.armedTargetId;
@@ -147,7 +144,7 @@ export function ChatSidebar() {
         // The armed TARGET is not a valid source. Native disabling is the primary
         // guard; `selectSession` below repeats the check so a programmatic click
         // (or a stale harness surface) can never dispatch a self binding.
-        disabled: busy || mutating || (picking && session.conversationId === armedTargetId),
+        disabled: mutating || (picking && session.conversationId === armedTargetId),
         preloaded: session.conversationId === preloadedSourceId
     }));
 
@@ -348,9 +345,13 @@ export function ChatSidebar() {
                                     ? 'The open conversation cannot be its own preload source'
                                     : `Use ${entry.title} as the preload source`;
                             }
-                            return entry.preloaded
-                                ? `Open ${entry.title} (preloaded)`
-                                : `Open ${entry.title}`;
+                            // R2 low: the preloaded state is already announced by
+                            // SessionsBoard's visually hidden badge, pointed at with
+                            // `aria-describedby`. Repeating it in the accessible NAME
+                            // ("Open X (preloaded), Preloaded") made a screen reader
+                            // say it twice, so the label stays the plain action and
+                            // the description carries the status.
+                            return `Open ${entry.title}`;
                         }}
                         headingAction={
                             <button

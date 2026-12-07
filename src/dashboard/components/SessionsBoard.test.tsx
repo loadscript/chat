@@ -52,10 +52,17 @@ describe('the board chrome', () => {
         mountBoard();
         expect(screen.getByText('Conversations')).not.toBeNull();
         expect(screen.getByTestId('board-list').querySelectorAll('.rail__entry')).toHaveLength(2);
-        expect(screen.getByTestId('row-one').querySelector('.rail__title')?.textContent).toBe('First row');
+        // R2: the title lives on a dedicated line so a preloaded glyph can share it
+        // without becoming a second text row; the meta line stays its own sibling.
+        const first = screen.getByTestId('row-one');
+        const titleRow = first.querySelector('.rail__title-row') as HTMLElement;
+        expect(titleRow.querySelector('.rail__title')?.textContent).toBe('First row');
+        expect(titleRow.querySelector('.rail__meta')).toBeNull();
         expect(screen.getByTestId('row-two').querySelector('.rail__meta')?.textContent).toBe(
             '1 messages · pending'
         );
+        // No preloaded entry here, so no viewport markup for the marker at all.
+        expect(first.querySelector('.rail__badge')).toBeNull();
         // The count is the registry size, and it follows the store.
         const counted = screen.getByText('Conversations').parentElement?.textContent;
         expect(counted).toBe('Conversations2');
@@ -136,6 +143,44 @@ describe('the sibling-control structure', () => {
         expect((row.querySelector('.rail__item') as HTMLButtonElement).disabled).toBe(true);
         expect((screen.getByTestId('row-delete-busy') as HTMLButtonElement).disabled).toBe(true);
         expect((screen.getByTestId('row-rename-busy') as HTMLButtonElement).disabled).toBe(true);
+    });
+});
+
+describe('the icon-only preloaded marker (R2)', () => {
+    it('shares the title line and describes the select control from hidden text', () => {
+        mountBoard({
+            entries: [
+                {
+                    id: 'one',
+                    title: 'First row',
+                    meta: '2 messages · complete',
+                    preloaded: true
+                }
+            ]
+        });
+        const row = screen.getByTestId('row-one');
+        const select = row.querySelector('.rail__item') as HTMLElement;
+        const badge = screen.getByTestId('session-preload-badge-one');
+        const titleRow = row.querySelector('.rail__title-row') as HTMLElement;
+
+        // One line: title + book glyph; the meta line is a separate sibling.
+        expect(titleRow.querySelector('.rail__title')?.textContent).toBe('First row');
+        expect(titleRow.contains(badge)).toBe(true);
+        expect(titleRow.querySelector('.rail__meta')).toBeNull();
+        expect(badge.tagName).toBe('SPAN');
+        expect(badge.textContent).toBe('Preloaded');
+        expect(badge.querySelector('svg[data-icon="book"]')).not.toBeNull();
+        expect(badge.getAttribute('title')).toBe('Preloaded');
+
+        // The marker itself is inert; the description carries the state for a host
+        // whose selectLabel does not repeat "(preloaded)".
+        const note = badge.querySelector('.rail__badge-text') as HTMLElement;
+        expect(note.textContent).toBe('Preloaded');
+        expect(select.getAttribute('aria-describedby')).toBe(note.id);
+        expect(document.getElementById(note.id)?.textContent).toBe('Preloaded');
+        expect(badge.querySelector('button')).toBeNull();
+        expect(select.querySelector('button')).toBeNull();
+        expect(row.querySelectorAll('button')).toHaveLength(3);
     });
 });
 

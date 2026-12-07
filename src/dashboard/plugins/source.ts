@@ -39,7 +39,6 @@ import { listHarnessThreads, selectConversationThread } from '../../api/harness'
 import { regenerateHarnessMessage } from '../../api/regenerate';
 import { agentPrefixMessages } from '../../agents';
 import {
-    CHAT_ACTIVITY_SERVICE,
     CHAT_CELLS_SERVICE,
     CHAT_CONVERSATIONS_SERVICE,
     CHAT_EPOCH_SERVICE,
@@ -48,9 +47,9 @@ import {
     CHAT_MESSAGE_REGENERATE_COMMAND,
     CHAT_MESSAGE_SEND_COMMAND,
     CHAT_PROVIDER_SERVICE,
+    CHAT_RUNTIME_SERVICE,
     CHAT_SESSION_CREATED_EVENT,
     CHAT_SESSION_SELECTED_EVENT,
-    CHAT_STATUS_STATE,
     CHAT_STREAM_CANCELLED_EVENT,
     CHAT_STREAMING_TURN_SENTINEL,
     CHAT_STREAM_COMPLETED_EVENT,
@@ -59,8 +58,8 @@ import {
     CHAT_TRANSCRIPT_UPDATED_EVENT,
     CHAT_VOICE_STOP_COMMAND,
     PLUGIN_IDS,
-    type ChatActivity,
     type ChatCells,
+    type ChatDraftAttachment,
     type ChatEpoch,
     type ChatGuard,
     type ChatMode,
@@ -74,6 +73,7 @@ import {
     type StreamStartedEvent,
     type TranscriptUpdatedEvent
 } from '../contract';
+import type { ChatRun, ChatRuntime, ChatRuntimeKey } from '../runtime';
 import {
     createConversationStore,
     type ConversationStore,
@@ -208,20 +208,13 @@ export const sameConversationMessages = (
     return true;
 };
 
-/** One in-flight stream, plus everything the cancel/rollback paths need. */
-type InflightSend = {
-    requestId: string;
-    /** The surface the send started on (null = the new-chat surface). */
-    sessionId: string | null;
-    model: string;
-    controller: AbortController | null;
-    /** Set by `chat.message.cancel` so the settle takes the cancel branch. */
-    cancelled: boolean;
-};
-
-/** The in-flight conversation the R14 poller follows (the oracle's `pendingConversationId`). */
+/** One in-flight conversation the R14 poller follows (the oracle's `pendingConversationId`). */
 type WatchTarget = {
     sessionId: string;
+    // B6: the namespace whose store/run this watch follows. A same-string id can
+    // be live in both namespaces, and the poller must never be gated (or its row
+    // merged) by the other transport's conversation.
+    mode: ChatMode;
     store: ConversationStore;
     guard: ChatGuard;
     timer: ReturnType<typeof setInterval>;
@@ -232,15 +225,16 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
 
     return {
         id: PLUGIN_IDS.chatSource,
-        // The core plugin owns the cells and the epoch guard, and this setup reads
-        // BOTH during setup (it subscribes to the cells and publishes facades over
-        // them), so the edge is mandatory: `requires` is what makes a setup-time
-        // service read defined rather than a lucky coincidence.
+        // The core plugin owns the cells, the keyed runtime and the epoch guard,
+        // and this setup reads ALL THREE during setup (it subscribes to the cells,
+        // publishes facades over them and keys every run through the runtime), so
+        // the edge is mandatory: `requires` is what makes a setup-time service read
+        // defined rather than a lucky coincidence.
         requires: [PLUGIN_IDS.chatCore],
         setup(api) {
             const cells = api.getService<ChatCells>(CHAT_CELLS_SERVICE);
             const epoch = api.getService<ChatEpoch>(CHAT_EPOCH_SERVICE);
-            const activity = api.getService<ChatActivity>(CHAT_ACTIVITY_SERVICE);
+            const runtime = api.getService<ChatRuntime>(CHAT_RUNTIME_SERVICE);
             // Teardown flag: every async settle checks it before touching a cell,
             // because a write to a DETACHED cell throws 'disposed'
             // (packages/rightless/dashboards/src/extensions/state.ts:42-46).
@@ -308,8 +302,87 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                 mode === 'offline' ? offlineClient(providerBase) : onlineClient;
 
             // â€”â€”â€” the send snapshot (the oracle's `activeSend`) â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”
-            let inflight: InflightSend | null = null;
+            // ——— the send/regenerate run bookkeeping (R3) ————————————————————————
+            // ONE run per conversation key, tracked in the keyed runtime; this
+            // counter only mints request ids. The old singleton `inflight` is gone:
+            // it was the root of "the user cannot do anything in another chat while
+            // one runs".
             let requestSequence = 0;
+
+            /**
+             * Surface one failure for a CONVERSATION key (never the global banner of
+             * whatever chat happens to be active). The runtime stores it in that
+             * conversation's entry, the core projects it only while the key is
+             * active, and the notice mirror ignores the event when the key moved —
+             * so a background settlement can never paint the operator's chat.
+             */
+            const reportKeyedFailure = (key: ChatRuntimeKey, message: string): void => {
+                if (!alive) return;
+                runtime.setError(key, message);
+                // Emit the RESOLVED key: a first send migrates `new:<n>` onto the
+                // created `session:<id>`, and observers must compare the same key the
+                // runtime now holds.
+                api.emit(CHAT_ERROR_EVENT, {
+                    message,
+                    key: runtime.snapshot(key).key
+                } satisfies NoticeEvent);
+            };
+
+            /** True while the run's key is still the one in front of the operator. */
+            const runSurfaceActive = (run: ChatRun): boolean => runtime.isActive(run.key);
+
+            /**
+             * Release a run exactly once. The live overlays are cleared on the run's
+             * OWN entry; the collapse sentinel is a single surface-global flag, so
+             * it is only cleared when this run's key is active or no other run is
+             * alive (a background A settling must not unfold the live row of a
+             * running B).
+             */
+            const releaseRun = (
+                run: ChatRun,
+                terminal: Exclude<ChatRun['terminal'], 'active'>
+            ): void => {
+                const owned = runtime.finishRun(run, terminal);
+                if (!owned) return;
+                if (!alive) return;
+                if (!runSurfaceActive(run) && runtime.runCount() > 0) return;
+                cells.collapsedTurns.set((previous) =>
+                    previous.includes(CHAT_STREAMING_TURN_SENTINEL)
+                        ? Object.freeze(
+                              previous.filter((index) => index !== CHAT_STREAMING_TURN_SENTINEL)
+                          )
+                        : previous
+                );
+                syncWatch();
+            };
+
+            /**
+             * Put a failed/cancelled turn's composer snapshot back on ITS OWN key.
+             * Unlike the pre-R3 flow this works after the operator switched away:
+             * the draft and the attachment records wait in the conversation's entry
+             * and reappear when it is selected again. A newer draft/attachment in
+             * that conversation is newer truth and wins; the snapshot's object URLs
+             * are then released so they cannot leak.
+             */
+            const restoreComposerSnapshot = (
+                key: ChatRuntimeKey,
+                text: string,
+                attachments: readonly ChatDraftAttachment[]
+            ): void => {
+                if (!alive) {
+                    releaseDraftAttachmentPreviews(attachments);
+                    return;
+                }
+                const current = runtime.snapshot(key);
+                if (current.draft.length > 0 || current.attachments.length > 0) {
+                    releaseDraftAttachmentPreviews(attachments);
+                    return;
+                }
+                runtime.patch(key, {
+                    draft: text,
+                    attachments: Object.freeze([...attachments])
+                });
+            };
 
             // â€”â€”â€” the R14 poller â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”
             // Scoped to the ONE id this browser has a live request for, exactly the
@@ -321,6 +394,11 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
             // there is no server to follow, and the local store is written settled
             // (:2844).
             let watch: WatchTarget | null = null;
+            // Locally abandoned, still-'pending' records we deliberately kept (a
+            // failed/cancelled first turn the operator had opened). They must not
+            // be polled forever by the local transport: nothing is going to settle
+            // them unless the user sends again.
+            const abandonedPending = new Set<string>();
 
             const stopWatch = (): void => {
                 if (watch === null) return;
@@ -345,10 +423,13 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                     // Still in flight: the surface belongs to the send flow, only
                     // the sidebar row follows the server here.
                     if (isConversationPending(record.status)) return;
-                    // An ONGOING send on this very conversation owns the surface:
+                    // An ONGOING run on this very conversation owns the surface:
                     // its completion applies the canonical record, so adopting a
                     // pre-turn snapshot now would yank the in-flight bubbles away.
-                    if (inflight !== null) return;
+                    // A background run in ANOTHER conversation does not gate this,
+                    // and (B6) neither does a same-string run in the other
+                    // namespace: the watch carries the namespace it follows.
+                    if (runtime.runForSession(target.sessionId, target.mode) !== null) return;
                     if (cells.activeSessionId.get() !== target.sessionId) {
                         // Settled while the operator was looking at another chat:
                         // the row is updated, the watch is done.
@@ -388,11 +469,18 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
              * the same id keeps the running cadence; a different id restarts it with
              * the store of the namespace that owns it.
              */
-            const armWatch = (sessionId: string, store: ConversationStore): void => {
-                if (watch !== null && watch.sessionId === sessionId) return;
+            const armWatch = (
+                sessionId: string,
+                mode: ChatMode,
+                store: ConversationStore
+            ): void => {
+                // Same id IN THE SAME NAMESPACE keeps the running cadence; a mode
+                // change must restart the watch against the new namespace's store.
+                if (watch !== null && watch.sessionId === sessionId && watch.mode === mode) return;
                 stopWatch();
                 watch = {
                     sessionId,
+                    mode,
                     store,
                     guard: epoch.capture(),
                     timer: setInterval(() => void pollOnce(), config.pollIntervalMs)
@@ -417,8 +505,18 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
              * having to call into this one.
              */
             const syncWatch = (): void => {
-                if (inflight !== null) return;
                 const sessionId = cells.activeSessionId.get();
+                // A run on the OPEN conversation owns its surface; the poller must
+                // not race it. A run in a background conversation is irrelevant,
+                // and so is (B6) a same-string run in the other namespace: only the
+                // current namespace's conversation is on screen.
+                if (
+                    sessionId !== null &&
+                    runtime.runForSession(sessionId, runtime.namespace()) !== null
+                ) {
+                    stopWatch();
+                    return;
+                }
                 const row =
                     sessionId === null
                         ? undefined
@@ -436,13 +534,15 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                     cells.mode.get() === 'online' ||
                     sessionId === null ||
                     row === undefined ||
-                    !isConversationPending(row.status)
+                    !isConversationPending(row.status) ||
+                    abandonedPending.has(sessionId)
                 ) {
                     stopWatch();
                     return;
                 }
                 armWatch(
                     sessionId,
+                    cells.mode.get(),
                     namespaceStore(config, cells.mode.get(), cells.providerBase.get())
                 );
             };
@@ -461,6 +561,7 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
              * the example turns.
              */
             const buildHistory = (
+                key: ChatRuntimeKey,
                 text: string,
                 attachments: readonly ChatAttachment[] = []
             ): {
@@ -481,7 +582,12 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                         ? transcript.filter((message) => message.role !== 'system')
                         : [...transcript];
                 const leadsWithSystem = transcript[0]?.role === 'system';
-                const prompt = agent || leadsWithSystem ? '' : cells.systemDraft.get().trim();
+                // R3: the prompt draft belongs to THIS conversation key. Reading the
+                // projected cell would be equivalent while the send started on the
+                // active surface, but the key is the honest source and keeps a
+                // background retry independent of what is on screen.
+                const prompt =
+                    agent || leadsWithSystem ? '' : runtime.snapshot(key).systemDraft.trim();
                 const systemPrefix: ChatMessage[] =
                     agentBlock.length > 0
                         ? agentBlock
@@ -506,58 +612,102 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
             };
 
             /**
-             * Release the shared in-flight buffers, but ONLY while this request
-             * still owns them: a superseded completion must never clear a newer
-             * send's buffers (:2600-2604, :4089-4095).
+             * PRESERVE the up-front pending record a failed or stopped FIRST turn
+             * created. B1 changes the pre-R3 "a generation that saved nothing
+             * leaves nothing" cleanup: deleting the record also deletes the ONLY
+             * selectable destination for the restored draft when the create was a
+             * first turn. In that case the origin key is a `session:<id>` surface
+             * with no sidebar row, so a later New chat mints a blank surface and
+             * the operator's text becomes unreachable.
+             *
+             * Keeping the empty record is deliberately conservative:
+             *   - the row remains selectable for a retry (the draft/attachments are
+             *     keyed to it and the next send appends to the same record);
+             *   - `abandonedPending` keeps the offline poller from spinning on a
+             *     'pending' row that no run will settle;
+             *   - the operator can delete the empty conversation explicitly.
+             *
+             * Returns true exactly when a record was kept, so the caller can open
+             * it only while the origin surface still owns the latest navigation.
              */
-            const releaseBuffers = (requestId: string): void => {
-                if (inflight === null || inflight.requestId !== requestId) return;
-                inflight = null;
-                cells.pending.set(null);
-                cells.streaming.set('');
-                // The in-place regeneration row unmounts with the buffer, and the
-                // target index is only meaningful while that row is live: a later
-                // turn must never be painted with the live row after a settle.
-                cells.regeneratingIndex.set(null);
-                // The live row unmounts with those two clears, and no stream is
-                // running any more: its collapse sentinel goes with it. A normal
-                // completion has already folded the settled turn it produced; this
-                // covers stop, failure and any superseding settle.
-                cells.collapsedTurns.set((previous) =>
-                    previous.includes(CHAT_STREAMING_TURN_SENTINEL)
-                        ? Object.freeze(
-                              previous.filter((index) => index !== CHAT_STREAMING_TURN_SENTINEL)
-                          )
-                        : previous
-                );
-                activity.end('sending');
-                // The send no longer owns the watch, so the state-derived rule gets
-                // the last word: a row that is STILL 'pending' (a failed rollback
-                // cleanup, a slow server settle) keeps being followed.
-                syncWatch();
+            const preservePendingRecord = (createdPending: string | null): boolean => {
+                if (!alive || createdPending === null) return false;
+                abandonedPending.add(createdPending);
+                return true;
             };
 
             /**
-             * Roll back the up-front 'pending' record a failed or stopped turn
-             * created: a generation that never produced a reply must leave no
-             * phantom conversation behind (the "saves nothing" contract,
-             * :4113-4131). Best-effort: a failed cleanup leaves a tracked, empty
-             * record the operator can delete by hand, and never surfaces a second
-             * error over the real one.
+             * B1: decide where a failed/stopped send's input goes back to, and make
+             * sure that destination is REACHABLE.
+             *
+             * The pre-R3 flow restored the snapshot under the send's origin key and
+             * relied on that surface still being on screen. After R3 a first send
+             * migrates `new:<n>` onto `session:<id>`; if the operator opens another
+             * chat while it runs, the origin entry is background and — worse — the
+             * rollback used to DELETE the empty pending record, so nothing in the
+             * sidebar could ever select that draft again. B1 keeps the record and
+             * restores onto it; selecting the row brings the text and chips back.
+             *
+             * The key is built from the RUN'S namespace explicitly, never from the
+             * active one: a namespace switch during the run must not write this
+             * conversation's draft/error into the other namespace's active entry.
+             * `runtime.patch` follows migration aliases, so the same call lands on the
+             * migrated `session:<id>` entry when the migration did happen.
+             *
+             * Preview URLs are released ONLY when the plugin is dead. Navigation is
+             * not a reason to release: the parked draft still references those bytes
+             * and the operator can travel back to it.
              */
-            const rollBackPendingRecord = async (
-                store: ConversationStore,
-                createdPending: string | null,
-                guard: ChatGuard
-            ): Promise<void> => {
-                if (createdPending === null) return;
-                try {
-                    await store.remove(createdPending);
-                } catch {
-                    // Ignored on purpose (see the doc comment).
+            const settleInterruptedSend = (input: {
+                mode: ChatMode;
+                originKey: ChatRuntimeKey;
+                createdPending: string | null;
+                selectionToken: number;
+                text: string;
+                attachments: readonly ChatDraftAttachment[];
+            }): ChatRuntimeKey => {
+                // A created record owns the input from now on. Without one, the
+                // origin new-chat surface is the only destination that exists.
+                const destinationKey =
+                    input.createdPending === null
+                        ? input.originKey
+                        : runtime.keyFor(
+                              input.mode,
+                              runtime.sessionSurface(input.createdPending)
+                          );
+                if (!alive) {
+                    // The plugin is gone: nothing can read the snapshot any more.
+                    releaseDraftAttachmentPreviews(input.attachments);
+                    return destinationKey;
                 }
-                if (!alive || !epoch.namespaceCurrent(guard)) return;
-                cells.sessions.set((previous) => removeSummary(previous, createdPending));
+                restoreComposerSnapshot(
+                    destinationKey,
+                    input.text,
+                    input.attachments
+                );
+                const kept = preservePendingRecord(input.createdPending);
+                // Auto-open the kept row ONLY while the send still owns the
+                // foreground (origin key active), no newer navigation happened, the
+                // operator has not selected a conversation (a first send keeps the
+                // id null until completion), and the row is actually listed. That
+                // last check skips the namespace-switch case, where the create-time
+                // row merge was namespace-gated: there the sidebar listing on the
+                // return trip is the selectable destination.
+                if (
+                    kept &&
+                    input.createdPending !== null &&
+                    runtime.isActive(input.originKey) &&
+                    runtime.selectionCurrent(input.selectionToken) &&
+                    cells.activeSessionId.get() === null &&
+                    cells.sessions
+                        .get()
+                        .some(
+                            (row) => row.conversationId === input.createdPending
+                        )
+                ) {
+                    cells.activeSessionId.set(input.createdPending);
+                }
+                return destinationKey;
             };
 
             /**
@@ -649,6 +799,22 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                 api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
             };
 
+            /**
+             * Send the active conversation's composer (R3 version).
+             *
+             * The flow is the shipped one, but every write is keyed:
+             *   - the composer snapshot, pending bubble, streaming buffer and error
+             *     live under the surface key captured BEFORE the first await;
+             *   - the run is registered in the keyed runtime, so another
+             *     conversation can send while this one streams and Stop only aborts
+             *     the run the active key owns;
+             *   - a first turn materializes an addressable 'pending' record BEFORE
+             *     streaming in BOTH modes, then migrates the `new:<n>` key onto
+             *     `session:<id>` so switch-away/back keeps the buffers and the draft;
+             *   - the settle applies to the cells only while this run's key is still
+             *     active. A background A keeps persisting and updating its own
+             *     sidebar row/error, and nothing it does paints the open B.
+             */
             const send = async (): Promise<void> => {
                 if (!alive) return;
                 // S1: put the microphone down BEFORE the draft is read (the oracle does
@@ -657,16 +823,16 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                 // the provider round-trip. See `haltVoiceSession` for why this is a call
                 // and not only the `chat.stream.started` event.
                 haltVoiceSession();
-                const draftText = cells.draft.get();
+                const key = runtime.activeKey();
+                const entry = runtime.snapshot(key);
+                const draftText = entry.draft;
                 const text = draftText.trim();
                 const chosenModel = cells.model.get();
-                // A blank draft or an unselected model never reaches the network, a
-                // second send cannot interleave into a running stream, and a prompt
-                // blur save owns the conversation write until it completes
-                // (:3882-3890 â€” the oracle read `savingSystemPrompt()`, which this
-                // model expresses as the single 'saving' status label).
+                // A blank draft or an unselected model never reaches the network; a
+                // run already owning THIS conversation and a save owning THIS
+                // conversation also refuse. Neither lock is global any more.
                 if (!text || !chosenModel) return;
-                if (inflight !== null || activity.isBusy('saving')) return;
+                if (runtime.run(key) !== null || runtime.isBusy(key, 'saving')) return;
 
                 const mode: ChatMode = cells.mode.get() === 'offline' ? 'offline' : 'online';
 
@@ -674,36 +840,30 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                 // A read still in flight would submit a turn whose marker is in the
                 // text but whose bytes are not: refuse it. The composer already
                 // disables send; this is the programmatic-command guard.
-                const draftAttachments = cells.attachments.get();
+                const draftAttachments = entry.attachments;
                 if (hasAttachmentReads(draftAttachments)) {
-                    const message = 'Wait for the attachments to finish reading before sending.';
-                    if (alive) {
-                        cells.error.set(message);
-                        api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
-                    }
+                    reportKeyedFailure(
+                        key,
+                        'Wait for the attachments to finish reading before sending.'
+                    );
                     return;
                 }
                 // A marker the user deleted by hand must not leave an orphan payload
                 // behind. Reconcile BEFORE building records, and tell the composer
-                // (the cell write removes the chip too).
+                // (the keyed write removes the chip too).
                 //
                 // EXACTLY-ONCE RULE: a marker duplicated in the text cannot map to
                 // one record on the harness transport. Refuse the whole send with a
-                // local reason and leave the draft/chips untouched, so the user can
-                // remove the duplicate and press send again. Silently dropping the
-                // record here would submit text that looks attached but is not.
+                // local reason and leave the keyed draft/chips untouched, so the user
+                // can remove the duplicate and press send again.
                 const reconciled = draftAttachmentsForText(draftText, draftAttachments);
                 if (reconciled.duplicates.length > 0) {
-                    const message = duplicateAttachmentMarkerMessage(reconciled.duplicates);
-                    if (alive) {
-                        cells.error.set(message);
-                        api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
-                    }
+                    reportKeyedFailure(key, duplicateAttachmentMarkerMessage(reconciled.duplicates));
                     return;
                 }
                 if (reconciled.removed.length > 0) {
                     releaseDraftAttachmentPreviews(reconciled.removed);
-                    cells.attachments.set(Object.freeze(reconciled.kept));
+                    runtime.setAttachments(key, Object.freeze(reconciled.kept));
                 }
                 const sentAttachments = reconciled.kept;
                 let attachmentRecords: ChatAttachment[];
@@ -712,59 +872,61 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                     // preview URLs and every other UI-only member stay behind.
                     attachmentRecords = readyAttachmentPayload(sentAttachments);
                 } catch (reason) {
-                    const message = readableFailure(reason);
-                    if (alive) {
-                        cells.error.set(message);
-                        api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
-                    }
+                    reportKeyedFailure(key, readableFailure(reason));
                     return;
                 }
                 // OFFLINE has no attachment channel. Reject BEFORE the draft/pending
                 // cells are cleared: nothing is sent, nothing is persisted, and the
                 // composer keeps both text and attachments for an online retry.
                 if (mode === 'offline' && attachmentRecords.length > 0) {
-                    if (alive) {
-                        cells.error.set(OFFLINE_ATTACHMENTS_MESSAGE);
-                        api.emit(CHAT_ERROR_EVENT, {
-                            message: OFFLINE_ATTACHMENTS_MESSAGE
-                        } satisfies NoticeEvent);
-                    }
+                    reportKeyedFailure(key, OFFLINE_ATTACHMENTS_MESSAGE);
                     return;
                 }
 
-                // Snapshot BEFORE the first await: the namespace the writes land
-                // in, the surface the reply belongs to, and the staleness guard.
+                // Snapshot BEFORE the first await: the namespace the writes land in,
+                // the origin surface, the transport, and the staleness guard.
                 const guard = epoch.capture();
                 const startSessionId = cells.activeSessionId.get();
+                const startSurface = runtime.surface();
                 const providerBase = cells.providerBase.get();
                 const store = namespaceStore(config, mode, providerBase);
                 const client = streamClientFor(mode, providerBase);
+                // Navigation generation at send time: if the operator selects another
+                // conversation while this turn runs, the auto-select below must not
+                // override that newer intent.
+                const selectionToken = runtime.selectionEpoch();
 
                 requestSequence += 1;
                 const requestId = `request-${requestSequence}`;
                 const controller =
                     typeof AbortController === 'function' ? new AbortController() : null;
-                inflight = {
+                const run = runtime.beginRun(key, {
                     requestId,
+                    kind: 'send',
                     sessionId: startSessionId,
-                    model: chosenModel,
-                    controller,
-                    cancelled: false
-                };
+                    mode,
+                    providerBase,
+                    controller
+                });
+                // Another run won the same conversation in this tick (or a phase
+                // lock did): nothing to do.
+                if (run === null) return;
 
                 // Build the VISIBLE half synchronously, exactly as before: this is the
-                // last read of the composer/transcript cells before any await, so a
-                // navigation during the preload read below can never make this turn's
-                // history belong to another chat.
-                const { history, systemPrefix, baseMessages } = buildHistory(text, attachmentRecords);
+                // last read of the transcript before any await, so a navigation during
+                // the preload read below can never make this turn's history belong to
+                // another chat.
+                const { history, systemPrefix, baseMessages } = buildHistory(
+                    key,
+                    text,
+                    attachmentRecords
+                );
 
                 // ——— T2: the hidden preload source (OFFLINE only) —————————————
                 // The binding is captured HERE, before the first await, and the
                 // source is read through the pinned store only when a binding exists.
                 // A missing/self reference aborts with a specific banner BEFORE the
-                // composer is cleared or a pending bubble exists: the draft and the
-                // attachments survive and the provider is never called. A turn with
-                // no binding keeps the original same-tick pending bubble.
+                // composer is cleared or a pending bubble exists.
                 const boundSourceId = boundPreloadSource(mode, startSessionId);
                 let preloadBlock: readonly ChatMessage[] = emptyPreloadBlock();
                 if (boundSourceId.length > 0 && startSessionId !== null) {
@@ -774,48 +936,40 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                         store
                     );
                     if (preloaded.problem !== '') {
-                        // Drop the request slot this attempt just took (nothing was
-                        // begun or published, so there is no buffer to release).
-                        if (inflight !== null && inflight.requestId === requestId) inflight = null;
-                        // F6 FAILURE TWIN: the read may fail after a SAME-MODE
-                        // navigation, where the namespace is unchanged. The banner
-                        // belongs to the surface that started the turn, so use the
-                        // surface guard (not the namespace guard) exactly like the
-                        // success path; the original target still sees the failure.
-                        if (alive && epoch.surfaceCurrent(guard)) reportFailure(preloaded.problem);
+                        runtime.finishRun(run, 'failed');
+                        reportKeyedFailure(key, preloaded.problem);
                         return;
                     }
                     preloadBlock = preloaded.block;
-                    // F6 POST-AWAIT SURFACE GUARD: the source read is the only new
-                    // await before the composer/pending writes and the provider
-                    // call. If the operator navigated away or flipped the mode while
-                    // it ran, this turn is stale: abort WITHOUT touching the new
-                    // surface (no pending bubble, no composer clear, no provider
-                    // request) and release the request slot this attempt took.
-                    if (!alive || !epoch.surfaceCurrent(guard)) {
-                        if (inflight !== null && inflight.requestId === requestId) inflight = null;
+                    // The source read is the only new await before the composer writes
+                    // and the provider call. A navigation during it means the turn was
+                    // never really started: abort WITHOUT touching any surface (the
+                    // origin key keeps its draft/attachments untouched).
+                    if (!alive || !runtime.isActive(key) || !epoch.namespaceCurrent(guard)) {
+                        runtime.finishRun(run, 'failed');
                         return;
                     }
                 }
                 // The source block sits AFTER the target's own leading prompt
-                // material (the agent block or draft prompt is ONE authored unit —
-                // see `withChatPreload`) and BEFORE the target's visible history +
-                // this turn. It is deliberately NOT folded into
-                // `systemPrefix`/`baseMessages`: the persistence branches below
-                // must write only the target's own rows.
+                // material and BEFORE the target's visible history + this turn.
                 const outbound: ChatMessage[] = withChatPreload(
                     history,
                     preloadBlock,
                     systemPrefix.length
                 );
 
-                activity.begin('sending');
-                cells.error.set('');
+                // No silent call to the default app server in offline mode. Checked
+                // BEFORE the composer clear and the pending record, so a misconfigured
+                // offline send creates neither a record nor a lost draft.
+                if (mode === 'offline' && providerBase.trim().length === 0) {
+                    runtime.finishRun(run, 'failed');
+                    reportKeyedFailure(key, OFFLINE_BASE_REQUIRED);
+                    return;
+                }
+
                 // Hand the composer text + attachments to the pending bubble, then
-                // clear both: the in-flight turn renders live, BEFORE persistence
-                // (:3915-3918). `at` is the wall-clock submission instant the
-                // loading affordance reports. Preview URLs stay ALIVE until the
-                // settle, because a failure/cancel may restore this exact snapshot.
+                // clear both under the origin key. Preview URLs stay ALIVE in the
+                // snapshot until the settle, because a failure/cancel restores it.
                 const pendingTurn: ChatPendingTurn = Object.freeze({
                     text,
                     at: Date.now(),
@@ -823,95 +977,68 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                         ? { attachments: Object.freeze([...attachmentRecords]) }
                         : {})
                 });
-                cells.pending.set(pendingTurn);
-                cells.streaming.set('');
-                cells.draft.set('');
-                cells.attachments.set(Object.freeze([]));
+                runtime.patch(key, {
+                    error: '',
+                    pending: pendingTurn,
+                    streaming: '',
+                    draft: '',
+                    attachments: Object.freeze([])
+                });
 
-                /**
-                 * Restore the sent composer snapshot after a failure/cancel — but
-                 * ONLY while the composer is still untouched. A draft or attachment
-                 * the user added while the reply was in flight is newer truth and
-                 * must never be overwritten by the stale attempt. When restoring is
-                 * not safe the snapshot's object URLs are released so they cannot
-                 * leak for the rest of the page's life.
-                 */
-                const restoreComposerSnapshot = (): void => {
-                    if (!alive || !epoch.surfaceCurrent(guard)) {
-                        releaseDraftAttachmentPreviews(sentAttachments);
-                        return;
-                    }
-                    const currentDraft = cells.draft.get();
-                    const currentAttachments = cells.attachments.get();
-                    if (currentDraft.length > 0 || currentAttachments.length > 0) {
-                        releaseDraftAttachmentPreviews(sentAttachments);
-                        return;
-                    }
-                    cells.draft.set(text);
-                    cells.attachments.set(Object.freeze([...sentAttachments]));
-                };
-
-                // ONLINE new chat: create the record BEFORE generating, marked
-                // 'pending', so the id exists (and is tracked) for the whole
-                // generation window â€” that id is exactly what the poller watches,
-                // and a reload during generation restores the chat instead of
-                // losing it (:3961-3995). OFFLINE keeps the original order (create
-                // after the stream): there is no server to poll, so the local
-                // record is written settled. Declared outside the try so the
-                // failure path can roll it back.
+                // The pending record created by a first turn (both modes), and the id
+                // every stream event announces. `announcedId` is '' until a record
+                // exists; both transports materialize one before streaming.
                 let createdPending: string | null = null;
-                // The id the completed turn belongs to (announced on the stream
-                // events; '' only for an OFFLINE new chat, which has no id until
-                // the pair is persisted).
                 let announcedId = startSessionId ?? '';
-                // The canonical settled record, kept for the summary/usage apply.
                 let settled: ConversationRecord | null = null;
 
                 try {
-                    if (startSessionId === null && mode === 'online') {
+                    if (startSessionId === null) {
+                        // FIRST TURN: materialize an addressable pending record before
+                        // streaming (online as before; offline is the R3 addition, so a
+                        // switched-away offline run still has a sidebar destination and
+                        // a key to return to). The record is EMPTY; the completed pair
+                        // is appended when the stream settles.
                         const created = await store.create({
                             model: chosenModel,
                             status: 'pending'
                         });
                         createdPending = created.conversationId;
                         announcedId = created.conversationId;
-                        if (alive && epoch.surfaceCurrent(guard)) {
-                            // The pending row appears immediately: a record that
-                            // starts EMPTY (the server derives the title from the
-                            // completed pair) is still visible, tracked and pollable.
+                        runtime.addressRun(run, announcedId);
+                        abandonedPending.delete(announcedId);
+                        if (alive && epoch.namespaceCurrent(guard)) {
+                            // Migrate the new-chat key onto the record id in the SAME
+                            // namespace. Only then may the sidebar row be selected:
+                            // selecting it lands on the entry that holds the pending
+                            // bubble, the draft and the run.
+                            runtime.migrateSurface(
+                                startSurface,
+                                runtime.sessionSurface(announcedId)
+                            );
                             cells.sessions.set((previous) =>
                                 mergeSummary(previous, summaryFromRecord(created))
                             );
                         }
-                        // No poller: an online in-flight turn is followed by the
-                        // update stream this send opens, and `syncWatch` keeps
-                        // the timer down in this mode.
-                    } else if (startSessionId !== null && mode === 'online') {
-                        // An ongoing request on an already-tracked conversation: the
-                        // record is not marked pending (its history is only rewritten
-                        // when the turn completes), but the id is still watched for
-                        // the duration of the request, exactly like the create path.
-                        // The stream owns the settlement here, so no timer is
-                        // armed for the conversation this send is running in.
                     }
 
                     const started: StreamStartedEvent = { sessionId: announcedId, requestId };
                     api.emit(CHAT_STREAM_STARTED_EVENT, started);
 
-                    // No silent call to the default app server in offline mode: a
-                    // blank base rejects with the configuration explanation.
-                    if (mode === 'offline' && providerBase.trim().length === 0) {
-                        throw new Error(OFFLINE_BASE_REQUIRED);
-                    }
+                    // Per-token snapshots land on THIS key only. The core projects
+                    // them while the key is active; a switched-away conversation keeps
+                    // its buffer in the entry for the trip back.
+                    const onDelta = (accumulated: string): void => {
+                        if (!alive) return;
+                        runtime.patch(key, { streaming: accumulated });
+                        const delta: StreamDeltaEvent = {
+                            sessionId: announcedId,
+                            requestId,
+                            text: accumulated
+                        };
+                        api.emit(CHAT_STREAM_DELTA_EVENT, delta);
+                    };
 
-                    // Per-token snapshot: live deltas land in `chat.streaming` ONLY
-                    // while this send's surface is still current â€” a stream whose
-                    // mode or session was switched away settles silently, its
-                    // persisted record staying in the captured namespace
-                    // (:3908-3914). `stream()` builds the OpenAI-compatible payload
-                    // `{ model, stream: true, stream_options: { include_usage: true },
-                    // messages }` (api/provider.ts:146-151) and hands back the
-                    // ACCUMULATED text plus the final usage frame.
                     const result = await client.stream({
                         model: chosenModel,
                         messages: outbound,
@@ -923,46 +1050,42 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                         // request stays byte-identical to the pre-R4 shape.
                         ...(attachmentRecords.length > 0 ? { attachments: attachmentRecords } : {}),
                         ...(controller ? { signal: controller.signal } : {}),
-                        onDelta: (accumulated: string): void => {
-                            if (!alive || !epoch.surfaceCurrent(guard)) return;
-                            cells.streaming.set(accumulated);
-                            const delta: StreamDeltaEvent = {
-                                sessionId: announcedId,
-                                requestId,
-                                text: accumulated
-                            };
-                            api.emit(CHAT_STREAM_DELTA_EVENT, delta);
-                        }
+                        onDelta
                     });
 
                     // A stopped stream RESOLVES (it does not reject) with whatever
                     // text arrived. Nothing is persisted: the operator pressed stop,
-                    // so the draft goes back into the composer for a retry.
-                    if (inflight?.cancelled === true || result.aborted) {
-                        await rollBackPendingRecord(store, createdPending, guard);
-                        stopWatch();
-                        if (alive && epoch.surfaceCurrent(guard)) {
+                    // so the draft goes back into ITS conversation for a retry. B1:
+                    // the destination is the kept pending record when one exists, so
+                    // the input stays selectable even after the operator navigated
+                    // away or switched namespaces mid-stream.
+                    if (run.cancelled || result.aborted) {
+                        settleInterruptedSend({
+                            mode,
+                            originKey: key,
+                            createdPending,
+                            selectionToken,
+                            text,
+                            attachments: sentAttachments
+                        });
+                        if (watch !== null && watch.sessionId === (createdPending ?? startSessionId)) {
+                            stopWatch();
+                        }
+                        if (alive && epoch.namespaceCurrent(guard)) {
                             const cancelled: StreamCancelledEvent = {
                                 sessionId: announcedId,
                                 requestId,
                                 text: result.content
                             };
                             api.emit(CHAT_STREAM_CANCELLED_EVENT, cancelled);
-                            restoreComposerSnapshot();
-                        } else {
-                            // Detached surface/namespace: the snapshot cannot be
-                            // restored anywhere, so its preview URLs are released.
-                            releaseDraftAttachmentPreviews(sentAttachments);
                         }
-                        releaseBuffers(requestId);
+                        releaseRun(run, 'cancelled');
                         return;
                     }
 
                     // Per-message attribution: the assistant turn records the model
-                    // that produced it, so every response stays marked after reload
-                    // (:4011-4013). `usage` is attached only when the provider
-                    // reported it â€” a gateway with no usage frame must not overwrite
-                    // the record's aggregate with an explicit undefined (:4029).
+                    // that produced it, so every response stays marked after reload.
+                    // `usage` is attached only when the provider reported it.
                     const assistantMessage: ChatMessage = {
                         role: 'assistant',
                         content: result.content,
@@ -979,31 +1102,18 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
 
                     let conversationId = startSessionId;
                     if (conversationId === null) {
-                        // New chat: reuse the pending record created above when
-                        // there was one, otherwise create now (the offline path),
-                        // then append the completed pair. The conversation started
-                        // EMPTY, so the append order is exactly
-                        // [system?, user, assistant].
-                        conversationId =
-                            createdPending ??
-                            (await store.create({ model: chosenModel })).conversationId;
+                        // The pending record created above is empty, so the append
+                        // order is exactly [system?, user, assistant].
+                        conversationId = createdPending ?? '';
                         settled = await store.append(conversationId, {
                             messages: [...systemPrefix, userMessage, assistantMessage],
                             model: chosenModel,
                             ...usageInput
                         });
                     } else if (systemPrefix.length > 0 && mode !== 'online') {
-                        // An existing chat gaining its FIRST leading block: an
-                        // append can only attach to the END, so the whole history is
-                        // replaced through the identified PUT to keep the block at
-                        // index 0 (an agent block also drops the record's previous
-                        // system turn) (:4032-4042).
-                        //
-                        // OFFLINE ONLY. Online the server owns the transcript: the
-                        // run already appended the turn, and the leading prompt is
-                        // the session's agent INSTRUCTION (plugins/system-prompt.ts),
-                        // not a transcript entry. A whole-history PUT here would
-                        // rewrite the committed conversation from the client's copy.
+                        // An existing chat gaining its FIRST leading block: an append
+                        // can only attach to the END, so the whole history is replaced
+                        // (offline only; online the prompt is the agent instruction).
                         settled = await store.replace(conversationId, {
                             messages: [
                                 ...systemPrefix,
@@ -1014,8 +1124,6 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                             ...usageInput
                         });
                     } else {
-                        // Regular turn on an existing chat: append the completed
-                        // pair; the facade answers with the canonical record.
                         settled = await store.append(conversationId, {
                             messages: [userMessage, assistantMessage],
                             model: chosenModel,
@@ -1025,15 +1133,14 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                     announcedId = settled.conversationId;
 
                     // A completed turn makes this model the browser's remembered
-                    // last-used one, mode-agnostic: remembered models survive mode
-                    // switches by design (:4081-4083).
+                    // last-used one, mode-agnostic.
                     storeStoredModel(chosenModel);
 
-                    // The request is over: stop watching the id, and settle the
-                    // sidebar row to the canonical record. The row is refreshed in
-                    // the SENDING namespace even when the operator navigated away,
-                    // so the completed turn stays discoverable there (:4096-4105).
                     if (watch !== null && watch.sessionId === settled.conversationId) stopWatch();
+
+                    // The sidebar row belongs to the namespace, so it is refreshed even
+                    // when the operator navigated away: the completed turn stays
+                    // discoverable in the namespace that sent it.
                     if (alive && epoch.namespaceCurrent(guard)) {
                         const summary = summaryFromRecord(settled);
                         cells.sessions.set((previous) => mergeSummary(previous, summary));
@@ -1044,22 +1151,17 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                         api.emit(CHAT_SESSION_CREATED_EVENT, created);
                     }
 
-                    // SURFACE + EPOCH GUARD: the fresh record applies ONLY while the
-                    // operator has not navigated away and the mode has not changed
-                    // (:4053-4080). Applying it to a switched-away chat would yank
-                    // the view back to the sending conversation; the storage write
-                    // above already landed in the sending namespace, so no history
-                    // is lost. The surface writes happen as ONE batch, with the
-                    // session id written LAST because adopting a new-chat record into
-                    // a session is itself a surface switch (it bumps the guard).
-                    if (alive && epoch.surfaceCurrent(guard)) {
+                    // SURFACE RULE (R3): apply the canonical record only while THIS
+                    // run's key is the active surface. The identity check replaces the
+                    // old accumulate-once guard and, unlike a surface epoch, it is
+                    // still true after an away-and-back round trip — which is exactly
+                    // the "switch back restores the finished chat" acceptance case.
+                    if (alive && epoch.namespaceCurrent(guard) && runtime.isActive(key)) {
                         const messages: readonly ChatMessage[] = Object.freeze([...settled.messages]);
                         cells.transcript.set(messages);
-                        // The default fold keeps every turn but the newest assistant
-                        // reply folded. A reply the operator folded WHILE it streamed
-                        // keeps that fold now that it is a real row: the live row's
-                        // sentinel is translated to the settled assistant index, and
-                        // `releaseBuffers` drops the sentinel afterwards.
+                        // A reply the operator folded WHILE it streamed keeps that
+                        // fold now that it is a real row: the live row's sentinel is
+                        // translated to the settled assistant index.
                         const settledFold = defaultCollapsedIndices(messages);
                         const newestIndex = messages.length - 1;
                         const streamWasFolded = cells.collapsedTurns
@@ -1075,13 +1177,17 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                                 : settledFold
                         );
                         cells.usage.set(settled.usage ?? null);
-                        // The draft prompt is now persisted (or was never needed):
-                        // clear it and its editor, returning the system turn to the
-                        // persisted message's chrome.
-                        cells.systemDraft.set('');
-                        cells.editingSystem.set(false);
                         cells.editingIndex.set(null);
-                        if (cells.activeSessionId.get() !== settled.conversationId) {
+                        // The prompt draft is now persisted (or was never needed).
+                        runtime.patch(key, { systemDraft: '', editingSystem: false });
+                        // Auto-select the record a first turn created — but only while
+                        // no newer navigation intent exists. Selecting B while A was
+                        // streaming must not be yanked back to A.
+                        if (
+                            startSessionId === null &&
+                            runtime.selectionCurrent(selectionToken) &&
+                            cells.activeSessionId.get() !== settled.conversationId
+                        ) {
                             cells.activeSessionId.set(settled.conversationId);
                         }
                         const updated: TranscriptUpdatedEvent = {
@@ -1095,10 +1201,9 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                         api.emit(CHAT_SESSION_SELECTED_EVENT, selected);
                     }
 
-                    releaseBuffers(requestId);
-                    // The turn is committed: the draft snapshot's object URLs have
-                    // no reader anywhere (the composer was cleared, history renders
-                    // recorded bytes via data URLs), so release them now.
+                    releaseRun(run, 'completed');
+                    // The turn is committed: the draft snapshot's object URLs have no
+                    // reader anywhere, so release them now.
                     releaseDraftAttachmentPreviews(sentAttachments);
                     const completed: StreamCompletedEvent = {
                         sessionId: announcedId,
@@ -1107,45 +1212,29 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                     };
                     api.emit(CHAT_STREAM_COMPLETED_EVENT, completed);
                 } catch (reason) {
-                    // EPOCH GUARD: failures (including the offline blank-endpoint
-                    // rejection) surface in the banner only in the namespace that
-                    // sent â€” the NEW mode's banner and draft must not receive the
-                    // stale operation's error (:4107-4144).
-                    const senderStillCurrent = alive && epoch.namespaceCurrent(guard);
-                    if (createdPending !== null) {
-                        await rollBackPendingRecord(store, createdPending, guard);
-                    }
-                    if (
-                        senderStillCurrent &&
-                        watch !== null &&
-                        watch.sessionId === (createdPending ?? startSessionId)
-                    ) {
-                        // The request is over (and its record may be gone).
+                    const message = readableFailure(reason);
+                    // B1: restore the input to the kept record (or the origin
+                    // new-chat surface when no record exists), even after the
+                    // operator moved to another chat or namespace. The destination
+                    // key names its own namespace, so this can never paint the
+                    // conversation in front of the operator.
+                    const destinationKey = settleInterruptedSend({
+                        mode,
+                        originKey: key,
+                        createdPending,
+                        selectionToken,
+                        text,
+                        attachments: sentAttachments
+                    });
+                    if (watch !== null && watch.sessionId === (createdPending ?? startSessionId)) {
                         stopWatch();
                     }
-                    if (senderStillCurrent) {
-                        const message = readableFailure(reason);
-                        cells.error.set(message);
-                        const failure: NoticeEvent = { message };
-                        api.emit(CHAT_ERROR_EVENT, failure);
-                        // Restore the draft + attachments so a failed stream can be
-                        // retried without re-attaching — only on the surface that
-                        // sent it, and only while that composer is still untouched
-                        // (see `restoreComposerSnapshot`). Detached settle paths
-                        // release the snapshot's preview URLs instead.
-                        if (epoch.surfaceCurrent(guard)) restoreComposerSnapshot();
-                        else releaseDraftAttachmentPreviews(sentAttachments);
-                    } else {
-                        // The namespace switched (or the dashboard was disposed)
-                        // while the request ran: the composer cell that was cleared
-                        // at send time belongs to the OTHER namespace now and must
-                        // not receive this snapshot. Nothing can reach these object
-                        // URLs any more, so release them HERE — the pre-fix path only
-                        // released inside `senderStillCurrent`, leaking every preview
-                        // of a request that failed after a mode switch.
-                        releaseDraftAttachmentPreviews(sentAttachments);
-                    }
-                    releaseBuffers(requestId);
+                    // The failure belongs to the destination key, in its namespace.
+                    // It is stored there even when the operator has moved on, and the
+                    // notice mirror ignores the event for a non-active key — so the
+                    // banner shows it exactly when the input is reachable again.
+                    if (alive) reportKeyedFailure(destinationKey, message);
+                    releaseRun(run, 'failed');
                 }
             };
 
@@ -1153,65 +1242,41 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
             // Replace-only: the target's own row is rewritten and every later row
             // stays exactly as it was. The model context is ONLY the transcript
             // before the target — offline `slice(0, index)`, online the server's
-            // raw-transcript rule ("entries before this one") reached through the
-            // regenerate route. No alternate versions, no fork, no pending user
-            // bubble, and the composer draft/attachments are never read or written.
+            // raw-transcript rule. The composer draft/attachments are never touched.
             //
-            // ONE GENERATION AT A TIME: this reuses the send flow's `inflight`
-            // slot, activity label, AbortController, epoch guard, namespace store
-            // and release discipline, so a send and a regeneration can never run
-            // together and `chat.message.cancel` stops either one.
+            // R3: the run, its live row (`regeneratingIndex`) and its buffer are
+            // keyed, so a regeneration in A does not block a send in B and a
+            // background settle cannot paint B's transcript.
             const regenerate = async (index: number): Promise<void> => {
                 if (!alive) return;
-                // Same refusal as send(): a second generation would interleave
-                // its deltas into the shared buffer, and a storage save owns the
-                // record until it settles.
-                if (inflight !== null || activity.isBusy('saving')) return;
+                const key = runtime.activeKey();
+                // One generation per conversation, and a save on THIS conversation
+                // owns its record until it settles.
+                if (runtime.run(key) !== null || runtime.isBusy(key, 'saving')) return;
 
                 const transcript = cells.transcript.get();
                 const target = transcript[index];
-                // The control only renders on assistant rows (MessageTurn); this is
-                // the programmatic guard. A stale index (row deleted, role switched,
-                // out of range) is a silent no-op, like a blank send.
+                // The control only renders on assistant rows; this is the
+                // programmatic guard. A stale index is a silent no-op.
                 if (target === undefined || target.role !== 'assistant') return;
 
                 const chosenModel = cells.model.get();
-                // The send flow also refuses with no selected model. Online the
-                // route could inherit the session model, but the UI's contract is
-                // "regenerate with the selected model", so a blank pick is a no-op.
                 if (!chosenModel) return;
 
-                // Both transports persist against ONE conversation: online the
-                // harness session, offline the local record. The new-chat surface
-                // has no address to rewrite.
                 const startSessionId = cells.activeSessionId.get();
                 if (startSessionId === null) {
-                    const message = 'Open a conversation before regenerating a message.';
-                    if (alive) {
-                        cells.error.set(message);
-                        api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
-                    }
+                    reportKeyedFailure(key, 'Open a conversation before regenerating a message.');
                     return;
                 }
 
                 const mode: ChatMode = cells.mode.get() === 'offline' ? 'offline' : 'online';
                 const providerBase = cells.providerBase.get();
-                // Same refusal as send(): OFFLINE never dials the default app
-                // server, and the banner carries the configuration explanation.
+                // OFFLINE never dials the default app server.
                 if (mode === 'offline' && providerBase.trim().length === 0) {
-                    if (alive) {
-                        cells.error.set(OFFLINE_BASE_REQUIRED);
-                        api.emit(CHAT_ERROR_EVENT, {
-                            message: OFFLINE_BASE_REQUIRED
-                        } satisfies NoticeEvent);
-                    }
+                    reportKeyedFailure(key, OFFLINE_BASE_REQUIRED);
                     return;
                 }
 
-                // Snapshot BEFORE the first await: the namespace the offline write
-                // lands in, the surface the live row belongs to, and the transcript
-                // the replacement is built from. Later rows are copied from THIS
-                // snapshot, so regeneration can never reorder or rewrite them.
                 const guard = epoch.capture();
                 const store = namespaceStore(config, mode, providerBase);
                 const client = streamClientFor(mode, providerBase);
@@ -1220,22 +1285,17 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                 const requestId = `request-${requestSequence}`;
                 const controller =
                     typeof AbortController === 'function' ? new AbortController() : null;
-                inflight = {
+                const run = runtime.beginRun(key, {
                     requestId,
+                    kind: 'regenerate',
                     sessionId: startSessionId,
-                    model: chosenModel,
-                    controller,
-                    cancelled: false
-                };
+                    mode,
+                    providerBase,
+                    controller
+                });
+                if (run === null) return;
 
                 // ——— T2: the hidden preload source (OFFLINE only) —————————————
-                // The regenerated row's context is the transcript BEFORE it; the
-                // source block is prepended to that same context (after the target's
-                // own leading system turns). The binding is captured before any await
-                // and the source is read through the pinned store only when one
-                // exists — a missing source aborts before the live row exists, so
-                // nothing is persisted, the target and every later row stay
-                // untouched, and the provider is not called.
                 const boundSourceId = boundPreloadSource(mode, startSessionId);
                 let preloadBlock: readonly ChatMessage[] = emptyPreloadBlock();
                 if (boundSourceId.length > 0) {
@@ -1245,32 +1305,25 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                         store
                     );
                     if (preloaded.problem !== '') {
-                        if (inflight !== null && inflight.requestId === requestId) inflight = null;
-                        // F6 FAILURE TWIN: the read may fail after a SAME-MODE
-                        // navigation, where the namespace is unchanged. The banner
-                        // belongs to the surface that started the turn, so use the
-                        // surface guard (not the namespace guard) exactly like the
-                        // success path; the original target still sees the failure.
-                        if (alive && epoch.surfaceCurrent(guard)) reportFailure(preloaded.problem);
+                        runtime.finishRun(run, 'failed');
+                        reportKeyedFailure(key, preloaded.problem);
                         return;
                     }
                     preloadBlock = preloaded.block;
-                    // F6 POST-AWAIT SURFACE GUARD: same rule as the send. A source
-                    // read that outlived the surface must not mount a live row or
-                    // call the provider for the conversation the operator left.
-                    if (!alive || !epoch.surfaceCurrent(guard)) {
-                        if (inflight !== null && inflight.requestId === requestId) inflight = null;
+                    if (!alive || !runtime.isActive(key) || !epoch.namespaceCurrent(guard)) {
+                        runtime.finishRun(run, 'failed');
                         return;
                     }
                 }
 
-                activity.begin('sending');
-                cells.error.set('');
                 // The target owns the live row: TranscriptStream swaps the persisted
                 // turn at this index for the streaming one and suppresses the tail
                 // row. `pending` is deliberately untouched — no user bubble exists.
-                cells.regeneratingIndex.set(index);
-                cells.streaming.set('');
+                runtime.patch(key, {
+                    error: '',
+                    regeneratingIndex: index,
+                    streaming: ''
+                });
                 // The replaced row is being read: close its editor (the one-editor
                 // rule is list-level) and fold it open so the live text is visible.
                 if (cells.editingIndex.get() === index) cells.editingIndex.set(null);
@@ -1284,12 +1337,9 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                 const started: StreamStartedEvent = { sessionId: announcedId, requestId };
                 api.emit(CHAT_STREAM_STARTED_EVENT, started);
 
-                // Per-token snapshots land only while THIS surface is current, the
-                // same detach rule the send uses; the server-side (online) or local
-                // (offline) write still completes in its captured conversation.
                 const onDelta = (accumulated: string): void => {
-                    if (!alive || !epoch.surfaceCurrent(guard)) return;
-                    cells.streaming.set(accumulated);
+                    if (!alive) return;
+                    runtime.patch(key, { streaming: accumulated });
                     const delta: StreamDeltaEvent = {
                         sessionId: announcedId,
                         requestId,
@@ -1297,12 +1347,10 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                     };
                     api.emit(CHAT_STREAM_DELTA_EVENT, delta);
                 };
-                // A provider `reset` frame discards the text accumulated so far: the
-                // live row goes back to its loading state, and observers get a ''
-                // delta rather than a stale snapshot.
+                // A provider `reset` frame discards the text accumulated so far.
                 const onReset = (): void => {
-                    if (!alive || !epoch.surfaceCurrent(guard)) return;
-                    cells.streaming.set('');
+                    if (!alive) return;
+                    runtime.patch(key, { streaming: '' });
                     const delta: StreamDeltaEvent = {
                         sessionId: announcedId,
                         requestId,
@@ -1313,8 +1361,7 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
 
                 // The replacement row. `included: false` is durable state of the row
                 // being replaced (the transcript `+` placeholder), so it survives a
-                // rewrite of that same row; nothing else about the target is kept
-                // (a regenerated reply is a NEW assistant message).
+                // rewrite of that same row.
                 const replacementOf = (content: string, model: string): ChatMessage => ({
                     role: 'assistant',
                     content,
@@ -1322,22 +1369,15 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                     ...(target.included === false ? { included: false } : {})
                 });
 
-                // Every success path emits this text as the completed frame; an
-                // abort returns early (cancel branch) and never reaches it.
                 let settledText = '';
-                // A `done` whose follow-up canonical read failed. The banner is
-                // emitted AFTER `chat.stream.completed` because that event is the
-                // notices plugin's "success clears the banner" signal — setting it
-                // before the completion would make the failure vanish instantly.
+                // A `done` whose follow-up canonical read failed; surfaced AFTER the
+                // completed event (which is the notices plugin's success signal).
                 let postSuccessFailure = '';
 
                 try {
                     if (mode === 'offline') {
-                        // EXACTLY the preceding transcript: no target row, no later
-                        // row, no rebuilt agent/system prefix — plus the target's
-                        // hidden preload block, which the server-side route would
-                        // have resolved from the same stored binding. This mirrors
-                        // the online route's "entries before this one" rule locally.
+                        // EXACTLY the preceding transcript plus the target's hidden
+                        // preload block. This mirrors the online route's rule locally.
                         const result = await client.stream({
                             model: chosenModel,
                             messages: withChatPreload(transcript.slice(0, index), preloadBlock),
@@ -1345,10 +1385,8 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                             onDelta
                         });
 
-                        // A stop RESOLVES with the partial text. Nothing is persisted:
-                        // the target and every later row stay exactly as they were.
-                        if (inflight?.cancelled === true || result.aborted) {
-                            if (alive && epoch.surfaceCurrent(guard)) {
+                        if (run.cancelled || result.aborted) {
+                            if (alive && epoch.namespaceCurrent(guard)) {
                                 const cancelled: StreamCancelledEvent = {
                                     sessionId: announcedId,
                                     requestId,
@@ -1356,23 +1394,11 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                                 };
                                 api.emit(CHAT_STREAM_CANCELLED_EVENT, cancelled);
                             }
-                            releaseBuffers(requestId);
+                            releaseRun(run, 'cancelled');
                             return;
                         }
 
                         settledText = result.content;
-                        // Replace ONLY the target. A whole-array PUT is the local
-                        // store's existing history-write path, and the only one that
-                        // can rewrite a middle row.
-                        //
-                        // COMPLETION-TIME SAFETY CHECK: the stream can run for a long
-                        // time, and localStorage is shared with every other tab. The
-                        // transcript commands are blocked while `regeneratingIndex`
-                        // is set, but an out-of-band write (another tab, a storage
-                        // event) is not. Re-read the canonical local record and
-                        // refuse to apply the snapshot if ANY row moved — the target
-                        // included. Writing the stale snapshot here is exactly how a
-                        // later turn the reviewer deleted was resurrected.
                         const replacement = replacementOf(result.content, chosenModel);
                         const messages: readonly ChatMessage[] = Object.freeze([
                             ...transcript.slice(0, index),
@@ -1383,9 +1409,6 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                         try {
                             current = await store.read(startSessionId);
                         } catch {
-                            // The record vanished while generating: nothing to
-                            // position-locally replace, and re-creating it from the
-                            // snapshot would resurrect a deleted conversation.
                             throw new Error(CONVERSATION_MISSING_WHILE_REGENERATING);
                         }
                         if (!sameConversationMessages(current.messages, transcript)) {
@@ -1395,10 +1418,7 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                             messages: [...messages]
                         });
 
-                        // Adopt the array we wrote (not the record's copy) so later
-                        // rows stay byte-identical in the UI even when the local
-                        // validator normalizes a stored body on the way through.
-                        if (alive && epoch.surfaceCurrent(guard)) {
+                        if (alive && epoch.namespaceCurrent(guard) && runtime.isActive(key)) {
                             cells.transcript.set(messages);
                             cells.usage.set(record.usage ?? null);
                             const updated: TranscriptUpdatedEvent = {
@@ -1413,9 +1433,6 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                             );
                         }
                     } else {
-                        // Resolve the host thread that holds this conversation; the
-                        // regenerate client maps the PROJECTED index to the durable
-                        // message id itself (it re-reads the raw transcript).
                         const roster = await listHarnessThreads(startSessionId);
                         const thread = selectConversationThread(roster.items);
                         if (thread === null) {
@@ -1429,28 +1446,16 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                             threadId: thread.id,
                             messageIndex: index,
                             model: chosenModel,
-                            // The displayed target's content is the stale-selection
-                            // guard: the route re-reads the raw transcript, and if
-                            // another tab replaced this row in between, the same
-                            // projected index would address a DIFFERENT answer. The
-                            // client refuses before POSTing in that case.
                             expectedContent: target.content,
                             ...(controller ? { signal: controller.signal } : {}),
                             onDelta,
                             onReset
                         });
 
-                        // A stop can land AFTER the server committed but before the
-                        // client read `done`; the abort is then too late to undo the
-                        // replacement. Re-read the canonical conversation and adopt
-                        // it when this surface is still current: a re-read when the
-                        // server never wrote returns the unchanged history, so this
-                        // is safe either way. Best-effort — a failed read keeps the
-                        // pre-request transcript and the cancel still settles.
-                        if (inflight?.cancelled === true || result.aborted) {
+                        if (run.cancelled || result.aborted) {
                             try {
                                 const record = await store.read(startSessionId);
-                                if (alive && epoch.surfaceCurrent(guard)) {
+                                if (alive && epoch.namespaceCurrent(guard) && runtime.isActive(key)) {
                                     const messages: readonly ChatMessage[] = Object.freeze([
                                         ...record.messages
                                     ]);
@@ -1465,7 +1470,7 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                             } catch {
                                 // The pre-request transcript is the safe fallback.
                             }
-                            if (alive && epoch.surfaceCurrent(guard)) {
+                            if (alive && epoch.namespaceCurrent(guard)) {
                                 const cancelled: StreamCancelledEvent = {
                                     sessionId: announcedId,
                                     requestId,
@@ -1473,17 +1478,14 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                                 };
                                 api.emit(CHAT_STREAM_CANCELLED_EVENT, cancelled);
                             }
-                            releaseBuffers(requestId);
+                            releaseRun(run, 'cancelled');
                             return;
                         }
 
                         settledText = result.content;
-                        // The server already wrote the replacement into the raw
-                        // transcript (later entries preserved). Adopt the canonical
-                        // re-read; a whole-history PUT must never happen online.
                         try {
                             const record = await store.read(startSessionId);
-                            if (alive && epoch.surfaceCurrent(guard)) {
+                            if (alive && epoch.namespaceCurrent(guard) && runtime.isActive(key)) {
                                 const messages: readonly ChatMessage[] = Object.freeze([
                                     ...record.messages
                                 ]);
@@ -1501,13 +1503,11 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                                 );
                             }
                         } catch (reason) {
-                            // `done` landed but the follow-up read failed. Losing the
-                            // whole transcript would be worse than a one-row local
-                            // patch: apply the streamed result to the target and
-                            // surface the read failure. Later rows still come from
-                            // the pre-request snapshot, so they cannot be disturbed.
+                            // `done` landed but the follow-up read failed: apply the
+                            // streamed result to the target locally and surface the
+                            // read failure after the completed event.
                             const message = readableFailure(reason);
-                            if (alive && epoch.surfaceCurrent(guard)) {
+                            if (alive && epoch.namespaceCurrent(guard) && runtime.isActive(key)) {
                                 const replacement = replacementOf(
                                     result.content,
                                     result.model ?? chosenModel
@@ -1525,41 +1525,28 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                                 api.emit(CHAT_TRANSCRIPT_UPDATED_EVENT, updated);
                             }
                             if (alive && epoch.namespaceCurrent(guard)) {
-                                // Recorded, then surfaced after the completed event
-                                // (see `postSuccessFailure`); the transcript patch
-                                // above already kept the target and later rows.
                                 postSuccessFailure = message;
                             }
                         }
                     }
 
-                    releaseBuffers(requestId);
+                    releaseRun(run, 'completed');
                     const completed: StreamCompletedEvent = {
                         sessionId: announcedId,
                         requestId,
                         text: settledText
                     };
                     api.emit(CHAT_STREAM_COMPLETED_EVENT, completed);
-                    // The read failure is surfaced AFTER the completion's
-                    // "clear the banner" signal (notices plugin), so the operator
-                    // sees the report instead of an instantly erased line.
                     if (postSuccessFailure !== '' && alive && epoch.namespaceCurrent(guard)) {
-                        cells.error.set(postSuccessFailure);
-                        api.emit(CHAT_ERROR_EVENT, {
-                            message: postSuccessFailure
-                        } satisfies NoticeEvent);
+                        reportKeyedFailure(key, postSuccessFailure);
                     }
                 } catch (reason) {
-                    // FAILURE leaves the target and every later row untouched:
-                    // offline nothing was persisted, online the server never
-                    // reported `done`. The banner follows the send's namespace
-                    // rule — only the namespace that started the request sees it.
+                    // FAILURE leaves the target and every later row untouched. The
+                    // banner belongs to this conversation's key in this namespace.
                     if (alive && epoch.namespaceCurrent(guard)) {
-                        const message = readableFailure(reason);
-                        cells.error.set(message);
-                        api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
+                        reportKeyedFailure(key, readableFailure(reason));
                     }
-                    releaseBuffers(requestId);
+                    releaseRun(run, 'failed');
                 }
             };
 
@@ -1675,30 +1662,25 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
             api.command<void, Promise<void>>(CHAT_MESSAGE_SEND_COMMAND, () => send());
             // Replace-only regeneration of one assistant turn. Deliberately NOT
             // wired through `send()`: no draft read/clear, no pending user bubble,
-            // no append, and the write is position-local. It reuses the shared
-            // inflight/cancel/guard buffers (see `regenerate`).
+            // no append, and the write is position-local. It reuses the keyed
+            // runtime's run/cancel/phase locks (see `regenerate`).
             api.command<number, Promise<void>>(CHAT_MESSAGE_REGENERATE_COMMAND, (index) =>
                 regenerate(index)
             );
 
+            /**
+             * Stop the ACTIVE conversation's run only.
+             *
+             * R3: a background A keeps streaming while the operator reads B; the
+             * composer's stop control on B must not abort A, and an idle surface's
+             * stop is a false no-op. `chat.message.cancel` therefore addresses the
+             * run owning the ACTIVE key, never "whatever is in flight anywhere".
+             */
             api.command<void, boolean>(CHAT_MESSAGE_CANCEL_COMMAND, () => {
-                const current = inflight;
+                const current = runtime.run(runtime.activeKey());
                 if (current === null) return false;
-                // A stop that already landed is not a second stop: the control is
-                // winding the stream down, and reporting true again would let a
-                // double-click claim it had cancelled something new.
-                if (current.cancelled) return false;
-                // Flag FIRST, so the settle recognises the abort as a user stop
-                // rather than a provider failure even if the rejection wins the
-                // race; then cancel the request itself.
-                current.cancelled = true;
-                try {
-                    current.controller?.abort();
-                } catch {
-                    // A transport without abort support still resolves; the flag
-                    // keeps the settle on the cancel branch.
-                }
-                return true;
+                // Flag first, then abort; a stop already landed is not a second one.
+                return runtime.cancelRun(current);
             });
 
             // â€”â€”â€” reactive subscriptions (state is truth, events are live-only) â€”â€”
@@ -1738,9 +1720,9 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
 
             return () => {
                 alive = false;
-                // The live target belongs to the dashboard being torn down: drop
-                // it with the plugin (a detached settle returns early at
-                // `releaseBuffers`, so it cannot clear this itself).
+                // The live targets belong to the dashboard being torn down: drop
+                // them with the plugin. Every run's transport is aborted; the core
+                // disposes the keyed store afterwards and revokes its preview URLs.
                 cells.regeneratingIndex.set(null);
                 stopWatch();
                 onModeChange();
@@ -1748,12 +1730,12 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                 onSessionsChange();
                 onActiveSessionChange();
                 onModelChange();
-                const current = inflight;
-                inflight = null;
-                try {
-                    current?.controller?.abort();
-                } catch {
-                    // Teardown: the request is being dropped anyway.
+                for (const current of runtime.allRuns()) {
+                    try {
+                        current.controller?.abort();
+                    } catch {
+                        // Teardown: the request is being dropped anyway.
+                    }
                 }
             };
         }

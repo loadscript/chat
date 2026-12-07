@@ -1,13 +1,15 @@
-// WCAG 2.1 contrast guard for the DARK (base `.station`) palette in styles/tokens.css.
+// WCAG 2.2 contrast guard for the DARK (base `.station`) palette in styles/tokens.css.
 //
 // WHY THIS TEST EXISTS: the skin is a colour system nobody in this suite renders, so a
-// palette edit is invisible to every other test — and the current brief is "bright, but
-// still dark", a tradeoff that drifts in both directions. Reverting toward near-black
-// costs nothing mechanically, and lifting the surfaces too far silently turns the
-// workstation into a washed-out midtone with unreadable muted text. Both are pinned
-// numerically here: eleven fg/bg pairs at explicit minimums, plus an absolute
-// luminance ceiling on `--surface` and the surface < raised < text ordering, so
-// "bright dark" cannot become "light" or "flat" without a failure naming the pair.
+// palette edit is invisible to every other test. The brief is now an accessible
+// white/neutral-on-dark scheme: near-white primary text, secondary/placeholder text
+// that still clears 4.5:1 on every surface it actually paints on, and a restrained
+// accent whose focus ring and status use stay above the 3:1 non-text floor. Every
+// pair is pinned at its EXACT measured two-decimal ratio, not merely above a floor:
+// a palette edit has to be made deliberately and this table updated with it. The
+// floors below encode the conformance/design target each pinned ratio serves
+// (normal text >=4.5:1, large/meaningful non-text >=3:1, primary text >=7:1).
+// APCA is not used and no conformance claim is made from it.
 //
 // WHY `node:fs` AND NOT `./tokens.css?raw`: vitest stubs CSS requests (default
 // `test.css: false`), so a raw import yields an empty string; see
@@ -73,7 +75,7 @@ const mix = (a: Channels, percent: number, b: Channels): Channels => {
     return a.map((channel, index) => Math.round(channel * n + b[index] * (1 - n))) as Channels;
 };
 
-/** WCAG 2.1 relative luminance. */
+/** WCAG 2.2 relative luminance (the same formula WCAG 2.1 uses). */
 const luminance = ([r, g, b]: Channels): number => {
     // Each channel is linearised, then weighted by the eye's sensitivity to it.
     const linear = (channel: number): number => {
@@ -83,7 +85,7 @@ const luminance = ([r, g, b]: Channels): number => {
     return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
 };
 
-/** WCAG 2.1 contrast ratio, always expressed as >= 1 regardless of which side is lighter. */
+/** WCAG 2.2 contrast ratio, always expressed as >= 1 regardless of which side is lighter. */
 const contrast = (fg: Channels, bg: Channels): number => {
     const a = luminance(fg);
     const b = luminance(bg);
@@ -101,6 +103,8 @@ describe('the dark palette clears its contrast floor and stays dark', () => {
     const block = darkBlock();
     const surface = decode(hexOf(block, 'surface'));
     const raised = decode(hexOf(block, 'raised'));
+    const line = decode(hexOf(block, 'line'));
+    const lineStrong = decode(hexOf(block, 'line-strong'));
     const text = decode(hexOf(block, 'text'));
     const muted = decode(hexOf(block, 'muted'));
     const accent = decode(hexOf(block, 'accent'));
@@ -114,41 +118,106 @@ describe('the dark palette clears its contrast floor and stays dark', () => {
     // percentages mirror the call sites, and the `reads the same tint percentages` test
     // below fails if a stylesheet moves without this guard moving with it.
     const tints = {
-        danger: mix(danger, 12, surface), // base.css:288 / transcript.css:60
-        warn: mix(warn, 14, surface), // base.css:282
-        system: mix(system, 6, surface), // transcript.css:157 (6% over transparent, on surface)
-        accentSoft: mix(accent, accentSoftPercent(block), surface) // tokens.css:38
+        // base.css:303 (danger button) / transcript.css:69 (error banner)
+        danger12: mix(danger, 12, surface),
+        // base.css:297 (warning button)
+        warn14: mix(warn, 14, surface),
+        // composer.css:283 (listening/stop dock)
+        warn16: mix(warn, 16, surface),
+        // tokens.css:42 (--accent-soft: selected rows, active buttons, live readouts)
+        accentSoft: mix(accent, accentSoftPercent(block), surface),
+        // base.css:327 (.btn.is-active)
+        active24: mix(accent, 24, surface),
+        // sessions.css:190 (the preload picker strip)
+        pick10: mix(accent, 10, surface),
+        // transcript.css:202 (leading system turn)
+        system6: mix(system, 6, surface)
     };
 
-    // label -> [foreground, background, minimum ratio]. Minimums sit above the WCAG AA
-    // body-text floor (4.5:1) because this is a dense, monospace operator UI read at 11-13px.
-    const pairs: Array<[string, Channels, Channels, number]> = [
-        ['--text on --surface', text, surface, 12],
-        ['--text on --raised', text, raised, 10],
-        ['--muted on --surface', muted, surface, 6.5],
-        ['--muted on --raised', muted, raised, 6],
-        ['--accent on --surface', accent, surface, 8],
-        ['--assistant on --surface', assistant, surface, 8],
-        ['--danger on danger 12% tint', danger, tints.danger, 5.5],
-        ['--warn on warn 14% tint', warn, tints.warn, 5.5],
-        [`--text on --accent-soft (${accentSoftPercent(block)}%)`, text, tints.accentSoft, 7],
-        [`--accent on --accent-soft (${accentSoftPercent(block)}%)`, accent, tints.accentSoft, 4.5],
-        ['--muted on system 6% tint', muted, tints.system, 6]
+    // Each row is [label, foreground, background, EXACT two-decimal ratio, design
+    // floor]. The exact ratio is the assertion; the floor states why that pair is in
+    // the table (body text 7:1 target, normal/secondary text 4.5:1, meaningful
+    // non-text 3:1, status text on its own tint 5.5:1).
+    const pairs: Array<[string, Channels, Channels, number, number]> = [
+        // Primary/near-white text on every surface it is painted on.
+        ['--text on --surface', text, surface, 16.14, 7],
+        ['--text on --raised', text, raised, 14.36, 7],
+        ['--text on --accent-soft', text, tints.accentSoft, 9.94, 7],
+        ['--text on .btn.is-active (24%)', text, tints.active24, 9.5, 7],
+        ['--text on preload picker (10%)', text, tints.pick10, 13.35, 7],
+        ['--text on warn 14% tint', text, tints.warn14, 11.81, 7],
+        ['--text on danger 12% tint', text, tints.danger12, 13.03, 7],
+
+        // Secondary/placeholder text: .field::placeholder and .composer__input::placeholder
+        // both paint --muted, so every surface those fields can sit on is covered here.
+        ['--muted (placeholder) on --surface', muted, surface, 9, 4.5],
+        ['--muted (placeholder) on --raised', muted, raised, 8, 4.5],
+        ['--muted on --accent-soft', muted, tints.accentSoft, 5.54, 4.5],
+        ['--muted on preload picker (10%)', muted, tints.pick10, 7.44, 4.5],
+        ['--muted on warn 16% tint', muted, tints.warn16, 6.29, 4.5],
+        ['--muted on danger 12% tint', muted, tints.danger12, 7.26, 4.5],
+        ['--muted on system 6% tint', muted, tints.system6, 8.11, 4.5],
+
+        // Accent: text, icons and the focus ring. The ring is drawn on every one of
+        // these surfaces, so it must clear 3:1 everywhere (all rows here also clear
+        // the 4.5:1 normal-text floor, which the accent-as-label use needs).
+        ['--accent on --surface', accent, surface, 9.71, 4.5],
+        ['--accent on --raised', accent, raised, 8.63, 4.5],
+        ['--accent on --accent-soft', accent, tints.accentSoft, 5.98, 4.5],
+        ['--accent on .btn.is-active (24%)', accent, tints.active24, 5.71, 4.5],
+        ['--accent on preload picker (10%)', accent, tints.pick10, 8.03, 4.5],
+        ['--accent on warn 14% tint', accent, tints.warn14, 7.1, 4.5],
+        ['--accent on warn 16% tint', accent, tints.warn16, 6.79, 4.5],
+        ['--accent on danger 12% tint', accent, tints.danger12, 7.83, 4.5],
+        ['--accent on system 6% tint', accent, tints.system6, 8.74, 4.5],
+
+        // Role rails / status text.
+        ['--assistant on --surface', assistant, surface, 12.16, 4.5],
+        ['--assistant on --raised', assistant, raised, 10.82, 4.5],
+        ['--assistant on --accent-soft', assistant, tints.accentSoft, 7.49, 4.5],
+        ['--danger on --surface', danger, surface, 8.82, 4.5],
+        ['--danger on danger 12% tint', danger, tints.danger12, 7.11, 5.5],
+        ['--warn on --surface', warn, surface, 11.15, 4.5],
+        ['--warn on warn 14% tint', warn, tints.warn14, 8.16, 5.5],
+        ['--warn on warn 16% tint', warn, tints.warn16, 7.79, 5.5],
+
+        // Meaningful non-text: the control/icon boundary token. Only surfaces where
+        // --line-strong is actually used as a control boundary are pinned; selected
+        // tinted rows take --accent for the frame (its accent-soft row is above).
+        ['--line-strong on --surface', lineStrong, surface, 3.91, 3],
+        ['--line-strong on --raised', lineStrong, raised, 3.48, 3],
+        ['--line-strong on preload picker (10%)', lineStrong, tints.pick10, 3.24, 3],
+        ['--line-strong on danger 12% tint', lineStrong, tints.danger12, 3.16, 3]
     ];
 
-    it.each(pairs)('%s', (label, fg, bg, min) => {
+    it.each(pairs)('%s', (label, fg, bg, ratio, floor) => {
         const measured = round(contrast(fg, bg));
-        // The message names the pair, both resolved colours and the measured ratio: a
-        // failure has to say what to fix, not just that a number was too small.
+        // The exact pin: a palette tweak must be intentional, not silently absorbed.
         expect(
             measured,
-            `${label}: ${measured.toFixed(2)}:1 < ${min}:1 (${toHex(fg)} on ${toHex(bg)})`
-        ).toBeGreaterThanOrEqual(min);
+            `${label}: ${measured.toFixed(2)}:1 != pinned ${ratio.toFixed(2)}:1 (${toHex(fg)} on ${toHex(bg)})`
+        ).toBe(ratio);
+        // And the pinned ratio must still serve the pair's conformance/design floor.
+        expect(
+            ratio,
+            `${label}: pinned ${ratio.toFixed(2)}:1 < ${floor}:1 (${toHex(fg)} on ${toHex(bg)})`
+        ).toBeGreaterThanOrEqual(floor);
+    });
+
+    it('documents the quiet separator instead of claiming it meets 3:1', () => {
+        // --line is DECORATIVE: panel edges, hairlines, chips. It is intentionally
+        // below the non-text floor; control boundaries use --line-strong above. This
+        // test exists so a future "just darken --line" sweep does not turn every
+        // hairline into chrome, and so nobody cites these values as conformance.
+        expect(round(contrast(line, surface))).toBe(1.5);
+        expect(round(contrast(line, raised))).toBe(1.34);
+        expect(contrast(line, surface)).toBeLessThan(3);
+        expect(contrast(line, raised)).toBeLessThan(3);
     });
 
     it('still reads as a dark theme, not a washed-out midtone', () => {
-        // Absolute ceiling: near-black was 0.0064, the brightened surface is 0.0185.
-        // Crossing 0.05 means the base is a midtone and "dark theme" is a lie.
+        // Absolute ceiling: the neutral graphite surface is 0.0085. Crossing 0.05
+        // means the base is a midtone and "dark theme" is a lie.
         expect(round(luminance(surface))).toBeLessThan(0.05);
 
         // Ordering: surface < raised < text. A palette that flattens these three loses
@@ -163,7 +232,7 @@ describe('the dark palette clears its contrast floor and stays dark', () => {
     it('keeps the role-rail twins identical to their source tokens', () => {
         // transcript.css paints user turns with --user and system turns with --system;
         // both are deliberately the accent/muted colour, and a divergence shows up as
-        // two different teals in one transcript.
+        // two different rails in one transcript.
         expect(hexOf(block, 'user')).toBe(hexOf(block, 'accent'));
         expect(hexOf(block, 'system')).toBe(hexOf(block, 'muted'));
     });
@@ -175,11 +244,36 @@ describe('the dark palette clears its contrast floor and stays dark', () => {
             ['base.css', 'color-mix(in srgb, var(--danger) 12%, var(--surface))'],
             ['transcript.css', 'color-mix(in srgb, var(--danger) 12%, var(--surface))'],
             ['base.css', 'color-mix(in srgb, var(--warn) 14%, var(--surface))'],
-            ['transcript.css', 'color-mix(in srgb, var(--system) 6%, transparent)']
+            ['composer.css', 'color-mix(in srgb, var(--warn) 16%, var(--surface))'],
+            ['base.css', 'color-mix(in srgb, var(--accent) 24%, var(--surface))'],
+            ['sessions.css', 'color-mix(in srgb, var(--accent) 10%, var(--surface))'],
+            ['transcript.css', 'color-mix(in srgb, var(--system) 6%, transparent)'],
+            ['transcript.css', 'color-mix(in srgb, var(--accent) 22%, var(--surface))']
         ];
         const offenders = declarations
             .filter(([file, declaration]) => !readFileSync(join(__dirname, 'styles', file), 'utf-8').includes(declaration))
             .map(([file, declaration]) => `${file}: ${declaration}`);
         expect(offenders).toEqual([]);
+    });
+
+    it('paints placeholder and secondary text with the measured --muted token', () => {
+        // The ratio rows above are only real if the rendered placeholders still use the
+        // token. Both shared/feature placeholders are declared once, here.
+        const fieldSource = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf-8').replace(
+            /\/\*[\s\S]*?\*\//g,
+            ''
+        );
+        expect(/\.station \.field::placeholder \{[^}]*color: var\(--muted\)/.test(fieldSource)).toBe(
+            true
+        );
+        const composerSource = readFileSync(join(__dirname, 'styles', 'composer.css'), 'utf-8').replace(
+            /\/\*[\s\S]*?\*\//g,
+            ''
+        );
+        expect(
+            /\.station \.composer__input::placeholder \{[^}]*color: var\(--muted\)/.test(
+                composerSource
+            )
+        ).toBe(true);
     });
 });

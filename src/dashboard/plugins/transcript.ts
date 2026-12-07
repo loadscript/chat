@@ -44,7 +44,6 @@ import {
 } from '../attachments';
 import {
     CHAT_AUTOSCROLL_TOGGLE_COMMAND,
-    CHAT_ACTIVITY_SERVICE,
     CHAT_CELLS_SERVICE,
     CHAT_COMPOSER_FOCUS_COMMAND,
     CHAT_EPOCH_SERVICE,
@@ -56,12 +55,12 @@ import {
     CHAT_MESSAGE_ROLE_COMMAND,
     CHAT_MESSAGE_UPDATE_COMMAND,
     CHAT_NOTICE_EVENT,
+    CHAT_RUNTIME_SERVICE,
     CHAT_SESSION_SELECTED_EVENT,
     CHAT_SESSION_CREATED_EVENT,
     CHAT_TRANSCRIPT_UPDATED_EVENT,
     CHAT_TURN_TOGGLE_COMMAND,
     PLUGIN_IDS,
-    type ChatActivity,
     type ChatCells,
     type ChatEpoch,
     type ChatGuard,
@@ -74,6 +73,7 @@ import {
     type SessionSelectedEvent,
     type TranscriptUpdatedEvent
 } from '../contract';
+import type { ChatRuntime } from '../runtime';
 import {
     defaultCollapsedIndices,
     isRegenerating,
@@ -121,17 +121,22 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
         setup(api) {
             const cells = api.getService<ChatCells>(CHAT_CELLS_SERVICE);
             const epoch = api.getService<ChatEpoch>(CHAT_EPOCH_SERVICE);
-            const activity = api.getService<ChatActivity>(CHAT_ACTIVITY_SERVICE);
+            const runtime = api.getService<ChatRuntime>(CHAT_RUNTIME_SERVICE);
             let alive = true;
 
             const storeFor = (mode: ChatMode) =>
                 namespaceStore(config, mode, cells.providerBase.get());
 
-            /** Write the banner + announce it (the shared failure surface). */
-            const report = (reason: unknown): void => {
+            /**
+             * Report a failure against the conversation it belongs to (R3). The key
+             * is the ACTIVE key for a user command; the runtime projects/ignores it
+             * by surface, and the notice mirror only writes `chat.error` while the
+             * key is active.
+             */
+            const report = (key: string, reason: unknown): void => {
                 const message = readableFailure(reason);
-                cells.error.set(message);
-                api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
+                runtime.setError(key, message);
+                api.emit(CHAT_ERROR_EVENT, { message, key } satisfies NoticeEvent);
             };
 
             /**
@@ -153,13 +158,14 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
             const applyRewrite = (
                 record: ConversationRecord,
                 guard: ChatGuard,
+                key: string,
                 focusIndex?: number
             ): void => {
                 if (!alive || !epoch.namespaceCurrent(guard)) return;
                 const frozen: readonly ChatMessage[] = Object.freeze([...record.messages]);
                 if (
                     cells.activeSessionId.get() === record.conversationId &&
-                    epoch.surfaceCurrent(guard)
+                    runtime.isActive(key)
                 ) {
                     cells.transcript.set(frozen);
                     // A rewrite can shift indices (a deletion, a role swap that
@@ -186,7 +192,7 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                 cells.sessions.set((previous) =>
                     mergeSummary(previous, summaryFromRecord(record))
                 );
-                cells.error.set('');
+                runtime.setError(key, '');
                 const updated: TranscriptUpdatedEvent = {
                     sessionId: record.conversationId,
                     turnCount: frozen.length
@@ -208,10 +214,10 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
             const copyTurnText = async (content: string): Promise<boolean> => {
                 try {
                     const copied = await writeClipboard(content);
-                    if (alive && copied) cells.error.set('');
+                    if (alive && copied) runtime.setError(runtime.activeKey(), '');
                     return copied;
                 } catch (reason) {
-                    if (alive) report(reason);
+                    if (alive) report(runtime.activeKey(), reason);
                     return false;
                 }
             };
@@ -241,32 +247,30 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                 // A new-chat surface has no record to rewrite: the oracle returned
                 // on `!record` (:3571, :3823).
                 if (sessionId === null) return;
+                const key = runtime.activeKey();
                 // A live regeneration owns this record: it snapshots the transcript
                 // now and writes that snapshot back when the stream settles, so a
                 // rewrite here would be silently reverted (or, worse, resurrect a
-                // row the user just removed). The core clears the target on a
-                // session switch, so this blocks only the visible surface.
+                // row the user just removed). The runtime target is keyed, so a
+                // background regeneration in another conversation never blocks this.
                 if (isRegenerating(cells)) return;
-                if (activity.isBusy('saving')) return;
+                if (runtime.isBusy(key, 'saving')) return;
                 const guard = epoch.capture();
                 const mode: ChatMode = cells.mode.get() === 'offline' ? 'offline' : 'online';
                 // Pinned BEFORE the first await: the rewrite always lands in the
                 // namespace that asked for it.
                 const store = storeFor(mode);
-                activity.begin('saving');
+                runtime.beginPhase(key, 'saving');
                 try {
                     const record = await store.replace(sessionId, { messages });
-                    applyRewrite(record, guard, focusIndex);
+                    applyRewrite(record, guard, key, focusIndex);
                 } catch (reason) {
-                    if (alive && epoch.namespaceCurrent(guard)) report(reason);
+                    if (alive && epoch.namespaceCurrent(guard)) report(key, reason);
                 } finally {
-                    // EPOCH-GATED RELEASE (the oracle gates every `finally` the same
-                    // way: :3599 for the edit, :3787 for the rename). A mode switch
-                    // calls `activity.reset()` for the NEW namespace, so the count this
-                    // flow took is already gone; a stale `end()` there would decrement
-                    // the count the new namespace just took and strand `chat.status` at
-                    // 'idle' while a real save is still running.
-                    if (alive && epoch.namespaceCurrent(guard)) activity.end('saving');
+                    // NOT epoch-gated: the save count belongs to THIS conversation,
+                    // so a mode switch must not strand its key 'saving' forever (see
+                    // plugins/sessions.ts `releasePhase`).
+                    if (alive) runtime.endPhase(key, 'saving');
                 }
             };
 
@@ -283,7 +287,7 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                 if (existing.role === target) return Promise.resolve();
                 // Regeneration owns the record until its settle (see `rewriteHistory`).
                 if (isRegenerating(cells)) return Promise.resolve();
-                if (activity.isBusy('saving')) return Promise.resolve();
+                if (runtime.isBusy(runtime.activeKey(), 'saving')) return Promise.resolve();
                 const next: ChatMessage[] = transcript.map((message, candidate) =>
                     candidate === index
                         ? switchMessageRole(message, target, cells.model.get())
@@ -300,7 +304,7 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                 if (!target || target.role === 'system') return Promise.resolve();
                 // Regeneration owns the record until its settle (see `rewriteHistory`).
                 if (isRegenerating(cells)) return Promise.resolve();
-                if (activity.isBusy('saving')) return Promise.resolve();
+                if (runtime.isBusy(runtime.activeKey(), 'saving')) return Promise.resolve();
                 const next: ChatMessage[] = transcript.filter(
                     (_, candidate) => candidate !== index
                 );
@@ -319,7 +323,7 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                 if (cells.activeSessionId.get() === null) return Promise.resolve();
                 // Regeneration owns the record until its settle (see `rewriteHistory`).
                 if (isRegenerating(cells)) return Promise.resolve();
-                if (activity.isBusy('saving')) return Promise.resolve();
+                if (runtime.isBusy(runtime.activeKey(), 'saving')) return Promise.resolve();
                 const transcript = cells.transcript.get();
                 const next: ChatMessage[] = [
                     ...transcript,
@@ -343,7 +347,7 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                 }
                 // Regeneration owns the record until its settle (see `rewriteHistory`).
                 if (isRegenerating(cells)) return Promise.resolve();
-                if (activity.isBusy('saving')) return Promise.resolve();
+                if (runtime.isBusy(runtime.activeKey(), 'saving')) return Promise.resolve();
                 const transcript = cells.transcript.get();
                 // ——— recorded user-turn attachments: the same exactly-once rule ———
                 // The composer refuses a duplicate marker, and the history editor
@@ -364,7 +368,10 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                 const reconciled = reconcileAttachmentMarkers(text, existingAttachments);
                 if (reconciled.duplicates.length > 0) {
                     if (alive) {
-                        report(new Error(duplicateAttachmentMarkerMessage(reconciled.duplicates)));
+                        report(
+                            runtime.activeKey(),
+                            new Error(duplicateAttachmentMarkerMessage(reconciled.duplicates))
+                        );
                     }
                     return Promise.resolve();
                 }
@@ -430,8 +437,10 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                     return null;
                 }
                 // A second create must not race the prompt-persist or another fork
-                // (:3693 â€” the oracle's `deleting() || savingSystemPrompt()` guard).
-                if (activity.isBusy('saving')) return null;
+                // (:3693 — the oracle's `deleting() || savingSystemPrompt()` guard).
+                // The lock is the SOURCE conversation's save phase, keyed under R3.
+                const key = runtime.activeKey();
+                if (runtime.isBusy(key, 'saving')) return null;
                 const transcript = cells.transcript.get();
                 const target = transcript[index];
                 // Forking a system turn is meaningless: the leading block comes with
@@ -439,13 +448,14 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                 if (!target || target.role === 'system') return null;
 
                 const guard = epoch.capture();
+                const selection = runtime.beginSelection();
                 const mode: ChatMode = cells.mode.get() === 'offline' ? 'offline' : 'online';
                 const providerBase = cells.providerBase.get();
                 // The fork's create + read-back both belong to the pinned namespace:
                 // a mid-request switch must not lose the branch from the mode that
                 // forked it (:3705-3712).
                 const store = storeFor(mode);
-                activity.begin('saving');
+                runtime.beginPhase(key, 'saving');
                 try {
                     const prefix: ChatMessage[] = [...transcript.slice(0, index + 1)];
                     const row = cells.sessions.get().find(
@@ -458,23 +468,22 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                         messages: prefix,
                         model: row?.model || cells.model.get()
                     });
-                    // No follow-up read: the store's `create` already answers with the
-                    // canonical record (it performs the id-only POST, tracks the id, then
-                    // reads the record back — services/conversations.ts:157-166), which is
-                    // the oracle's `requestAssistantRecord` step done once, not twice.
+                    // No follow-up read: the store's `create` answers with the
+                    // canonical record (services/conversations.ts:157-166).
                     if (!alive) return forkRecord.conversationId;
-                    // A stale settle: the branch is persisted in its own namespace
-                    // and shows up there on reload, but the other mode's sidebar and
-                    // surface own themselves now (:3713-3716).
                     if (!epoch.namespaceCurrent(guard)) return forkRecord.conversationId;
 
                     // The new branch goes FIRST (it is the most recently created
-                    // conversation), then becomes the active surface for
-                    // continuation (:3717-3729).
+                    // conversation), and the row is merged even when a newer
+                    // selection won — only the surface adoption is gated.
                     const summary = summaryFromRecord(forkRecord);
                     cells.sessions.set((previous) => mergeSummary(previous, summary));
-                    // The fork's recorded model is adopted and remembered (the
-                    // oracle did both explicitly, :3722-3723).
+                    if (!runtime.selectionCurrent(selection)) return forkRecord.conversationId;
+                    // A fork is a navigation intent: activate its own surface, then
+                    // adopt the canonical record (a source-session fork never carries
+                    // the source's composer draft).
+                    runtime.adoptSession(forkRecord.conversationId);
+                    // The fork's recorded model is adopted and remembered (:3722-3723).
                     cells.model.set(forkRecord.model);
                     const frozen: readonly ChatMessage[] = Object.freeze([
                         ...forkRecord.messages
@@ -482,12 +491,9 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                     cells.transcript.set(frozen);
                     cells.collapsedTurns.set(defaultCollapsedIndices(frozen));
                     cells.usage.set(forkRecord.usage ?? null);
-                    cells.systemDraft.set('');
-                    cells.editingSystem.set(false);
                     cells.editingIndex.set(null);
                     cells.autoscroll.set(true);
                     cells.drawerOpen.set(false);
-                    cells.error.set('');
                     cells.activeSessionId.set(forkRecord.conversationId);
 
                     const createdEvent: SessionCreatedEvent = {
@@ -510,21 +516,16 @@ export function createTranscriptPlugin(options: ChatPluginOptions = {}): Dashboa
                     api.emit(CHAT_NOTICE_EVENT, notice);
                     return forkRecord.conversationId;
                 } catch (reason) {
-                    if (alive && epoch.namespaceCurrent(guard)) report(reason);
+                    if (alive && epoch.namespaceCurrent(guard)) report(key, reason);
                     return null;
                 } finally {
-                    // EPOCH-GATED RELEASE, same rule as `rewriteHistory` above and the
-                    // oracle's :3599/:3787 finallys: after `activity.reset()` the count
-                    // this fork took belongs to the namespace that was left, and a stale
-                    // end() would zero the new namespace's live save.
-                    if (alive && epoch.namespaceCurrent(guard)) activity.end('saving');
+                    // NOT epoch-gated: the save count belongs to the conversation
+                    // that forked, in the namespace that asked for it, and a stale
+                    // settle must still release its OWN key (see plugins/sessions.ts
+                    // `releasePhase`).
+                    if (alive) runtime.endPhase(key, 'saving');
                 }
             });
-
-            // â€”â€”â€” pure view-state commands â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”â€”
-            // Fold/unfold one turn. Immutable set, no request ever
-            // (components/ChatAssistantApp.tsx:4272-4280). -1 is accepted because
-            // that is the system-prompt DRAFT turn's sentinel.
             api.command<number, void>(CHAT_TURN_TOGGLE_COMMAND, (index) => {
                 if (typeof index !== 'number' || Number.isNaN(index)) return;
                 cells.collapsedTurns.set((previous) =>

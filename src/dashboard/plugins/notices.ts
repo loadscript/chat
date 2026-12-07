@@ -33,12 +33,14 @@
 //
 // NO REACT, NO JSX, NO DOM.
 import type { DashboardPlugin } from '@rightless/dashboards';
+import type { ChatRuntime } from '../runtime';
 import {
     CHAT_CELLS_SERVICE,
     CHAT_ERROR_EVENT,
     CHAT_NOTICE_DISMISS_COMMAND,
     CHAT_NOTICE_EVENT,
     CHAT_NOTICES_SERVICE,
+    CHAT_RUNTIME_SERVICE,
     CHAT_STREAM_COMPLETED_EVENT,
     CHAT_TRANSCRIPT_UPDATED_EVENT,
     PLUGIN_IDS,
@@ -117,6 +119,7 @@ export function createNoticesPlugin(options: NoticesPluginOptions = {}): Dashboa
         requires: [PLUGIN_IDS.chatCore],
         setup(api) {
             const cells = api.getService<ChatCells>(CHAT_CELLS_SERVICE);
+            const runtime = api.getService<ChatRuntime>(CHAT_RUNTIME_SERVICE);
             const feed = createNoticeFeed();
             api.service<ChatNoticeFeed>(CHAT_NOTICES_SERVICE, feed);
 
@@ -157,6 +160,10 @@ export function createNoticesPlugin(options: NoticesPluginOptions = {}): Dashboa
                 if (!alive) return;
                 const text = (payload?.message ?? '').trim();
                 if (!text) return;
+                // R3: a conversation-scoped failure belongs to its key. The runtime
+                // has already stored it there; mirroring it into `chat.error` would
+                // paint a BACKGROUND conversation's failure over the open one.
+                if (payload.key !== undefined && !runtime.isActive(payload.key)) return;
                 cells.error.set(text);
             });
 
@@ -175,14 +182,31 @@ export function createNoticesPlugin(options: NoticesPluginOptions = {}): Dashboa
             // prompt save announces (plugins/transcript.ts:371, plugins/sessions.ts:237).
             const onCompleted = api.on<StreamCompletedEvent>(
                 CHAT_STREAM_COMPLETED_EVENT,
-                (): void => {
-                    if (alive) cells.error.set('');
+                (payload): void => {
+                    if (!alive) return;
+                    // A background run completing must not clear the banner of the
+                    // chat in front of the operator: only the completed
+                    // conversation's own surface may retire its error.
+                    if (payload.sessionId !== (cells.activeSessionId.get() ?? '')) return;
+                    // Clear BOTH: the keyed entry (future projections) and the cell
+                    // (the banner on screen, which may hold a global failure that was
+                    // never stored under a conversation key).
+                    cells.error.set('');
+                    runtime.setError(runtime.activeKey(), '');
                 }
             );
             const onTranscriptUpdated = api.on<TranscriptUpdatedEvent>(
                 CHAT_TRANSCRIPT_UPDATED_EVENT,
-                (): void => {
-                    if (alive) cells.error.set('');
+                (payload): void => {
+                    if (!alive) return;
+                    // Same rule as the completed event: a rewrite in A is not a
+                    // success for B's banner.
+                    if (payload.sessionId !== (cells.activeSessionId.get() ?? '')) return;
+                    // Clear BOTH: the keyed entry (future projections) and the cell
+                    // (the banner on screen, which may hold a global failure that was
+                    // never stored under a conversation key).
+                    cells.error.set('');
+                    runtime.setError(runtime.activeKey(), '');
                 }
             );
 
@@ -205,7 +229,12 @@ export function createNoticesPlugin(options: NoticesPluginOptions = {}): Dashboa
             api.command<number | void, number>(CHAT_NOTICE_DISMISS_COMMAND, (id) => {
                 if (id === undefined || id === null) feed.set(NO_NOTICES);
                 else feed.set((previous) => Object.freeze(previous.filter((row) => row.id !== id)));
-                if (alive) cells.error.set('');
+                // The banner acknowledgement is the ACTIVE conversation's: dismiss
+                // must not erase a background conversation's stored error.
+                if (alive) {
+                    cells.error.set('');
+                    runtime.setError(runtime.activeKey(), '');
+                }
                 return feed.get().length;
             });
 

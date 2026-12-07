@@ -25,11 +25,13 @@ import {
     CHAT_PRELOAD_CLEAR_COMMAND,
     CHAT_PRELOAD_SERVICE,
     CHAT_PRELOAD_SET_COMMAND,
+    CHAT_RUNTIME_SERVICE,
     CHAT_SESSION_DELETE_COMMAND,
     CHAT_SESSION_SELECT_COMMAND,
     type ChatCells,
     type ChatPreloadFeed
 } from '../contract';
+import type { ChatRuntime } from '../runtime';
 import {
     PRELOAD_ARM_NO_SESSION_MESSAGE,
     PRELOAD_BUSY_MESSAGE,
@@ -760,13 +762,16 @@ describe('chat preload — online hydration and server writes', () => {
         expect(chat.feed.get().armedTargetId).toBeNull();
         expect(chat.feed.get().applyingTargetId).toBeNull();
         expect(chat.feed.get().applyingPhase).toBe('idle');
-        // ...but the durable write is genuinely still running, so the 'saving'
-        // slot stays taken and a send cannot race it.
-        expect(chat.cells.status.get()).toBe('saving');
-        chat.cells.draft.set('Blocked question');
-        await chat.instance.execute<void, Promise<void>>(CHAT_MESSAGE_SEND_COMMAND);
-        expect(chat.cells.draft.get()).toBe('Blocked question');
-        expect(chat.cells.pending.get()).toBeNull();
+        // ...but the durable write is genuinely still running, so the TARGET'S
+        // 'saving' slot stays taken. R3: that slot is per conversation, so the
+        // visible conv-other surface is NOT busy and its own flows are free — only
+        // a send/regenerate addressed to conv-target would be refused (pinned by
+        // the "blocks send and regenerate" test below, which stays on the target).
+        const runtime = chat.instance.service<ChatRuntime>(CHAT_RUNTIME_SERVICE);
+        const targetKey = runtime.keyFor('online', runtime.sessionSurface('conv-target'));
+
+        expect(runtime.isBusy(targetKey, 'saving')).toBe(true);
+        expect(chat.cells.status.get()).toBe('idle');
         expect(
             chat.transport.calls().filter((call) => call.method === 'POST' && call.url.endsWith('/tasks'))
         ).toEqual([]);
@@ -776,9 +781,11 @@ describe('chat preload — online hydration and server writes', () => {
 
         // The server write landed for ITS target and stayed in its namespace: the
         // open conversation is still the other one, and the committed badge keeps
-        // the target's name (the namespace map is shared by all its targets).
+        // the target's name (the namespace map is shared by all its targets). The
+        // target's lock is released even though it is not the visible surface.
         expect(chat.transport.preloadValueOf('conv-target')).toBe('conv-source');
         expect(chat.cells.activeSessionId.get()).toBe('conv-other');
+        expect(runtime.isBusy(targetKey, 'saving')).toBe(false);
         await vi.waitFor(() => {
             expect(chat.cells.status.get()).toBe('idle');
             expect(chat.feed.get().bindings).toEqual({

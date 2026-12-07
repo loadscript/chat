@@ -37,7 +37,10 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readLocalConversations, upsertLocalConversation } from '../api/offline';
-import type { ConversationRecord } from '../api/conversation';
+import {
+    TRACKED_CONVERSATION_NAMESPACES_KEY,
+    type ConversationRecord
+} from '../api/conversation';
 import type { Dashboard } from '@rightless/dashboards';
 import {
     CHAT_AGENT_CREATE_COMMAND,
@@ -581,7 +584,7 @@ describe('integration: the send pipeline end to end', () => {
         ]);
     });
 
-    it('rolls the pending record back and restores the draft when the provider fails', async () => {
+    it('keeps the pending record and restores the draft when the provider fails (B1)', async () => {
         const server = makeServer({
             mode: 'offline',
             models: ['alpha/flash'],
@@ -602,15 +605,20 @@ describe('integration: the send pipeline end to end', () => {
         expect(readCell<ChatPendingTurn | null>(instance, CHAT_PENDING_STATE)).toBeNull();
         expect(readCell<string>(instance, CHAT_STREAMING_STATE)).toBe('');
         expect(readCell<ChatStatus>(instance, CHAT_STATUS_STATE)).toBe('idle');
-        // The up-front 'pending' record is gone from BOTH the surface and the store:
-        // a generation that never answered leaves no phantom chat behind.
-        expect(readSessions(instance)).toEqual([]);
-        expect(readCell<string | null>(instance, CHAT_ACTIVE_SESSION_STATE)).toBeNull();
-        expect([...server.table.keys()]).toEqual([]);
-        // The rollback contract on the new wire: the failed generation wrote NOTHING to
-        // either plane — the create, the read-back and the rollback are all local-map
-        // operations (so the harness plane saw no conversation traffic at all), and the
-        // only wire request in the scenario is the one provider completion that failed.
+        // B1: the up-front 'pending' record is KEPT. It is the sidebar row that
+        // makes the restored draft/error reachable; deleting it would also delete
+        // the only selectable destination of a first-turn draft. Nothing is
+        // appended to it (the generation never answered).
+        const kept = readSessions(instance);
+        expect(kept).toEqual([
+            expect.objectContaining({ conversationId: 'conv-2', status: 'pending', messageCount: 0 })
+        ]);
+        expect(readCell<string | null>(instance, CHAT_ACTIVE_SESSION_STATE)).toBe('conv-2');
+        expect(server.table.get('conv-2')?.messages).toEqual([]);
+        expect([...server.table.keys()]).toEqual(['conv-2']);
+        // The observable wire contract is unchanged: the failed generation wrote
+        // NOTHING to the harness plane (create/read-back are local-map operations),
+        // and the only wire request in the scenario is the one completion that failed.
         expect(server.wire()).toEqual([]);
         expect(
             server.fetch
@@ -624,8 +632,8 @@ describe('integration: the send pipeline end to end', () => {
             ].sort()
         );
         expect(writesOf(server)).toEqual([]);
-        // The tracked cache is un-dirtied by the rollback, and nothing was appended.
-        expect(readTrackedIds()).toEqual([]);
+        // The kept conversation is tracked (it is the retry destination) and empty.
+        expect(readTrackedIds()).toEqual(['conv-2']);
         expect(server.completionBodies()).toHaveLength(1);
     });
 
@@ -658,6 +666,15 @@ describe('integration: the send pipeline end to end', () => {
         await vi.waitFor(() => {
             expect(readCell<ChatPendingTurn | null>(instance, CHAT_PENDING_STATE)).not.toBeNull();
         });
+        // R3 SYNCHRONIZATION: offline now materializes the pending record BEFORE
+        // the provider dispatch, so `pending` alone no longer proves a stream
+        // exists. Wait for the completion request to be actually open (its body is
+        // logged when fetch is entered, while the response is still gated). Only
+        // then is a stop a real mid-stream cancellation whose partial can be
+        // asserted; cancelling earlier would abort a turn that never dispatched.
+        await vi.waitFor(() => {
+            expect(server.completionBodies()).toHaveLength(1);
+        });
 
         // The stop control while 'sending': it reports that something was in flight.
         expect(instance.execute<void, boolean>(CHAT_MESSAGE_CANCEL_COMMAND)).toBe(true);
@@ -666,24 +683,34 @@ describe('integration: the send pipeline end to end', () => {
         release();
         await sending;
 
-        // `sessionId: ''` is the OFFLINE new-chat rule, not a defect: the browser has no
-        // id for the turn until the completed pair is persisted, so the stream events carry
-        // the request id only (src/dashboard/plugins/source.ts:541-544). The online twin of
-        // this event carries a real session id (plugins/source.test.ts). The `text` is
-        // what the stream had delivered when the abort was observed: the response is held
-        // open, so both frames arrive in the same burst once the gate releases, and the
-        // cancelled event reports that text rather than an empty string — the scenario's
-        // own title, "the partial is kept", in its new spelling.
+        // R3: an OFFLINE first turn now MATERIALIZES an addressable 'pending' record
+        // BEFORE streaming (plugins/source.ts send, first-turn branch), exactly like
+        // online, so every stream event announces that id — not the old empty
+        // placeholder. `makeServer` pins `crypto.randomUUID` to the script's
+        // `createdIds`, so the offline record is exactly 'conv-3'. The rollback then
+        // removes the empty record again (asserted below, and stale-key cleanup is
+        // covered in runtime.test.ts). The `text` is what the stream had delivered
+        // when the abort was observed: the response is held open, so both frames
+        // arrive in the same burst once the gate releases, and the cancelled event
+        // reports that text rather than an empty string — the scenario's own title,
+        // "the partial is kept", in its new spelling.
         expect(payloadsOf(events, CHAT_STREAM_CANCELLED_EVENT)).toEqual([
-            { sessionId: '', requestId: 'request-1', text: 'Half a reply' }
+            { sessionId: 'conv-3', requestId: 'request-1', text: 'Half a reply' }
         ]);
         expect(payloadsOf(events, CHAT_STREAM_COMPLETED_EVENT)).toEqual([]);
         // The retry text is back, and the stopped turn was never persisted.
         expect(readCell<string>(instance, CHAT_DRAFT_STATE)).toBe('Hello assistant');
         expect(readCell<ChatPendingTurn | null>(instance, CHAT_PENDING_STATE)).toBeNull();
         expect(readTranscript(instance)).toEqual([]);
-        // Nothing persisted: the sending (offline) map holds no record at all.
-        expect([...server.table.keys()]).toEqual([]);
+        // B1: the empty pending record is KEPT as the selectable retry row; its
+        // messages stay empty because the stopped turn persisted nothing.
+        expect(readSessions(instance)).toEqual([
+            expect.objectContaining({ conversationId: 'conv-3', status: 'pending', messageCount: 0 })
+        ]);
+        expect(readCell<string | null>(instance, CHAT_ACTIVE_SESSION_STATE)).toBe('conv-3');
+        expect(server.table.get('conv-3')?.messages).toEqual([]);
+        expect([...server.table.keys()]).toEqual(['conv-3']);
+        expect(readTrackedIds()).toEqual(['conv-3']);
         // Nothing was appended and nothing was replaced: the stopped turn wrote to neither
         // plane, and the only requests are the catalog and the held-open completion.
         expect(server.wire()).toEqual([]);
@@ -1191,7 +1218,10 @@ describe('integration: every persisted key the UI owns', () => {
             OFFLINE_STORAGE_KEY,
             SETTINGS_STORAGE_KEY,
             TOOLS_STORAGE_KEY,
-            TRACKED_STORAGE_KEY
+            TRACKED_STORAGE_KEY,
+            // The R3 ownership sidecar beside the compatibility union: the test's
+            // "nothing else" contract now names it, so a future stray key still fails.
+            TRACKED_CONVERSATION_NAMESPACES_KEY
         ].sort());
         expect(readCell<ChatMode>(instance, CHAT_MODE_STATE)).toBe('offline');
     });

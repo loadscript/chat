@@ -508,6 +508,12 @@ describe('settings inside the real composition', () => {
             text: 'stream me then change the base',
             at: expect.any(Number)
         });
+        // R3 SYNCHRONIZATION: `beginRun` takes the keyed sending phase BEFORE the
+        // provider fetch (and before this offline first turn's pending-record
+        // create). Wait for the request itself to exist — `signal` is captured by
+        // the completion route — before asserting it is still open. Replacing the
+        // base any earlier would test a cancellation of a turn that never dialed.
+        await vi.waitFor(() => expect(signal).toBeDefined());
         expect(signal?.aborted).toBe(false);
 
         instance.execute<string>(CHAT_PROVIDER_BASE_SET_COMMAND, 'http://alt.test/v1');

@@ -61,12 +61,14 @@ import type {
 } from 'react';
 import {
     CHAT_ASIDE_OPEN_STATE,
+    CHAT_ATTACHMENTS_SET_COMMAND,
     CHAT_ATTACHMENTS_STATE,
     CHAT_DRAFT_SET_COMMAND,
     CHAT_DRAFT_STATE,
     CHAT_MESSAGE_CANCEL_COMMAND,
     CHAT_MESSAGE_SEND_COMMAND,
     CHAT_MODE_STATE,
+    CHAT_RUNTIME_SERVICE,
     CHAT_STATUS_STATE,
     CHAT_USAGE_STATE,
     type ChatDraftAttachment,
@@ -74,7 +76,7 @@ import {
     type ChatStatus,
     type ChatUsage
 } from '../contract';
-import { useDashboardValue } from '../state-hooks';
+import { useOptionalDashboardService, useDashboardValue } from '../state-hooks';
 import { useWorkbench } from '../workbench';
 import { ChatAttachmentChips } from './ChatAttachmentChips';
 import {
@@ -94,6 +96,7 @@ import {
     removeDraftAttachmentMarker,
     type AttachmentCounters
 } from '../attachments';
+import type { ChatRuntime } from '../runtime';
 import { ModelPicker } from './ModelPicker';
 import { VoiceButton } from './VoiceButton';
 // The md gate (900px) is owned by the chat core's viewport seam, so the composer's
@@ -232,6 +235,10 @@ export const resizeComposerField = (element: HTMLTextAreaElement): void => {
 
 export function ComposerDeck() {
     const instance = useWorkbench();
+    // Optional: a component-only test harness renders this surface without the full
+    // chat graph. Production always provides the keyed runtime; the fallback keeps
+    // the pre-R3 single-cell behaviour for presentational compositions.
+    const runtime = useOptionalDashboardService<ChatRuntime>(CHAT_RUNTIME_SERVICE);
     const draft = useDashboardValue<string>(CHAT_DRAFT_STATE);
     // R4: the staged files. `data === undefined` means the FileReader is still
     // encoding that entry, which gates Send (see `canSend`).
@@ -314,84 +321,86 @@ export function ComposerDeck() {
         }
     }, [draft]);
 
-    // Object URL lifetime: THIS composer owns every preview it created, plus any
-    // preview a restored draft left in the cell (adopted by the second effect).
-    // On unmount:
-    //   1. strip its URLs from the live draft entries, so no revoked URL stays
-    //      referenced in state (a ready entry then renders its safe data-URL
-    //      thumbnail), and
-    //   2. revoke exactly the URLs whose references it stripped.
-    // A URL that is no longer in the cell already left with the in-flight send
-    // snapshot: plugins/source.ts owns it then and releases it on
-    // success/failure/cancel, so releasing it here would revoke a URL the
-    // snapshot may still restore.
+    // Object URL lifetime (R3): THIS composer owns every preview it created, plus
+    // any preview a restored draft already referenced. On unmount it asks the
+    // KEYED runtime to strip each URL from every conversation that references it,
+    // and revokes only the URLs it actually stripped:
+    //   - a URL still staged in A's or B's draft is detached there (its chip falls
+    //     back to the safe data URL), so no revoked URL remains in state;
+    //   - a URL no longer referenced by any entry has already been handed to an
+    //     in-flight send snapshot (plugins/source.ts owns it) and is NOT revoked.
+    // This is the fix for the pre-R3 cleanup, which inspected the single active
+    // cell and could revoke another conversation's URL (or leak it).
     useEffect(
         () => {
             mountedRef.current = true;
             return () => {
                 mountedRef.current = false;
-                // A FileReader completion no longer needs this component (see
-                // finishAttachmentRead): it settles the global cell after unmount,
-                // so no entry can stay 'reading' forever across a remount.
+                // A FileReader completion still settles its CAPTURED key after
+                // unmount (see finishAttachmentRead), so no entry stays 'reading'.
                 const releasing = new Set(ownedPreviewsRef.current);
                 ownedPreviewsRef.current.clear();
-                if (releasing.size === 0) return;
-
-                let current: readonly ChatDraftAttachment[] | null = null;
-                try {
-                    current = instance
-                        .state<readonly ChatDraftAttachment[]>(CHAT_ATTACHMENTS_STATE)
-                        .get();
-                } catch {
-                    // Detached dashboard: no live cell can reference the URL.
-                }
-
-                if (current === null) {
-                    for (const url of releasing) releaseAttachmentPreview(url);
+                if (runtime === null) {
+                    // Presentational fallback: one cell, so the pre-R3 cleanup is
+                    // exact. Strip the URLs this composer owns from the live draft,
+                    // then revoke the ones that were actually referenced there.
+                    let current: readonly ChatDraftAttachment[] | null = null;
+                    try {
+                        current = instance
+                            .state<readonly ChatDraftAttachment[]>(CHAT_ATTACHMENTS_STATE)
+                            .get();
+                    } catch {
+                        current = null;
+                    }
+                    if (current === null) {
+                        for (const url of releasing) releaseAttachmentPreview(url);
+                        return;
+                    }
+                    const referenced = new Set(
+                        current.flatMap((attachment) =>
+                            attachment.previewUrl === undefined ? [] : [attachment.previewUrl]
+                        )
+                    );
+                    const next = current.map((attachment) => {
+                        if (
+                            attachment.previewUrl === undefined ||
+                            !releasing.has(attachment.previewUrl)
+                        ) {
+                            return attachment;
+                        }
+                        const { previewUrl: _revokedPreview, ...rest } = attachment;
+                        return rest;
+                    });
+                    let stripped = true;
+                    if (next.some((entry, index) => entry !== current![index])) {
+                        try {
+                            writeAttachments(next);
+                        } catch {
+                            stripped = false;
+                        }
+                    }
+                    for (const url of releasing) {
+                        if (referenced.has(url) && stripped) releaseAttachmentPreview(url);
+                    }
                     return;
                 }
-
-                const referenced = new Set(
-                    current.flatMap((attachment) =>
-                        attachment.previewUrl === undefined ? [] : [attachment.previewUrl]
-                    )
-                );
-                const next = current.map((attachment) => {
-                    if (
-                        attachment.previewUrl === undefined ||
-                        !releasing.has(attachment.previewUrl)
-                    ) {
-                        return attachment;
-                    }
-                    // Keep the record (and its bytes) intact; only the local
-                    // preview is lost, and attachmentChipThumbnail falls back to a
-                    // safe data URL for a ready raster image.
-                    const { previewUrl: _revokedPreview, ...rest } = attachment;
-
-                    return rest;
-                });
-                let stripped = true;
-                if (next.some((entry, index) => entry !== current[index])) {
-                    try {
-                        writeAttachments(next);
-                    } catch {
-                        // A failed write means the live cell still references the
-                        // URL; revoking it would leave a dead URL in state.
-                        stripped = false;
-                    }
-                }
                 for (const url of releasing) {
-                    if (referenced.has(url) && stripped) releaseAttachmentPreview(url);
+                    try {
+                        if (runtime.detachPreview(url)) releaseAttachmentPreview(url);
+                    } catch {
+                        // Detached dashboard: the runtime is gone with it and its
+                        // dispose already revoked whatever it still referenced.
+                    }
                 }
             };
         },
-        [instance]
+        [runtime]
     );
 
-    // Adopt preview URLs the live draft already references: a failed-send restore
-    // (plugins/source.ts) re-stages records whose URLs this instance did not
-    // create, and a remounted composer finds the previous instance's drafts. The
-    // owner that adopts them is the one that can revoke them on remove/unmount.
+    // Adopt preview URLs the ACTIVE draft already references: a failed-send restore
+    // re-stages records whose URLs this instance did not create, and a remounted
+    // composer finds the previous instance's drafts. The owner that adopts them is
+    // the one that can revoke them on remove/unmount.
     useEffect(() => {
         for (const attachment of attachments) {
             if (attachment.previewUrl !== undefined) {
@@ -399,6 +408,14 @@ export function ComposerDeck() {
             }
         }
     }, [attachments]);
+
+    // A switch to another conversation starts a fresh composer error lifecycle: the
+    // inline reason described the draft that is no longer on screen.
+    const activeKey = runtime?.activeKey() ?? '';
+    useEffect(() => {
+        markerErrorRef.current = '';
+        setAttachmentError('');
+    }, [activeKey]);
 
     // ——— mutations ——————————————————————————————————————————————————————————
     const send = useCallback(() => {
@@ -421,10 +438,25 @@ export function ComposerDeck() {
         instance.state<boolean>(CHAT_ASIDE_OPEN_STATE).set(!asideOpen);
     };
 
-    const writeAttachments = (next: readonly ChatDraftAttachment[]) => {
-        instance.state<readonly ChatDraftAttachment[]>(CHAT_ATTACHMENTS_STATE).set(
-            Object.freeze([...next])
-        );
+    /**
+     * Replace one conversation's staged attachments. Ordinary gestures pass the
+     * active key through the published command (so every keyed write has one
+     * command seam); an async read completion passes the key captured at paste
+     * time and writes the runtime directly, because the operator may have switched
+     * away while the FileReader ran.
+     */
+    const writeAttachments = (next: readonly ChatDraftAttachment[], key = activeKey) => {
+        if (runtime === null) {
+            instance.state<readonly ChatDraftAttachment[]>(CHAT_ATTACHMENTS_STATE).set(
+                Object.freeze([...next])
+            );
+            return;
+        }
+        if (key === runtime.activeKey()) {
+            instance.execute<readonly ChatDraftAttachment[]>(CHAT_ATTACHMENTS_SET_COMMAND, next);
+            return;
+        }
+        runtime.setAttachments(key, Object.freeze([...next]));
     };
 
     /** Release a draft's object URL and forget it from this component's owned set. */
@@ -433,10 +465,15 @@ export function ComposerDeck() {
         releaseDraftAttachmentPreviews([draft]);
     };
 
-    const liveAttachments = (): readonly ChatDraftAttachment[] =>
-        instance.state<readonly ChatDraftAttachment[]>(CHAT_ATTACHMENTS_STATE).get();
+    /** The attachments of one key (active by default). */
+    const liveAttachments = (key = activeKey): readonly ChatDraftAttachment[] =>
+        runtime === null
+            ? instance.state<readonly ChatDraftAttachment[]>(CHAT_ATTACHMENTS_STATE).get()
+            : runtime.snapshot(key).attachments;
 
-    const liveDraft = (): string => instance.state<string>(CHAT_DRAFT_STATE).get();
+    /** The draft text of one key (active by default). */
+    const liveDraft = (key = activeKey): string =>
+        runtime === null ? instance.state<string>(CHAT_DRAFT_STATE).get() : runtime.snapshot(key).draft;
 
     /**
      * Finish one FileReader. The marker/chip were inserted synchronously at the
@@ -444,14 +481,19 @@ export function ComposerDeck() {
      * entry + its marker). A chip removed while reading is simply gone: the
      * completion is ignored, because the draft is the truth.
      */
-    const finishAttachmentRead = (draft: ChatDraftAttachment, result: string | Error) => {
-        // NOT gated on mountedRef: the read was accepted into the GLOBAL draft
-        // cell, so it must settle even if the composer unmounted while it ran.
-        // Otherwise a remount would inherit a `data === undefined` entry forever
-        // and Send would stay disabled. Only React state writes are mount-gated.
+    const finishAttachmentRead = (
+        key: string,
+        draft: ChatDraftAttachment,
+        result: string | Error
+    ) => {
+        // NOT gated on mountedRef and NOT gated on the active key: the read was
+        // accepted into the key captured at paste time, so it must settle in that
+        // conversation even if the composer unmounted or the operator switched
+        // away while it ran. Otherwise a return trip would inherit a
+        // `data === undefined` entry forever and Send would stay disabled.
         let current: readonly ChatDraftAttachment[];
         try {
-            current = liveAttachments();
+            current = liveAttachments(key);
         } catch {
             // Detached dashboard: the draft state is gone, but the object URL this
             // batch created is not. Release it before dropping the completion.
@@ -465,7 +507,7 @@ export function ComposerDeck() {
         const fail = (message: string) => {
             const { kept, removed } = removeDraftAttachment(current, entry.id);
             try {
-                writeAttachments(kept);
+                writeAttachments(kept, key);
             } catch {
                 // Detached dashboard: no state survives; still reclaim the URL.
                 releaseDraftAttachmentPreviews([entry]);
@@ -474,13 +516,18 @@ export function ComposerDeck() {
             if (removed !== undefined) releaseOwnedPreview(removed);
             else releaseDraftAttachmentPreviews([entry]);
             try {
-                const text = liveDraft();
+                const text = liveDraft(key);
                 const nextText = removeDraftAttachmentMarker(text, entry.marker);
-                if (nextText !== text) instance.execute<string>(CHAT_DRAFT_SET_COMMAND, nextText);
+                if (nextText !== text) {
+                    if (runtime === null) instance.execute<string>(CHAT_DRAFT_SET_COMMAND, nextText);
+                    else runtime.setDraft(key, nextText);
+                }
             } catch {
                 // Detached dashboard: the marker/text state is gone with it.
             }
-            if (mountedRef.current) setAttachmentError(message);
+            if (mountedRef.current && (runtime === null || runtime.activeKey() === key)) {
+                setAttachmentError(message);
+            }
         };
 
         if (result instanceof Error) {
@@ -500,7 +547,8 @@ export function ComposerDeck() {
 
         try {
             writeAttachments(
-                current.map((candidate) => (candidate.id === entry.id ? outcome.draft : candidate))
+                current.map((candidate) => (candidate.id === entry.id ? outcome.draft : candidate)),
+                key
             );
         } catch {
             releaseDraftAttachmentPreviews([entry]);
@@ -520,6 +568,10 @@ export function ComposerDeck() {
      */
     const addFiles = (files: readonly File[]) => {
         if (files.length === 0) return;
+        // The surface key is captured at the GESTURE: every marker, chip and
+        // FileReader completion below belongs to this conversation, even if the
+        // operator switches away before the read finishes.
+        const key = activeKey;
         // A new gesture is an intentional error reset: whatever the previous batch
         // (or a duplicated marker) reported is superseded by this attempt's result.
         markerErrorRef.current = '';
@@ -530,8 +582,8 @@ export function ComposerDeck() {
             return;
         }
 
-        const existing = liveAttachments();
-        const text = liveDraft();
+        const existing = liveAttachments(key);
+        const text = liveDraft(key);
         const batch = planDraftAttachmentBatch({
             files,
             existing,
@@ -551,7 +603,7 @@ export function ComposerDeck() {
             if (draft.previewUrl !== undefined) ownedPreviewsRef.current.add(draft.previewUrl);
         }
         const nextAttachments = [...existing, ...batch.drafts];
-        writeAttachments(Object.freeze(nextAttachments));
+        writeAttachments(Object.freeze(nextAttachments), key);
         caretRef.current = batch.caret;
         instance.execute<string>(CHAT_DRAFT_SET_COMMAND, batch.text);
 
@@ -571,9 +623,10 @@ export function ComposerDeck() {
             const file = files[index];
             if (file === undefined) return;
             void readDraftAttachmentFile(file).then(
-                (data) => finishAttachmentRead(draft, data),
+                (data) => finishAttachmentRead(key, draft, data),
                 (reason: unknown) =>
                     finishAttachmentRead(
+                        key,
                         draft,
                         reason instanceof Error ? reason : new Error(attachmentErrorMessage(reason))
                     )

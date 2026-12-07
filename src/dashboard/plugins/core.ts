@@ -45,6 +45,8 @@ import { loadAssistantSettings, saveAssistantSettings } from '../../api/offline'
 import { isExcludedChatMessage } from '../../api/conversation';
 import type { ConversationRecord, ConversationSummary } from '../../api/conversation';
 import { createToolStore } from '../services/registries';
+import { createChatRuntime, isNewSurface, type ChatRuntime } from '../runtime';
+import { releaseAttachmentPreview } from '../attachments';
 import {
     CHAT_ACTIVITY_SERVICE,
     CHAT_AGENT_STATE,
@@ -71,6 +73,7 @@ import {
     CHAT_PENDING_STATE,
     CHAT_PROVIDER_BASE_STATE,
     CHAT_REGENERATING_INDEX_STATE,
+    CHAT_RUNTIME_SERVICE,
     CHAT_SESSIONS_STATE,
     CHAT_SIDEBAR_TAB_STATE,
     CHAT_STATUS_STATE,
@@ -546,6 +549,113 @@ export function createCorePlugin(options: ChatPluginOptions = {}): DashboardPlug
                 asideOpen
             });
 
+            // ——— the conversation-keyed runtime (R3) ——————————————————————————————
+            // The cells above are the ACTIVE surface's projection. The keyed store
+            // is authoritative for every other conversation: pending/streaming/
+            // regenerating overlays, drafts, attachments, system-prompt drafts,
+            // errors, status phases and runs all live under
+            //     `<mode>\u0000<session:<id>|new:<n>>`
+            // (src/dashboard/runtime.ts documents the two axes and the migration
+            // rule). The initial surface is freshly minted, never the singleton
+            // `new` the old graph implicitly had.
+            const runtime: ChatRuntime = createChatRuntime({
+                releasePreview: releaseAttachmentPreview
+            });
+            runtime.activate(
+                settings.mode === 'offline' ? 'offline' : 'online',
+                runtime.mintSurface()
+            );
+            api.service<ChatRuntime>(CHAT_RUNTIME_SERVICE, runtime);
+
+            // True while the runtime is being projected into the cells, so the
+            // mirror subscriptions below do not write the value straight back.
+            let projecting = false;
+
+            /**
+             * Project the ACTIVE entry into the `chat.*` cells. Everything that
+             * used to be a single global buffer is now restored from the key, which
+             * is what makes "switch away and back" lossless. The transcript is
+             * deliberately NOT here: the record stays the canonical history and the
+             * sessions plugin re-reads it on selection.
+             */
+            const applyRuntime = (): void => {
+                const snapshot = runtime.snapshot();
+                projecting = true;
+                try {
+                    draft.set(snapshot.draft);
+                    attachments.set(snapshot.attachments);
+                    systemDraft.set(snapshot.systemDraft);
+                    editingSystem.set(snapshot.editingSystem);
+                    pending.set(snapshot.pending);
+                    streaming.set(snapshot.streaming);
+                    regeneratingIndex.set(snapshot.regeneratingIndex);
+                    error.set(snapshot.error);
+                    // The status label is the ACTIVE key's phases only. A run in a
+                    // background conversation keeps its own count in its own entry;
+                    // it never makes the visible surface look busy.
+                    status.set(snapshot.status);
+                } finally {
+                    projecting = false;
+                }
+            };
+
+            // The projection seam: one subscriber, one direction. A background key's
+            // write is ignored here; nothing else in the graph writes these cells
+            // for a non-active conversation.
+            const stopRuntime = runtime.subscribe((key) => {
+                if (projecting) return;
+                if (key !== runtime.activeKey()) return;
+                applyRuntime();
+            });
+
+            // ——— compatibility mirror (cells -> the active key) ——————————————————
+            // The cells remain the compatibility projection, and several existing
+            // writers still write them directly (a test seeding a draft, an add-on
+            // moving the system-prompt draft through the cells, a view committing
+            // an editor). Mirroring those writes into the ACTIVE entry keeps the
+            // keyed store authoritative without forcing every writer through a new
+            // command in this change. Guarded by `projecting` so a projection never
+            // echoes back into the store.
+            const mirrorDraft = draft.subscribe(() => {
+                if (!projecting) runtime.setDraft(runtime.activeKey(), draft.get());
+            });
+            const mirrorAttachments = attachments.subscribe(() => {
+                if (!projecting) {
+                    runtime.setAttachments(runtime.activeKey(), attachments.get());
+                }
+            });
+            const mirrorSystemDraft = systemDraft.subscribe(() => {
+                if (!projecting) runtime.setSystemDraft(runtime.activeKey(), systemDraft.get());
+            });
+            const mirrorEditingSystem = editingSystem.subscribe(() => {
+                if (!projecting) {
+                    runtime.setEditingSystem(runtime.activeKey(), editingSystem.get());
+                }
+            });
+            const mirrorPending = pending.subscribe(() => {
+                if (!projecting) runtime.patch(runtime.activeKey(), { pending: pending.get() });
+            });
+            const mirrorStreaming = streaming.subscribe(() => {
+                if (!projecting) runtime.patch(runtime.activeKey(), { streaming: streaming.get() });
+            });
+            const mirrorRegenerating = regeneratingIndex.subscribe(() => {
+                if (!projecting) {
+                    runtime.patch(runtime.activeKey(), {
+                        regeneratingIndex: regeneratingIndex.get()
+                    });
+                }
+            });
+            // The error banner still has GLOBAL writers (settings persistence, the
+            // sidebar listing, the add-on registries, a preload refusal). They write
+            // `chat.error` directly, and the projection would then erase their
+            // sentence on the next keyed notify (a preload's own `endPhase` in
+            // `finally` is exactly such a notify: plugins/preload.ts fail -> settle).
+            // Mirroring the cell into the ACTIVE entry keeps the banner authoritative
+            // while the keyed store stays the source for a switch-away/back.
+            const mirrorError = error.subscribe(() => {
+                if (!projecting) runtime.setError(runtime.activeKey(), error.get());
+            });
+
             // ——— the epoch guard ————————————————————————————————————————————————
             // Two counters, bumped by cell subscriptions (state is truth: whoever
             // writes the cell — a command, a view, an add-on plugin — detaches the
@@ -565,6 +675,8 @@ export function createCorePlugin(options: ChatPluginOptions = {}): DashboardPlug
             // The busy tracker behind `chat.status` (see createChatActivity above):
             // created here because the mode-switch reset below owns its counters, and
             // every other chat plugin reaches it through the published service.
+            // R3 adds the per-key phases in `runtime`; this tracker stays as a
+            // manual/compatibility channel (settings probes and old callers).
             const activity = createChatActivity(status);
 
             // A mode switch moves BOTH namespaces (storage records AND the
@@ -577,42 +689,74 @@ export function createCorePlugin(options: ChatPluginOptions = {}): DashboardPlug
             // list, the open record and every in-flight surface flag belong to ONE
             // storage namespace, so a stale selection from the other mode must not
             // render while the new namespace's effects reload it. The composer
-            // draft and the selected model are mode-agnostic and SURVIVE (the
-            // oracle kept both, :3385-3386), and the catalog is cleared here because
-            // the source plugin re-reads it for the new configuration.
+            // draft/attachments are MOVED to the new namespace's fresh surface (the
+            // oracle kept them, :3385-3386), while every run's key and the keyed
+            // buffers stay in the namespace that owns them.
             const resetNamespace = (): void => {
                 sessions.set(Object.freeze([]));
                 transcript.set(Object.freeze([]));
                 usage.set(null);
-                pending.set(null);
-                streaming.set('');
                 models.set(Object.freeze([]));
                 collapsedTurns.set(Object.freeze([]));
-                systemDraft.set('');
-                editingSystem.set(false);
                 editingIndex.set(null);
-                // An in-flight regeneration belongs to the namespace being left:
-                // its live row must not paint against the next namespace's
-                // transcript (the source plugin's epoch guard drops the settle).
-                regeneratingIndex.set(null);
-                // Staged attachments deliberately SURVIVE the namespace switch,
-                // like the composer text: clearing them here would silently discard
-                // a file the user pasted before flipping the mode. Offline mode
-                // rejects the SEND with an explicit banner instead (plugins/source.ts),
-                // and the user may switch back online or remove the chips.
                 // The busy flags belong to the namespace being left (switchMode's
                 // transient-flag reset, :3405-3412), so the tracker drops every
                 // count instead of writing one label.
                 activity.reset();
-                error.set('');
-                // LAST: clearing the id is itself a surface switch, and everything
-                // above has already been written.
-                activeSessionId.set(null);
             };
             const onModeChange = mode.subscribe(() => {
                 namespaceEpoch += 1;
                 surfaceEpoch += 1;
+                const previousKey = runtime.activeKey();
+                const previousEntry = runtime.snapshot(previousKey);
+                const carryingComposer =
+                    previousEntry.draft.length > 0 || previousEntry.attachments.length > 0;
                 resetNamespace();
+                const nextNamespace = mode.get() === 'offline' ? 'offline' : 'online';
+                // A FRESH surface in the new namespace: entering a mode never
+                // resurrects the other namespace's selection or buffers. Only the
+                // composer text and staged attachments travel, exactly as before.
+                //
+                // B1 EXCEPTION: if this switch carries no composer state, a
+                // recoverable new-chat surface already parked in the TARGET
+                // namespace (a first send whose record creation failed after the
+                // operator left it) takes the place of the blank mint. Its draft,
+                // attachments and keyed error stay on that surface, so switching
+                // back makes the lost input reachable instead of silently creating
+                // a fresh empty gesture. If this switch DOES carry text, it wins the
+                // visible composer; the target recovery remains parked for the next
+                // explicit New chat.
+                const recovery = carryingComposer
+                    ? null
+                    : runtime.recoverySurface(nextNamespace);
+                const nextKey = runtime.activate(
+                    nextNamespace,
+                    recovery ?? runtime.mintSurface()
+                );
+                if (recovery === null) {
+                    runtime.transferComposer(previousKey, nextKey);
+                    runtime.patch(nextKey, {
+                        error: '',
+                        systemDraft: '',
+                        editingSystem: false
+                    });
+                } else {
+                    // The recovery surface owns its draft/attachments/error. The
+                    // namespace being left still clears the transient composer
+                    // state the old switch used to reset (it had no text, or a
+                    // fresh surface would have been minted above).
+                    runtime.patch(previousKey, {
+                        draft: '',
+                        attachments: Object.freeze([]),
+                        error: '',
+                        systemDraft: '',
+                        editingSystem: false
+                    });
+                    runtime.patch(nextKey, { systemDraft: '', editingSystem: false });
+                }
+                // LAST: clearing the id is itself a surface switch, and everything
+                // above has already been written.
+                activeSessionId.set(null);
                 // Every settings edit persists IMMEDIATELY, so a reload restores
                 // the same configuration (`applySettings`, :3363-3365). A
                 // locked-down storage keeps the session working and only loses the
@@ -630,7 +774,9 @@ export function createCorePlugin(options: ChatPluginOptions = {}): DashboardPlug
             // A provider-base edit re-persists the settings object too (the single
             // base is the whole offline configuration), but resets NOTHING: the
             // oracle's `updateProviderBase` only re-ran the catalog effect
-            // (:3421-3427), and the source plugin owns that.
+            // (:3421-3427), and the source plugin owns that. Each run pins its own
+            // client/base, so a live run keeps its transport; the settings plugin
+            // decides whether to stop the active one.
             const onProviderBaseChange = providerBase.subscribe(() => {
                 try {
                     saveAssistantSettings({
@@ -642,29 +788,45 @@ export function createCorePlugin(options: ChatPluginOptions = {}): DashboardPlug
                 }
             });
 
-            // A session switch invalidates the SURFACE only: an in-flight send
-            // keeps persisting into the namespace it started in, and its sidebar
-            // row keeps updating there, while nothing may touch the newly opened
-            // transcript (the reported bug: the streaming bubbles rendered from
-            // surface-agnostic buffers and flooded the chat the user had just
-            // opened — components/ChatAssistantApp.tsx:2586-2605).
+            // A session switch invalidates the SURFACE and re-projects the target
+            // conversation's keyed entry. This is the R3 replacement for the old
+            // `pending/streaming/regeneratingIndex` clears:
+            //   - switching AWAY restores nothing (the new key's entry is empty);
+            //   - switching BACK restores its live overlays, draft, attachments,
+            //     system-prompt draft, error and status;
+            //   - no clear ever runs, so a background run's buffers stay reachable.
+            //
+            // MIGRATION IS NOT AUTOMATIC. A create/send flow that mints a record
+            // calls `runtime.adoptSession(id)` at the moment the id becomes known
+            // (plugins/source.ts / sessions.ts / system-prompt.ts); selecting an
+            // EXISTING row from a new-chat surface must NOT merge that surface's
+            // draft/pending into the selected conversation.
             const onSessionChange = activeSessionId.subscribe(() => {
                 surfaceEpoch += 1;
-                // The oracle gated the RENDER of these two buffers on its private
-                // `activeSend` snapshot; the rebuilt state vocabulary has no
-                // active-send cell to gate with, so the buffers are cleared when the
-                // surface that owns them is left. The abandoned stream's writes are
-                // already detached by the guard above and its completion still
-                // persists in its own namespace, so the only thing lost is painting a
-                // half-reply on a chat that never asked for it.
-                pending.set(null);
-                streaming.set('');
-                // The regeneration target is surface-local too: leaving this chat
-                // must not paint the old target's live row over the new transcript.
-                // The generation itself keeps running in its captured namespace and
-                // lands there; only this surface stops showing it.
-                regeneratingIndex.set(null);
+                const id = activeSessionId.get();
+                if (id === null) {
+                    // Leaving a conversation returns to a new-chat gesture. A
+                    // migrated surface is never resurrected, but a `new:<n>` entry
+                    // that still holds an unsent draft IS the recovery destination
+                    // for a first send whose record creation failed after the
+                    // operator navigated away (B1). Use the newest such surface;
+                    // otherwise mint a genuinely fresh gesture.
+                    if (!isNewSurface(runtime.surface())) {
+                        const recovery = runtime.recoverySurface(runtime.namespace());
+                        runtime.activate(
+                            runtime.namespace(),
+                            recovery ?? runtime.mintSurface()
+                        );
+                    }
+                } else {
+                    runtime.activate(runtime.namespace(), runtime.sessionSurface(id));
+                }
+                applyRuntime();
             });
+
+            // Seed the initial projection: a fresh dashboard has an empty new-chat
+            // entry, and a view that mounts later must read the same values.
+            applyRuntime();
 
             // ——— the derived `chat.turns` writer ————————————————————————————————
             // Recompute ONLY on the three inputs the view model joins, and skip an
@@ -712,6 +874,18 @@ export function createCorePlugin(options: ChatPluginOptions = {}): DashboardPlug
                 onTranscriptChange();
                 onCollapsedChange();
                 onEditingChange();
+                // R3: drop the keyed projection/mirror edges first, then release any
+                // object URL a background conversation's staged draft still owns.
+                stopRuntime();
+                mirrorDraft();
+                mirrorAttachments();
+                mirrorSystemDraft();
+                mirrorEditingSystem();
+                mirrorPending();
+                mirrorStreaming();
+                mirrorRegenerating();
+                mirrorError();
+                runtime.dispose();
             };
         }
     };

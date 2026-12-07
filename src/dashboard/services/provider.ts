@@ -343,102 +343,75 @@ export function createHarnessProviderClient(options: HarnessProviderOptions = {}
 
         labels: async (): Promise<string[]> => (await fetchCatalog()).map(modelDisplayLabel),
 
-        stream: async (request: ProviderStreamRequest): Promise<ProviderStreamResult> => {
-            if (request.signal?.aborted) return { content: '', aborted: true };
+        stream: (request: ProviderStreamRequest): Promise<ProviderStreamResult> => {
+            if (request.signal?.aborted) return Promise.resolve({ content: '', aborted: true });
 
             const sessionId = request.sessionId ?? '';
 
-            if (sessionId.length === 0) throw new Error(SESSION_REQUIRED);
+            if (sessionId.length === 0) return Promise.reject(new Error(SESSION_REQUIRED));
 
             const input = lastUserInput(request.messages);
 
-            if (input.trim().length === 0) throw new Error('There is no user turn to send.');
-
-            // ---- the model pick is a SESSION setting online -------------------
-            // The old transport carried `model` in every request body. The
-            // harness routes by the session's agent model, so a changed pick is
-            // one PATCH; an unchanged pick costs nothing. A failed PATCH rejects
-            // before the submit, which is what keeps a stale pick from silently
-            // answering with another model.
-            if (request.model.length > 0 && models.get(sessionId) !== request.model) {
-                await setHarnessConversationModel(sessionId, request.model);
-                models.set(sessionId, request.model);
+            if (input.trim().length === 0) {
+                return Promise.reject(new Error('There is no user turn to send.'));
             }
 
-            // ---- the thread keeps the conversation continuous ------------------
-            // Unknown on the first send of a REOPENED session: resolve it from
-            // the roster once, then remember it.
-            let threadId = threads.get(sessionId);
+            // ---- the cancellation lifecycle -------------------------------------
+            // WHY A PHASE AND NOT A BOOLEAN (B2): Stop means different things at
+            // different points of the handshake, and the ONLY correct response is
+            // defined by which one of them is true when the abort arrives:
+            //
+            //   setup       — no observation, no submit. Stop removes the request
+            //                 entirely; the awaits below are abandoned.
+            //   observing   — the socket exists but the submit has not been issued
+            //                 (abort inside `openStream`). Close it; never submit.
+            //   submitting  — `POST /tasks` is genuinely on the wire. Resolving now
+            //                 would throw away the only receipt that names the run,
+            //                 so Stop DEFERS until the receipt identifies the turn.
+            //   following   — the turn id is known. Cancel the active run and
+            //                 resolve with whatever text arrived (the old behavior).
+            //   terminal    — the receipt already said the run ended and only the
+            //                 canonical display read is outstanding. Nothing to
+            //                 cancel; Stop just settles immediately.
+            //
+            // The abort listener is attached BEFORE the first setup await. The
+            // pre-R4 code attached it after the model/thread/entry reads, so a Stop
+            // during any of them was not observed until those reads resolved and the
+            // request still submitted a turn after the caller had already rolled
+            // back.
+            type StreamPhase = 'setup' | 'observing' | 'submitting' | 'following' | 'terminal';
+            let phase: StreamPhase = 'setup';
 
-            if (threadId === undefined) {
-                const roster = await listHarnessThreads(sessionId);
-                const thread = selectConversationThread(roster.items);
-
-                if (thread !== null) threadId = thread.id;
-            }
-
-            // ---- the ENTRY agent, before the first delta -----------------------
-            // The stream decides "is this delta part of the answer" by IDENTITY
-            // (api/harness.ts `isAnswerSection`: root-shaped AND the entry agent's
-            // flow), because a delegated lane can be recorded parentless. It therefore
-            // needs the entry id BEFORE the first `section:open` arrives, so the
-            // definition read happens here rather than inside the fold. It is cached
-            // per session (`entryAgentId`), and the model PATCH above already resolved
-            // it on a normal send, so this normally costs no extra request.
-            const entryAgent = await entryAgentId(sessionId);
-
-            // ---- open the observation BEFORE the submit ------------------------
-            // The session scope carries `turn.upsert` (which ends the answer);
-            // the deltas ride the turn scope, whose id only the receipt names —
-            // so the turn scope is added the moment the receipt lands. Opening
-            // the socket first is what makes the start-of-run frame impossible to
-            // miss.
             let accumulated = '';
             let cancelled = false;
             let usage: ChatUsage | undefined;
             let turnId = '';
+            // Rows published BEFORE the receipt landed. The session scope carries
+            // every turn of the conversation (a steer, a sibling thread), so the
+            // first row to arrive is NOT necessarily this send's — adopting it (the
+            // pre-R4 `if (turnId === '') turnId = turn.id`) bound the request to a
+            // sibling's terminal state. They are replayed against the receipt's turn
+            // once it is known, and any other id is discarded by the same test every
+            // later row takes.
+            const earlyTurns: HarnessTurnFrame[] = [];
 
-            const events: NonNullable<Parameters<typeof createHarnessStream>[0]['events']> = {
-                onText: (text: string): void => {
-                    accumulated = text;
-                    request.onDelta(text);
-                },
-                onTurn: (turn: HarnessTurnFrame): void => {
-                    // Only THIS turn ends this request: a steer or a sibling
-                    // thread can publish other rows on the same session scope.
-                    if (turnId !== '' && turn.id !== turnId) return;
-                    if (turnId === '') turnId = turn.id;
-                    if (turn.usage !== undefined) usage = usageFromHarness(turn.usage);
-                    if (!isTerminalTurnStatus(turn.status)) return;
-
-                    if (turn.status === 'error') {
-                        settle(() => reject(new Error(turn.detail ?? 'The harness run failed.')));
-
-                        return;
-                    }
-
-                    settle(() => resolveResult(turn.status === 'cancelled'));
-                }
+            // The observation, and the promise that mirrors it. The promise is wired
+            // BEFORE the stream opens so an event a stream double emits synchronously
+            // during `openStream` can settle it; `close` is null-safe until the handle
+            // exists.
+            let handle: HarnessStreamHandle | undefined;
+            let settled = false;
+            let settle: (run: () => void) => void = (run: () => void): void => {
+                if (settled) return;
+                settled = true;
+                run();
             };
-
-            const handle = (options.openStream ?? defaultOpenStream)({
-                sessionId,
-                entryAgentId: entryAgent,
-                events,
-                socketUrl: streamSocketUrl(),
-                ...(options.socketFactory === undefined ? {} : { socketFactory: options.socketFactory }),
-                ...(options.schedule === undefined ? {} : { schedule: options.schedule })
-            });
-
-            // The promise is wired after the handle exists because the cancel
-            // path and the error path both have to close the socket.
-            let settle: (run: () => void) => void = (): void => undefined;
             let resolveResult: (aborted: boolean) => void = (): void => undefined;
             let reject: (reason: unknown) => void = (): void => undefined;
 
             const result = new Promise<ProviderStreamResult>((resolve, rejectReason) => {
                 resolveResult = (aborted: boolean): void => {
-                    handle.close('turn complete');
+                    handle?.close('turn complete');
                     resolve({
                         content: accumulated,
                         ...(usage === undefined ? {} : { usage }),
@@ -446,22 +419,95 @@ export function createHarnessProviderClient(options: HarnessProviderOptions = {}
                     });
                 };
                 reject = rejectReason;
-                settle = (run: () => void): void => {
-                    if (settled) return;
-                    settled = true;
-                    run();
-                };
             });
 
-            let settled = false;
+            /** Apply one turn row to THIS request (already matched to `turnId`). */
+            let applyTurn = (_turn: HarnessTurnFrame): void => undefined;
 
-            // The Stop button: the RUN is cancelled server-side (a dropped
-            // socket never cancels, and neither should closing an observation
-            // here), and whatever arrived before the stop is KEPT — the same
-            // partial-text contract the SSE client has.
+            const events: NonNullable<Parameters<typeof createHarnessStream>[0]['events']> = {
+                onText: (text: string, textTurnId: string): void => {
+                    // After a terminal outcome (success, error, or Stop) the request
+                    // is settled: a late delta — a turn-scope frame already queued
+                    // when the handle closed — must neither repaint the caller nor
+                    // mutate the result snapshot (B3).
+                    if (settled || cancelled) return;
+                    // Only THIS turn's canonical answer belongs to this request. Before
+                    // the receipt no turn id is known, and no text can exist either
+                    // (the turn scope is only followed after the receipt), so a
+                    // pre-receipt emission is a sibling's prose — dropped rather than
+                    // adopted into the answer.
+                    if (turnId === '' || textTurnId !== turnId) return;
+                    accumulated = text;
+                    request.onDelta(text);
+                },
+                onTurn: (turn: HarnessTurnFrame): void => {
+                    // Same finality rule as `onText`: once the request settled (or
+                    // Stop cancelled it) a row cannot reopen or end it again.
+                    if (settled || cancelled) return;
+                    if (turnId === '') {
+                        earlyTurns.push(turn);
+
+                        return;
+                    }
+                    applyTurn(turn);
+                }
+            };
+
+            applyTurn = (turn: HarnessTurnFrame): void => {
+                // Only THIS turn ends this request: a steer or a sibling thread can
+                // publish other rows on the same session scope.
+                if (turn.id !== turnId) return;
+                if (turn.usage !== undefined) usage = usageFromHarness(turn.usage);
+                if (!isTerminalTurnStatus(turn.status)) return;
+
+                if (turn.status === 'error') {
+                    // B3: a terminal `error` must CLOSE the observation as well as
+                    // reject. Leaving it open let later display ops repopulate the
+                    // streaming pane after the source cleared the run, and a socket
+                    // drop could reconnect the dead observation.
+                    settle(() => {
+                        handle?.close('turn failed');
+                        reject(new Error(turn.detail ?? 'The harness run failed.'));
+                    });
+
+                    return;
+                }
+
+                settle(() => resolveResult(turn.status === 'cancelled'));
+            };
+
+            // The Stop button. `cancelled` is set for every phase, but only the
+            // phases with a known run may issue the session cancel; see the phase
+            // table above and the receipt handler below.
             const onAbort = (): void => {
                 if (settled) return;
                 cancelled = true;
+
+                // Before the submit has been issued there is nothing server-side to
+                // cancel, and the request must not continue: close any observation
+                // that was already opened and resolve empty.
+                if (phase === 'setup' || phase === 'observing') {
+                    settle(() => resolveResult(true));
+
+                    return;
+                }
+
+                // The submit is genuinely in flight. The receipt is the ONLY handle
+                // on the server run this request created, so cancellation waits for
+                // it (see the receipt branch) instead of aborting it away.
+                if (phase === 'submitting') return;
+
+                // A terminal receipt means the run already ended; only the canonical
+                // display read is outstanding, so there is nothing to cancel.
+                if (phase === 'terminal') {
+                    settle(() => resolveResult(true));
+
+                    return;
+                }
+
+                // The turn identity is known: cancel the run server-side (a dropped
+                // socket never cancels) and keep whatever text arrived — the same
+                // partial-text contract the SSE client has.
                 void cancelHarnessRun(sessionId).then(
                     () => undefined,
                     () => undefined
@@ -470,55 +516,199 @@ export function createHarnessProviderClient(options: HarnessProviderOptions = {}
             };
 
             if (request.signal !== undefined) {
+                // Attached BEFORE the setup awaits (see the phase comment). `once`
+                // removes it on the first abort; a request that settles normally
+                // leaves a no-op listener on a signal the caller owns, exactly as
+                // before.
+                request.signal.addEventListener('abort', onAbort, { once: true });
                 if (request.signal.aborted) onAbort();
-                else request.signal.addEventListener('abort', onAbort, { once: true });
             }
 
-            try {
-                const receipt = await submitHarnessTask(
-                    sessionId,
-                    input,
-                    threadId,
-                    request.attachments
-                );
+            // The handshake runs DETACHED from the returned promise: `result` is
+            // already in the caller's hands, so Stop settles it immediately even
+            // when a setup read is hung. (The earlier `async stream()` could only
+            // settle after its pending await woke, so a stalled model PATCH made
+            // the Stop button wait on the very request it was cancelling.)
+            const fail = (reason: unknown): void => {
+                // A submit that never produced a receipt has no server turn to
+                // address; Stop is the outcome, not the transport failure.
+                if (cancelled) {
+                    settle(() => resolveResult(true));
 
-                turnId = receipt.turn_id;
-                threads.set(sessionId, receipt.thread_id);
-                handle.followTurn(receipt.turn_id);
-
-                // The receipt already says the turn is OVER (a scripted preset
-                // that finishes before this socket upgrades, or a folded steer
-                // that settled instantly): no future frame will end the request,
-                // so settle from the canonical display instead of waiting for a
-                // terminal frame that has already been published.
-                if (isTerminalTurnStatus(receipt.status)) {
-                    const text = await readHarnessTurnText(sessionId, turnId).catch(() => '');
-
-                    settle(() => {
-                        if (accumulated.length === 0 && text.length > 0) {
-                            accumulated = text;
-                            request.onDelta(text);
-                        }
-                        resolveResult(receipt.status === 'cancelled' || cancelled);
-                    });
-
-                    return result;
+                    return;
                 }
 
-                // A turn that was ALREADY streaming when this observation opened
-                // (a re-opened conversation, or a socket that connected after the
-                // first deltas were published) missed the ops that ran before its
-                // turn scope existed. One bounded display re-read closes that
-                // window, and the stream's own gap handling covers the rest.
-                if (accumulated.length === 0) handle.requestResync(receipt.turn_id);
-            } catch (reason) {
                 settle(() => {
-                    handle.close('submit failed');
+                    handle?.close('submit failed');
                     reject(readableError(reason));
                 });
+            };
 
-                return result;
-            }
+            const handshake = async (): Promise<void> => {
+                // ---- the model pick is a SESSION setting online -------------------
+                // The old transport carried `model` in every request body. The
+                // harness routes by the session's agent model, so a changed pick is
+                // one PATCH; an unchanged pick costs nothing. A failed PATCH rejects
+                // before the submit, which is what keeps a stale pick from silently
+                // answering with another model.
+                //
+                // EVERY setup await is followed by a settled check: the abort listener
+                // resolves the caller immediately, but this continuation is still
+                // suspended on the request, and without the check it would open the
+                // observation and submit a turn after Stop.
+                if (request.model.length > 0 && models.get(sessionId) !== request.model) {
+                    await setHarnessConversationModel(sessionId, request.model);
+                    // The PATCH did reach the server, so remember it even when Stop
+                    // cancelled the request: a retry with the same pick then costs
+                    // nothing instead of re-writing the same model.
+                    models.set(sessionId, request.model);
+                    if (settled) return;
+                }
+
+                // ---- the thread keeps the conversation continuous ------------------
+                // Unknown on the first send of a REOPENED session: resolve it from
+                // the roster once, then remember it.
+                let threadId = threads.get(sessionId);
+
+                if (threadId === undefined) {
+                    const roster = await listHarnessThreads(sessionId);
+
+                    if (settled) return;
+
+                    const thread = selectConversationThread(roster.items);
+
+                    if (thread !== null) threadId = thread.id;
+                }
+
+                // ---- the ENTRY agent, before the first delta -----------------------
+                // The stream decides "is this delta part of the answer" by IDENTITY
+                // (api/harness.ts `isAnswerSection`: root-shaped AND the entry agent's
+                // flow), because a delegated lane can be recorded parentless. It therefore
+                // needs the entry id BEFORE the first `section:open` arrives, so the
+                // definition read happens here rather than inside the fold. It is cached
+                // per session (`entryAgentId`), and the model PATCH above already resolved
+                // it on a normal send, so this normally costs no extra request.
+                const entryAgent = await entryAgentId(sessionId);
+
+                if (settled) return;
+
+                // ---- open the observation BEFORE the submit ------------------------
+                // The session scope carries `turn.upsert` (which ends the answer);
+                // the deltas ride the turn scope, whose id only the receipt names —
+                // so the turn scope is added the moment the receipt lands. Opening
+                // the socket first is what makes the start-of-run frame impossible to
+                // miss.
+                phase = 'observing';
+
+                const observation = (options.openStream ?? defaultOpenStream)({
+                    sessionId,
+                    entryAgentId: entryAgent,
+                    events,
+                    socketUrl: streamSocketUrl(),
+                    ...(options.socketFactory === undefined ? {} : { socketFactory: options.socketFactory }),
+                    ...(options.schedule === undefined ? {} : { schedule: options.schedule })
+                });
+
+                handle = observation;
+
+                // Stop landed while the observation was being created (a synchronous
+                // stream double can abort from inside `openStream`, before `handle` was
+                // assigned). Close it here and never submit.
+                if (settled) {
+                    observation.close('request cancelled');
+
+                    return;
+                }
+
+                // From here the submit is genuinely on the wire. There is deliberately
+                // no await between this assignment and the call below.
+                phase = 'submitting';
+
+                try {
+                    const receipt = await submitHarnessTask(
+                        sessionId,
+                        input,
+                        threadId,
+                        request.attachments
+                    );
+
+                    turnId = receipt.turn_id;
+                    threads.set(sessionId, receipt.thread_id);
+
+                    // Stop arrived while the POST was in flight. The receipt is the
+                    // exact identity the server gave this request, so this is the one
+                    // point the turn can be cancelled. `POST /sessions/{id}/cancel`
+                    // (all=false) cancels the session's ACTIVE run: a receipt that says
+                    // `running` IS that run. A `queued` receipt is NOT cancellable
+                    // per turn: `cancelSession({all:true})` would also abort the
+                    // unrelated active run and every other queued task, and the
+                    // thread-level stop would drop that thread's whole backlog and mark
+                    // the conversation stopped. The queued turn is therefore left alone
+                    // (its observation is closed and it is never followed) — the one
+                    // protocol window this correction cannot close, reported rather
+                    // than papered over.
+                    if (cancelled) {
+                        if (receipt.status === 'running') {
+                            // Fire-and-forget: the POST is issued NOW (the caller's
+                            // partial result must not wait on the cancel round trip).
+                            void cancelHarnessRun(sessionId).catch(() => undefined);
+                        }
+
+                        settle(() => resolveResult(true));
+
+                        return;
+                    }
+
+                    // The observation now follows THIS turn. A Stop that lands after
+                    // this point takes the `following` branch: session cancel plus an
+                    // immediate aborted resolve.
+                    phase = 'following';
+                    // `followTurn` opens the turn scope AND seeds the complete canonical
+                    // fold (section ownership, ordered nodes, full answer/reasoning
+                    // bodies). That seed is what closes the pre-subscription window: the
+                    // turn scope registers at the server's current position, so the
+                    // ops that started the answer are already behind it. It runs on
+                    // EVERY follow, not only when no delta arrived first.
+                    observation.followTurn(receipt.turn_id);
+
+                    // Rows that arrived before the receipt are replayed now that the
+                    // turn is known. A sibling's row is dropped by the id test inside
+                    // `applyTurn`, exactly like every later row.
+                    if (earlyTurns.length > 0) {
+                        for (const row of earlyTurns.splice(0)) applyTurn(row);
+                    }
+
+                    // The receipt already says the turn is OVER (a scripted preset
+                    // that finishes before this socket upgrades, or a folded steer
+                    // that settled instantly): no future frame will end the request,
+                    // so settle from the canonical display instead of waiting for a
+                    // terminal frame that has already been published.
+                    if (isTerminalTurnStatus(receipt.status)) {
+                        // Nothing left to cancel: Stop only shortens the display read.
+                        phase = 'terminal';
+                        const text = await readHarnessTurnText(sessionId, turnId).catch(() => '');
+
+                        if (settled) return;
+
+                        settle(() => {
+                            if (accumulated.length === 0 && text.length > 0) {
+                                accumulated = text;
+                                request.onDelta(text);
+                            }
+                            resolveResult(receipt.status === 'cancelled' || cancelled);
+                        });
+
+                        return;
+                    }
+                } catch (reason) {
+                    fail(reason);
+                }
+            };
+
+            // Setup/open failures take the same settle path: the caller is rejected
+            // (or, after Stop, resolved as aborted). `fail` is idempotent through
+            // `settle`, so a rejection that races a terminal event cannot settle twice.
+            void handshake().catch(fail);
 
             return result;
         }

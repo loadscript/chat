@@ -296,6 +296,221 @@ export const trackConversationId = (conversationId: string): string[] =>
 export const untrackConversationId = (conversationId: string): string[] =>
     storeTrackedConversationIds(readTrackedConversationIds().filter((id) => id !== conversationId));
 
+// ---------------------------------------------------------------------------
+// Transport-aware ownership of the shared tracked-id list (R3 correctness)
+// ---------------------------------------------------------------------------
+//
+// WHY OWNERSHIP IS STORED SEPARATELY: before this split the cache was one shared
+// array and every online `list()` pruned from it. After an offline first turn
+// materialized an addressable record, switching to ONLINE pruned that offline id
+// (the harness server has never heard of it), which made the offline sidebar
+// destination disappear. The shared array is now the compatibility UNION (raw
+// `readTrackedConversationIds` and existing browser data keep working), while
+// this sidecar records which transport owns each id:
+//
+//   online  - ids created/observed through the harness transport;
+//   offline - ids with a durable record in the browser-local conversation map.
+//
+// MIGRATION CHOICE: a pre-split installation has no sidecar. On the first store
+// construction the legacy union is partitioned by EVIDENCE: an id with a local
+// record is offline, every other id is online. The partition is persisted and
+// then reconciled (not re-derived blindly) on later constructions, so a legacy
+// id is never treated as authority to mix the namespaces. Ids with no sidecar
+// entry at all (a hand-edited/legacy write) are classified the same way.
+// The sidecar is advisory only for pruning; it is never allowed to hide an id
+// that the shared union does not contain.
+export type TrackedConversationNamespace = 'online' | 'offline';
+
+export const TRACKED_CONVERSATION_NAMESPACES_KEY =
+    'chat-assistant:tracked-conversations:namespaces';
+
+export type TrackedConversationNamespaces = {
+    version: 1;
+    online: string[];
+    offline: string[];
+};
+
+const normalizeTrackedIds = (value: unknown): string[] => {
+    if (!Array.isArray(value)) return [];
+    const ids: string[] = [];
+    for (const candidate of value) {
+        if (typeof candidate === 'string' && candidate.length > 0 && !ids.includes(candidate)) {
+            ids.push(candidate);
+        }
+    }
+    return ids;
+};
+
+/** Read the sidecar, or null when it is absent/corrupt (a legacy install). */
+const readTrackedConversationNamespaces = (): TrackedConversationNamespaces | null => {
+    try {
+        const raw = window.localStorage.getItem(TRACKED_CONVERSATION_NAMESPACES_KEY);
+        if (!raw) return null;
+        const parsed: unknown = JSON.parse(raw);
+        if (typeof parsed !== 'object' || parsed === null) return null;
+        const candidate = parsed as Record<string, unknown>;
+        if (candidate.version !== 1) return null;
+        if (!Array.isArray(candidate.online) || !Array.isArray(candidate.offline)) return null;
+        return {
+            version: 1,
+            online: normalizeTrackedIds(candidate.online),
+            offline: normalizeTrackedIds(candidate.offline)
+        };
+    } catch {
+        return null;
+    }
+};
+
+const writeTrackedConversationNamespaces = (value: TrackedConversationNamespaces): void => {
+    try {
+        window.localStorage.setItem(
+            TRACKED_CONVERSATION_NAMESPACES_KEY,
+            JSON.stringify(value)
+        );
+    } catch {
+        // Best-effort, like the shared cache itself: the current session keeps
+        // working and only the future prune scoping is lost.
+    }
+};
+
+const sameTrackedIds = (left: readonly string[], right: readonly string[]): boolean =>
+    left.length === right.length && left.every((id, index) => id === right[index]);
+
+/**
+ * Settle the namespace split against the CURRENT shared union and local store.
+ *
+ * Idempotent. It is intentionally called whenever a conversation store is built:
+ * a store is the only place that knows a transport namespace, and re-running the
+ * reconciliation keeps the sidecar honest after a legacy raw write or a storage
+ * reset.
+ *
+ * NAMESPACE AUTHORITY: an id that already has an owner is STICKY. Neither the
+ * absence of a local record nor the presence of one reclassifies an explicitly
+ * owned id. This is load-bearing for cleanup: when an offline record vanishes,
+ * the poller constructs a store and then calls `untrack`; reconciliation must
+ * NOT move the offline id to online ownership in between, because that would
+ * leave the id in the compatibility union after the offline untrack (the R14
+ * regression). Same-id dual ownership is likewise preserved until one side
+ * explicitly untracks it.
+ *
+ * Only UNOWNED ids are migrated, using the same legacy evidence as the initial
+ * split: a current local record means offline, otherwise online.
+ *
+ * Rules:
+ *   - ids removed from the shared union lose every owner;
+ *   - existing/dual ownership is preserved verbatim (subset-filtered to the union);
+ *   - every previously unowned shared id is classified once: local record =>
+ *     offline, otherwise online.
+ */
+export const ensureTrackedConversationNamespaces = (
+    hasLocalRecord: (conversationId: string) => boolean
+): TrackedConversationNamespaces => {
+    const shared = readTrackedConversationIds();
+    const sharedSet = new Set(shared);
+    const existing = readTrackedConversationNamespaces();
+    const online = (existing?.online ?? []).filter((id) => sharedSet.has(id));
+    const offline = (existing?.offline ?? []).filter((id) => sharedSet.has(id));
+    const ownsLocal = (id: string): boolean => {
+        try {
+            return hasLocalRecord(id);
+        } catch {
+            return false;
+        }
+    };
+
+    for (const id of shared) {
+        // Explicit ownership wins; a vanished record must wait for the owning
+        // transport's explicit untrack.
+        if (online.includes(id) || offline.includes(id)) continue;
+        if (ownsLocal(id)) offline.push(id);
+        else online.push(id);
+    }
+
+    // The shared union is the compatibility list and owns the ordering; every
+    // sidecar list is a subset of it in the same order.
+    const next: TrackedConversationNamespaces = {
+        version: 1,
+        online: shared.filter((id) => online.includes(id)),
+        offline: shared.filter((id) => offline.includes(id))
+    };
+    if (
+        existing === null ||
+        !sameTrackedIds(existing.online, next.online) ||
+        !sameTrackedIds(existing.offline, next.offline)
+    ) {
+        writeTrackedConversationNamespaces(next);
+    }
+    return next;
+};
+
+/**
+ * The ids one transport owns. Before a store has run the migration (a direct
+ * caller in a unit test) the shared union is returned, preserving the legacy
+ * read; production always constructs a store first and therefore always reads
+ * the settled sidecar.
+ */
+export const readTrackedConversationIdsFor = (
+    namespace: TrackedConversationNamespace
+): string[] => {
+    const owners = readTrackedConversationNamespaces();
+    if (owners === null) return readTrackedConversationIds();
+    return [...owners[namespace]];
+};
+
+/** Track one id for ONE transport, keeping the shared union as the superset. */
+export const trackConversationIdFor = (
+    namespace: TrackedConversationNamespace,
+    conversationId: string
+): string[] => {
+    const owners = readTrackedConversationNamespaces() ?? {
+        version: 1 as const,
+        online: [],
+        offline: []
+    };
+    const next: TrackedConversationNamespaces = {
+        version: 1,
+        online: [...owners.online],
+        offline: [...owners.offline]
+    };
+    if (!next[namespace].includes(conversationId)) next[namespace].push(conversationId);
+    const shared = readTrackedConversationIds();
+    storeTrackedConversationIds(
+        shared.includes(conversationId) ? shared : [...shared, conversationId]
+    );
+    writeTrackedConversationNamespaces(next);
+    return [...next[namespace]];
+};
+
+/**
+ * Stop tracking one id for ONE transport. The shared union drops the id only
+ * when the OTHER transport does not also own it, so deleting an online
+ * conversation cannot erase the same id's offline tracking (and vice versa).
+ */
+export const untrackConversationIdFor = (
+    namespace: TrackedConversationNamespace,
+    conversationId: string
+): string[] => {
+    const owners = readTrackedConversationNamespaces();
+    const shared = readTrackedConversationIds();
+    if (owners === null) {
+        storeTrackedConversationIds(shared.filter((id) => id !== conversationId));
+        return shared.filter((id) => id !== conversationId);
+    }
+    const next: TrackedConversationNamespaces = {
+        version: 1,
+        online: owners.online.filter((id) => namespace !== 'online' || id !== conversationId),
+        offline: owners.offline.filter((id) => namespace !== 'offline' || id !== conversationId)
+    };
+    const other = namespace === 'online' ? next.offline : next.online;
+    storeTrackedConversationIds(
+        other.includes(conversationId)
+            ? shared
+            : shared.filter((id) => id !== conversationId)
+    );
+    writeTrackedConversationNamespaces(next);
+    return [...next[namespace]];
+};
+
 // True when a conversation still needs polling: its turn is in flight. ONLINE
 // this is now informational — the WebSocket stream (`api/harness-stream.ts`)
 // tells the send flow when a turn settles, so the poller runs in OFFLINE mode

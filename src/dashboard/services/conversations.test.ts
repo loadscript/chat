@@ -13,6 +13,7 @@ import {
     DEFAULT_CONVERSATION_TITLE,
     TRACKED_CONVERSATIONS_KEY,
     trackConversationId,
+    trackConversationIdFor,
     type ConversationRecord,
     type ConversationSummary
 } from '../../api/conversation';
@@ -504,6 +505,53 @@ describe('conversation store — online mode', () => {
         expect(window.localStorage.getItem(TRACKED_CONVERSATIONS_KEY)).toBe('["conversation-1","other"]');
     });
 
+    it('prunes stale ONLINE ids without untracking an offline conversation', async () => {
+        installHarnessRoutes([
+            { path: `${BASE_URL}/sessions`, method: 'GET', reply: () => ok(pageOf([])) }
+        ]);
+        // One durable browser-local record: the harness server has never heard of
+        // it, which is exactly the R3 cross-namespace collision this rule fixes.
+        seedLocal('local-1', '2026-08-06T00:00:00.000Z');
+        window.localStorage.setItem(
+            TRACKED_CONVERSATIONS_KEY,
+            JSON.stringify(['local-1', 'gone-online'])
+        );
+
+        const online = onlineStore();
+        // The online mutation scope contains only the server-owned id; the local
+        // conversation is not even a candidate for pruning.
+        expect(online.tracked()).toEqual(['gone-online']);
+        expect(await online.list(online.tracked())).toEqual([]);
+
+        // The stale ONLINE id is pruned; the offline id and its ownership survive.
+        expect(
+            JSON.parse(window.localStorage.getItem(TRACKED_CONVERSATIONS_KEY) as string)
+        ).toEqual(['local-1']);
+        expect(offlineStore().tracked()).toEqual(['local-1']);
+    });
+
+    it('an offline conversation created AFTER the online cache opened is never its prune target', async () => {
+        installHarnessRoutes([
+            { path: `${BASE_URL}/sessions`, method: 'GET', reply: () => ok(pageOf([])) }
+        ]);
+        // The online store/mode boots first (the exact R7 order) and settles an
+        // empty ownership split. The offline turn then materializes + tracks a
+        // local record while the page is in the other namespace.
+        const online = onlineStore();
+        expect(online.tracked()).toEqual([]);
+        seedLocal('local-late', '2026-08-06T00:00:00.000Z');
+        trackConversationIdFor('offline', 'local-late');
+
+        // Switching back online: the online scope stays empty, the harness listing
+        // has nothing to prune, and the offline destination is still tracked.
+        expect(online.tracked()).toEqual([]);
+        expect(await online.list(online.tracked())).toEqual([]);
+        expect(
+            JSON.parse(window.localStorage.getItem(TRACKED_CONVERSATIONS_KEY) as string)
+        ).toEqual(['local-late']);
+        expect(offlineStore().tracked()).toEqual(['local-late']);
+    });
+
     it('deletes through the session DELETE and untracks only after the server confirms', async () => {
         installHealthy();
         seedTracked(['conversation-1']);
@@ -735,15 +783,49 @@ describe('conversation store — tracked id cache', () => {
         expect(store.tracked()).toEqual(['conversation-2']);
     });
 
-    it('shares one cache between both stores and degrades a hand-edited cache to clean ids', () => {
-        window.localStorage.setItem(TRACKED_CONVERSATIONS_KEY, JSON.stringify(['a', '', 3, null, 'a', 'b']));
+    it('keeps the online and offline tracked namespaces independent', () => {
+        // A legacy shared list is partitioned by evidence: the local record makes
+        // local-1 offline-owned, the remaining id is inherited as online-owned.
+        seedLocal('local-1', '2026-08-06T00:00:00.000Z');
+        window.localStorage.setItem(
+            TRACKED_CONVERSATIONS_KEY,
+            JSON.stringify(['local-1', 'server-1'])
+        );
 
         const online = onlineStore();
         const offline = offlineStore();
-        expect(online.tracked()).toEqual(['a', 'b']);
-        expect(offline.tracked()).toEqual(['a', 'b']);
+        expect(online.tracked()).toEqual(['server-1']);
+        expect(offline.tracked()).toEqual(['local-1']);
 
-        offline.untrack('a');
-        expect(online.tracked()).toEqual(['b']);
+        // Deleting the offline conversation must not remove the online row (and
+        // the shared compatibility union drops only the id with no other owner).
+        offline.untrack('local-1');
+        expect(offline.tracked()).toEqual([]);
+        expect(online.tracked()).toEqual(['server-1']);
+        expect(
+            JSON.parse(window.localStorage.getItem(TRACKED_CONVERSATIONS_KEY) as string)
+        ).toEqual(['server-1']);
+    });
+
+    it('untracks a vanished offline record instead of reclassifying it online', () => {
+        // The R14 poller path end to end at the store seam: the record is owned
+        // offline, it disappears out-of-band, a NEW store is constructed (which is
+        // where reconciliation runs), and THAT store then untracks the vanished id.
+        seedLocal('conv-gone', '2026-08-06T00:00:00.000Z');
+        seedTracked(['conv-gone']);
+        expect(offlineStore().tracked()).toEqual(['conv-gone']);
+
+        window.localStorage.setItem(LOCAL_CONVERSATIONS_KEY, '{}');
+
+        const pollerStore = offlineStore();
+        // Reconciliation must not move the explicit offline owner to online just
+        // because the local record is gone.
+        expect(pollerStore.tracked()).toEqual(['conv-gone']);
+        pollerStore.untrack('conv-gone');
+
+        expect(
+            JSON.parse(window.localStorage.getItem(TRACKED_CONVERSATIONS_KEY) as string)
+        ).toEqual([]);
+        expect(pollerStore.tracked()).toEqual([]);
     });
 });

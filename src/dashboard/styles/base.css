@@ -258,7 +258,9 @@
 .station .btn {
     padding: 6px 12px;
     min-height: var(--row-height);
-    border: 1px solid var(--line);
+    /* A control boundary is meaningful, not decoration: --line-strong clears
+       3:1 against both --surface and --raised (contrast.test.ts). */
+    border: 1px solid var(--line-strong);
     border-radius: var(--radius-sm);
     background: var(--surface);
     color: var(--text);
@@ -348,7 +350,8 @@
     width: 100%;
     min-height: var(--row-height);
     padding: 9px 11px;
-    border: 1px solid var(--line);
+    /* Inputs get the same >=3:1 frame as buttons; see --line-strong in tokens.css. */
+    border: 1px solid var(--line-strong);
     border-radius: var(--radius-sm);
     background: var(--surface);
     color: var(--text);
@@ -372,7 +375,16 @@
 /* ——— Focus ——————————————————————————————————————————————————————————————— */
 
 /* Keyboard focus stays visible in both themes; :focus-visible avoids a ring on
-   pointer clicks. */
+   pointer clicks. This is the BASE ring for every focusable control in the
+   station, including the few feature controls (rail rows, tabs, ghost icon
+   buttons) that do not carry the .btn/.field primitives; a more specific rule
+   below or in a feature sheet may only tune the offset where a control's own
+   box needs it. */
+.station :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
 .station .btn:focus-visible,
 .station .field:focus-visible,
 .station__region:focus-visible {
@@ -380,12 +392,12 @@
     outline-offset: 2px;
 }
 
-/* ——— Scrollbars ——————————————————————————————————————————————————————————— */
-
-/* Scoped to the skin (not `*`), so embedding it leaves the host page alone. */
+/* Scrollbars are controls too: the thumb has to clear 3:1 against the surface it
+   slides over, so it takes the strong boundary token rather than the quiet
+   separator. */
 .station__region {
     scrollbar-width: thin;
-    scrollbar-color: var(--line) transparent;
+    scrollbar-color: var(--line-strong) transparent;
 }
 
 .station__region::-webkit-scrollbar,
@@ -401,7 +413,9 @@
 
 .station__region::-webkit-scrollbar-thumb,
 .station .panel__body::-webkit-scrollbar-thumb {
-    background: color-mix(in srgb, var(--muted) 45%, transparent);
+    /* The WebKit twin of `scrollbar-color`: a solid strong boundary, not a 45%
+       wash (which measured 2.8:1 against --surface, below the non-text floor). */
+    background: var(--line-strong);
     border: 2px solid transparent;
     border-radius: 8px;
     background-clip: padding-box;

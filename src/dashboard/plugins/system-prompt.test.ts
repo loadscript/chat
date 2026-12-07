@@ -21,6 +21,7 @@
 // prompt landed.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Dashboard } from '@rightless/dashboards';
+import type { ChatRuntime } from '../runtime';
 import {
     CHAT_ACTIVE_SESSION_STATE,
     CHAT_CELLS_SERVICE,
@@ -31,6 +32,7 @@ import {
     CHAT_MODEL_STATE,
     CHAT_MODE_STATE,
     CHAT_SESSIONS_STATE,
+    CHAT_RUNTIME_SERVICE,
     CHAT_SESSION_CREATED_EVENT,
     CHAT_SESSION_SELECT_COMMAND,
     CHAT_STATUS_STATE,
@@ -374,7 +376,10 @@ describe('chat.system — save on an open conversation', () => {
         // never touched on the way there.
         expect(instructionWrites()).toHaveLength(1);
         expect(chat.state<string>(CHAT_ERROR_STATE).get()).toBe('Storage is down');
-        expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([{ message: 'Storage is down' }]);
+        const runtime = chat.service<ChatRuntime>(CHAT_RUNTIME_SERVICE);
+        expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([
+            { message: 'Storage is down', key: runtime.activeKey() }
+        ]);
         expect(chat.state<readonly ChatSession[]>(CHAT_SESSIONS_STATE).get()).toEqual([
             summaryFixture(RECORD_WITHOUT_PROMPT)
         ]);

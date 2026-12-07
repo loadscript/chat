@@ -30,11 +30,13 @@
 //
 // NO REACT, NO JSX, NO DOM. Every persisted byte goes through api/offline.ts.
 import type { DashboardPlugin } from '@rightless/dashboards';
+import type { ChatRuntime } from '../runtime';
 import { configureHarnessApiRoot, harnessApiRoot } from '../../api/harness';
 import { loadAssistantSettings, saveAssistantSettings } from '../../api/offline';
 import {
     CHAT_ACTIVITY_SERVICE,
     CHAT_CELLS_SERVICE,
+    CHAT_RUNTIME_SERVICE,
     CHAT_ERROR_EVENT,
     CHAT_HARNESS_BASE_SET_COMMAND,
     CHAT_MESSAGE_CANCEL_COMMAND,
@@ -126,6 +128,7 @@ export function createSettingsPlugin(): DashboardPlugin {
         setup(api) {
             const cells = api.getService<ChatCells>(CHAT_CELLS_SERVICE);
             const activity = api.getService<ChatActivity>(CHAT_ACTIVITY_SERVICE);
+            const runtime = api.getService<ChatRuntime>(CHAT_RUNTIME_SERVICE);
 
             // ——— seeding ————————————————————————————————————————————————————————
             // The core plugin ALREADY seeds both cells from the persisted settings
@@ -221,10 +224,17 @@ export function createSettingsPlugin(): DashboardPlugin {
                 // command lookup — `chat.message.cancel` is registered by chat.source,
                 // and a composition without it can never be 'sending', so no variant
                 // build reaches an `unknown-command`.
-                if (activity.isBusy('sending')) {
+                // A provider-base edit invalidates the reply the SELECTED
+                // conversation is streaming. The run check is per key (R3): a
+                // background run in another conversation keeps its pinned base and
+                // is not cancelled by this global configuration edit. The legacy
+                // `activity` probe stays for the unit composition.
+                const activeRun =
+                    runtime.run() !== null || runtime.isBusy(runtime.activeKey(), 'sending');
+                if (activity.isBusy('sending') || activeRun) {
                     // The cancel branch restores the draft into the composer for a
-                    // retry (plugins/source.ts:550-563); the stream's own persisted
-                    // partial stays in the namespace it started in.
+                    // retry; the stream's own persisted partial stays in the
+                    // namespace it started in.
                     api.execute<void, boolean>(CHAT_MESSAGE_CANCEL_COMMAND);
                 }
 

@@ -26,30 +26,60 @@
 // THE FOUR RULES THAT MAKE IT CORRECT (each one is a bug the naive version has):
 //   1. `sequence` is monotonic per subscription. A frame with `sequence > want`
 //      is a GAP: this client re-subscribes that subscription from its last
-//      cursor AND reports a `frames_dropped` resync, because quietly continuing
-//      renders a wrong answer.
+//      cursor, because the server replays the retained window from there. A gap
+//      is a REPLAY recovery, never a REST wipe — replacing the fold would throw
+//      away every delta that preceded the gap and re-read a display that is
+//      allowed to be bounded (see rule 2).
 //   2. `resync_required` (reason cursor_expired | epoch_mismatch |
-//      frames_dropped) converges through a BOUNDED REST re-read of exactly the
-//      resource named — here `readHarnessTurnText`, i.e. `GET
-//      .../turns/{id}/display` — never a history snapshot boot.
+//      frames_dropped) — and an explicit `requestResync` for a fresh/late turn —
+//      converges through ONE bounded REST read of exactly the resource named:
+//      `readHarnessTurnSeed`, i.e. `GET .../turns/{id}/display`. The read
+//      REPLACES the complete fold (section ownership, ordered nodes, answer and
+//      reasoning accumulators), never just the text: a text-only replacement
+//      would make the next `node:append` land on an unknown node id.
+//      `subscription_state.revisions` supplies the `turn_display` baseline and
+//      the display document supplies its revision; a read that is BEHIND that
+//      baseline is stale evidence and never installs.
 //   3. A dropped socket NEVER cancels the server-side run. Execution is
 //      server-owned; this closes and re-opens an OBSERVATION, and reconnects
 //      with capped exponential backoff plus jitter, resuming with a `hello`
-//      {epoch, cursor} sent as the FIRST frame (a late `hello` is refused).
+//      {epoch, cursor} sent as the FIRST frame (a late `hello` is refused). The
+//      resume cursor is the replay: only a `resync_required` frame escalates to
+//      a seed (rule 2), so a reconnect does not overwrite a correct fold.
 //   4. Liveness is the contract's own heartbeat budget: three intervals of
 //      silence closes this side with 4408 and dials again. A browser gives no
 //      timeout for a half-open socket, so without this a stalled stream would
 //      hang the composer's Stop button forever.
 //
+// EVERY ASYNC RECOVERY CARRIES A LIFECYCLE TOKEN: a read that resolves after
+// `close()`, after a newer seed superseded it, or after the turn reached a
+// terminal status is discarded, so a late canonical answer can never repaint a
+// surface the caller already settled. While a seed is in flight the turn's ops
+// are BUFFERED and applied in arrival order after the fold is installed — never
+// dropped, never applied onto the stale fold. A turn that settles while its seed
+// is in flight flushes that buffer immediately and cancels the late read.
+//
 // The accumulated answer is rebuilt from the ops (not from a per-frame string):
 // `node:insert` records each node's KIND and initial text, `node:append` adds a
-// delta to one node, `node:remove`/`attempt:discard` drop exactly the nodes they
-// name, and only TEXT nodes of the ENTRY agent's ROOT-SHAPED flows (a section with
-// NO `parentSectionId` whose `agent` is the entry — the same rule
-// `isAnswerSection` applies to the REST read) reach `onText`. Reasoning
-// deltas go to a separate buffer so a future surface can show them without the
-// answer mixing them in.
-import { isAnswerSection, readHarnessTurnText } from './harness';
+// delta to one node, `node:set` applies a redaction/unredaction marker,
+// `node:remove`/`attempt:discard` drop exactly the nodes they name (and repaint),
+// and only TEXT nodes of the ENTRY agent's ROOT-SHAPED flows (a section with NO
+// `parentSectionId` whose `agent` is the entry — the same rule `isAnswerSection`
+// applies to the REST read) reach `onText`. Reasoning deltas go to a separate
+// accumulator so a future surface can show them without the answer mixing them
+// in.
+//
+// WHAT THE PROTOCOL CANNOT PROVE (stated, not papered over): an `update` frame
+// carries no revision, so when a seed read advances past the subscription's
+// `turn_display` baseline this client cannot classify which already-buffered
+// frames the snapshot also contains. The contract's own reconciliation sentence
+// (engine/shared/harness-stream.ts:607-639) only promises coverage of frames at
+// or below the registration `sequence`; every buffered frame here is ABOVE it, so
+// it is applied as new information. Per-frame revisions would be required for
+// anything stronger.
+import { isAnswerSection, readHarnessTurnSeed, type HarnessTurnSeed } from './harness';
+
+export type { HarnessTurnSeed, HarnessTurnSeedNode } from './harness';
 
 // ---------------------------------------------------------------------------
 // Re-declared frame vocabulary (source: packages/underload/harness/src/shared/
@@ -147,6 +177,15 @@ type WsDisplayOp = {
     nodeIds?: string[];
     delta?: string;
     index?: number;
+    /** `node:set`'s field patch (T9/T23): `text` may be a PREVIEW, and `redacted`/`unredacted` state it. */
+    patch?: {
+        text?: string;
+        chars?: number;
+        redacted?: true;
+        unredacted?: true;
+        committed?: boolean;
+        share?: number;
+    };
     section?: {
         id?: string;
         /**
@@ -258,7 +297,17 @@ export type StreamScheduler = (fn: () => void, ms: number) => () => void;
 
 export type StreamStatus = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'closed';
 
-/** The reason an observation asked the caller to re-read. */
+/**
+ * The reason a recovery was announced.
+ *
+ * `cursor_expired` / `epoch_mismatch` / `frames_dropped` (from the SERVER) and an
+ * explicit `requestResync` all converge on the canonical fold seed (a bounded
+ * `GET .../display`). A client-side SEQUENCE GAP also reports `frames_dropped`
+ * for observability, but its recovery is a cursor REPLAY, not a read — the fold
+ * is never wiped there. `reconnected` is retained for callers that compare
+ * reasons, but this client no longer emits it: a reconnect resumes by cursor, and
+ * only a server `resync_required` escalates to a seed.
+ */
 export type StreamResyncReason = 'cursor_expired' | 'epoch_mismatch' | 'frames_dropped' | 'reconnected';
 
 export type HarnessStreamEvents = {
@@ -276,7 +325,7 @@ export type HarnessStreamEvents = {
     onTranscript?: (payload: unknown) => void;
     /** Connection lifecycle, for the composer's "reconnecting" affordance and for tests. */
     onStatus?: (status: StreamStatus) => void;
-    /** This client asked for (or the server demanded) a bounded re-read. */
+    /** This client asked for (or the server demanded) a recovery. `frames_dropped` on a client-side gap means a replay re-subscription; the other reasons hand the turn to the canonical seed. */
     onResync?: (reason: StreamResyncReason, turnId: string | undefined) => void;
     /** A protocol error naming one of this client's subscriptions. */
     onError?: (error: WsProtocolError) => void;
@@ -306,8 +355,21 @@ export type HarnessStreamOptions = {
     /** Override the resume state (a host that persisted {epoch, cursor} across reloads). */
     resume?: { epoch: string; cursor: string };
     /**
-     * Re-read the canonical answer of one turn. Defaults to the harness display
-     * read; injectable so a test asserts the re-read happens without a server.
+     * Re-read the COMPLETE canonical fold of one turn (the seed the transport
+     * installs before the next delta). Defaults to the harness display read
+     * (api/harness.ts `readHarnessTurnSeed`); injectable so a test drives recovery
+     * without a server. A `null` result means "no canonical state available" and
+     * leaves the live fold untouched.
+     */
+    readSeed?: (
+        sessionId: string,
+        turnId: string,
+        entryAgentId: string
+    ) => Promise<HarnessTurnSeed | null>;
+    /**
+     * LEGACY text-only re-read. Used only when `readSeed` is absent: the returned
+     * text becomes a text-only seed (no node ids), so a later `node:append` grows
+     * a continuation node after it. The real transport reads the full display.
      */
     readText?: (sessionId: string, turnId: string) => Promise<string>;
     /** Closes the reconnect loop after this many attempts (0 = forever, the default). */
@@ -317,12 +379,20 @@ export type HarnessStreamOptions = {
 export type HarnessStreamHandle = {
     /** Open the connection (idempotent while connecting/open). */
     connect(): void;
-    /** Add one turn scope (a submit learns its turn id after the socket is up). */
+    /**
+     * Add one turn scope (a submit learns its turn id after the socket is up) and
+     * seed its fold from canonical display. The seed is what closes the window
+     * between the submit and the subscription: the turn scope starts at the
+     * server's CURRENT position, so every delta published before it registered
+     * exists only in the display document.
+     */
     followTurn(turnId: string): void;
     /**
-     * Ask for the bounded REST re-read of one turn NOW (the same path a sequence
-     * gap takes). A late-joining turn scope uses it to close the window between
-     * the submit and the subscription, and a caller can use it after a reconnect.
+     * Ask for the canonical fold seed of one turn NOW: the same path a server
+     * `resync_required` takes (a bounded `GET .../display`, NOT a cursor replay).
+     * A caller uses it when it wants certainty about the prefix (an explicit late
+     * join); a plain reconnect resumes by cursor and seeds only if the server says
+     * the window is gone.
      */
     requestResync(turnId?: string): void;
     /** The epoch/cursor this client last APPLIED — the resume token, and the figure a caller compares against. */
@@ -386,7 +456,6 @@ export const createHarnessStream = (
     const events = options.events ?? {};
     const schedule = options.schedule ?? defaultSchedule;
     const factory = options.socketFactory ?? defaultFactory();
-    const readText = options.readText ?? readHarnessTurnText;
     const maxAttempts = options.maxReconnectAttempts ?? 0;
     // The identity the answer fold keys on (see `HarnessStreamOptions.entryAgentId`):
     // the entry agent's OWN root-shaped flows are the answer, every other agent's
@@ -406,6 +475,12 @@ export const createHarnessStream = (
     let status: StreamStatus = 'idle';
     let attempts = 0;
     let manualClose = false;
+    // FINAL close (B3/B2): `manualClose` alone is not enough because `connect()`
+    // used to reset it, so a `followTurn` issued after the caller closed the
+    // observation could redial the socket and repopulate a settled surface. Once
+    // `closed` is true this observation is inert: no connect, no follow, no
+    // resync, no seed install, no frame handling.
+    let closed = false;
     let reconnectCancel: (() => void) | undefined;
     let heartbeatCancel: (() => void) | undefined;
 
@@ -424,6 +499,16 @@ export const createHarnessStream = (
         cursor: string | null;
         /** The sequence the NEXT frame must carry, or null when nothing has been seen yet (a fresh baseline cannot "gap"). */
         want: number | null;
+        /**
+         * The `turn_display` counter this subscription was registered against
+         * (`subscription_state.revisions`, engine/shared/harness-stream.ts:607-639).
+         * A canonical seed read whose revision is BELOW it is stale evidence: the
+         * stream has already advanced past what that read could know. Absent when
+         * the deployment carried no record (then no comparison is possible).
+         */
+        baselineRevision?: number;
+        /** The epoch of `baselineRevision`; revisions are comparable only within one epoch. */
+        baselineEpoch?: string;
     };
 
     const subscriptions = new Map<string, Subscription>();
@@ -457,20 +542,61 @@ export const createHarnessStream = (
     //                  source agent's rank, and the entry may hold any letter. The
     //                  rank still rides the frame (see `WsDisplayOp`) for display; it
     //                  decides nothing here.
-    //   nodes        — `turn::node` -> {kind, text, answer}; the answer is the sum
-    //                  of the ANSWER-SIDE `text` nodes in insertion order, which is
-    //                  why a `node:remove` or an `attempt:discard` between appends
-    //                  can never leave a stale fragment in the text.
-    type NodeFold = { kind: string; text: string; answer: boolean; order: number };
+    //   nodes        — `turn::node` -> {kind, text, answer, order, preview}; the
+    //                  answer is the sum of the ANSWER-SIDE `text` nodes in
+    //                  insertion/display order, which is why a `node:remove` or an
+    //                  `attempt:discard` between appends can never leave a stale
+    //                  fragment in the text. `preview` marks a body this client does
+    //                  NOT hold whole (a seeded `redacted` node): it is excluded from
+    //                  the accumulators instead of contributing a bounded fragment.
+    //   orderByTurn  — the next insertion order of one turn. Per TURN (never one
+    //                  counter across turns) so two concurrent folds cannot skew
+    //                  each other's ordering; a seed sets it past its last node.
+    type NodeFold = {
+        kind: string;
+        text: string;
+        answer: boolean;
+        order: number;
+        preview: boolean;
+        /** Exact recorded length when a frame/seed states it (invariant 5). */
+        chars?: number;
+    };
+    // One in-flight canonical seed. `ops` buffers every turn-scope op that arrives
+    // while the read is outstanding; it is applied in arrival order right after the
+    // fold is installed (or flushed immediately if the turn settles first).
+    type SeedBuffer = {
+        /** Identity of THIS seed, so a superseded/late read cannot install. */
+        token: number;
+        ops: Array<{ op: WsDisplayOp; turnId: string }>;
+        /** The subscription's `turn_display` baseline captured when the seed STARTED. */
+        baselineRevision?: number;
+        baselineEpoch?: string;
+    };
     const foldKey = (turnId: string, id: string): string => `${turnId}::${id}`;
     const sectionOwns = new Map<string, boolean>();
     const nodes = new Map<string, NodeFold>();
     const textByTurn = new Map<string, string>();
     const reasoningByTurn = new Map<string, string>();
-    let insertOrder = 0;
+    const orderByTurn = new Map<string, number>();
+    // Turns whose terminal row already arrived. A canonical read that resolves
+    // after that point is a LATE read: the caller has already been handed its
+    // terminal outcome, so it must not repaint. Steady-state ops still apply —
+    // the terminal row rides the SESSION scope, and the last turn-scope delta is
+    // allowed to arrive after it.
+    const terminalTurns = new Set<string>();
+    const seeding = new Map<string, SeedBuffer>();
+    // Turns whose canonical seed has ALREADY been requested during this observation.
+    // A follow can be issued BEFORE the socket opens, and `onopen` then walks the same
+    // turn subscription — without this set the two paths would each issue a display read
+    // for one turn (the T2/T4 integration regression: two `GET .../display` legs for a
+    // new chat). Recovery re-seeds (explicit requestResync, server resync_required, a
+    // reconnect with no cursor to replay) opt out with `force`.
+    const seededTurns = new Set<string>();
+    let seedCounter = 0;
     // The turn this observation treats as "the answer being streamed" when the
-    // caller follows exactly one turn — the fallback key for an op that names no
-    // turn of its own.
+    // caller follows exactly one turn — the fallback key for `textOf` /
+    // `requestResync`, and NEVER a routing decision for an op (an op that names no
+    // turn cannot be attributed to a different one).
     let focusTurnId: string | undefined = options.turnIds?.[0];
 
     const setStatus = (next: StreamStatus): void => {
@@ -542,7 +668,7 @@ export const createHarnessStream = (
     };
 
     const scheduleReconnect = (): void => {
-        if (manualClose || reconnectCancel !== undefined) return;
+        if (closed || manualClose || reconnectCancel !== undefined) return;
         if (maxAttempts > 0 && attempts >= maxAttempts) {
             setStatus('closed');
 
@@ -559,28 +685,87 @@ export const createHarnessStream = (
         }, backoff + jitter);
     };
 
-    /**
-     * The bounded recovery for one turn: ask the REST contract for the canonical
-     * answer instead of guessing what the dropped frames contained. The fold is
-     * replaced (not appended) so a late delta on top of a re-read cannot
-     * double-print a sentence.
-     */
-    const recoverTurn = (turnId: string | undefined, reason: StreamResyncReason): void => {
-        events.onResync?.(reason, turnId);
-        const target = turnId ?? focusTurnId;
-        if (target === undefined) return;
+    /** The next insertion order of ONE turn (per turn, so concurrent folds never skew each other). */
+    const takeOrder = (turnId: string): number => {
+        const order = orderByTurn.get(turnId) ?? 0;
 
-        void readText(options.sessionId, target).then(
-            (text) => {
-                textByTurn.set(target, text);
-                events.onText?.(text, target);
-            },
-            () => {
-                // A failed re-read stays honest: nothing is invented, and the
-                // terminal `turn.upsert` (or the send flow's own canonical read)
-                // still ends the turn.
-            }
-        );
+        orderByTurn.set(turnId, order + 1);
+
+        return order;
+    };
+
+    /** The answer of one turn: the WHOLE text nodes classified answer-side by
+     *  `answersAsFlow` (root-shaped AND the entry agent's flow), in display order.
+     *  A `preview` node is excluded: its text is a bounded copy, not a body. */
+    const foldAnswerText = (turnId: string): string => {
+        const parts: Array<{ order: number; text: string }> = [];
+
+        for (const [key, fold] of nodes) {
+            if (!key.startsWith(`${turnId}::`)) continue;
+            if (fold.kind !== 'text' || !fold.answer || fold.preview) continue;
+            parts.push({ order: fold.order, text: fold.text });
+        }
+
+        return parts
+            .sort((left, right) => left.order - right.order)
+            .map((part) => part.text)
+            .join('');
+    };
+
+    /** The reasoning of one turn: every WHOLE reasoning node, display order (a
+     *  superseded thinking window is a preview and does not contribute). */
+    const foldReasoning = (turnId: string): string => {
+        const parts: Array<{ order: number; text: string }> = [];
+
+        for (const [key, fold] of nodes) {
+            if (!key.startsWith(`${turnId}::`)) continue;
+            if (fold.kind !== 'reasoning' || fold.preview) continue;
+            parts.push({ order: fold.order, text: fold.text });
+        }
+
+        return parts
+            .sort((left, right) => left.order - right.order)
+            .map((part) => part.text)
+            .join('');
+    };
+
+    /** Paint the accumulated answer of one turn (a snapshot, never a per-frame string). */
+    const emitText = (turnId: string): void => {
+        const next = foldAnswerText(turnId);
+
+        textByTurn.set(turnId, next);
+        events.onText?.(next, turnId);
+    };
+
+    /** Paint the accumulated reasoning of one turn. */
+    const emitReasoning = (turnId: string): void => {
+        const next = foldReasoning(turnId);
+
+        reasoningByTurn.set(turnId, next);
+        events.onReasoning?.(next, turnId);
+    };
+
+    /** Drop exactly `ids` and REPAINT the accumulators they contributed to: a
+     *  retry/discard changes the answer, and a surface that is not repainted keeps
+     *  the discarded fragment on screen until the next delta. */
+    const dropNodes = (turnId: string, ids: readonly string[]): void => {
+        let answerChanged = false;
+        let reasoningChanged = false;
+
+        for (const id of ids) {
+            const key = foldKey(turnId, id);
+            const node = nodes.get(key);
+
+            if (node === undefined) continue;
+            nodes.delete(key);
+            // Only a node that CONTRIBUTED can change the accumulator: a preview was
+            // already excluded from it.
+            if (node.kind === 'reasoning' && !node.preview) reasoningChanged = true;
+            else if (node.kind === 'text' && node.answer && !node.preview) answerChanged = true;
+        }
+
+        if (answerChanged) emitText(turnId);
+        if (reasoningChanged) emitReasoning(turnId);
     };
 
     /** Whether a node addressed to `sectionId` folds into THE ANSWER. ONE place, so
@@ -591,19 +776,77 @@ export const createHarnessStream = (
      *    - a section seen from `section:open` — whatever `isAnswerSection` decided
      *      when it opened (root-shaped AND the entry agent's flow);
      *    - a section NEVER seen opened — the CHILD side. Identity is the test, and an
-     *      unclassified flow cannot claim the answer; the gap that dropped its
-     *      `section:open` triggers `recoverTurn`, whose canonical display re-read
-     *      replaces this fold. */
+     *      unclassified flow cannot claim the answer; the missing `section:open` is
+     *      either replayed from the retained window (a sequence gap) or covered by
+     *      the canonical seed (`startSeed`) that `resync_required` escalates to. */
     const answersAsFlow = (turnId: string, sectionId: string | undefined): boolean =>
         sectionId === undefined ? true : sectionOwns.get(foldKey(turnId, sectionId)) === true;
 
-    /** Apply one display op to the fold. Painting happens through the callbacks. */
-    const applyOp = (op: WsDisplayOp, frameTurnId: string | undefined): void => {
-        const turnId = op.turnId ?? frameTurnId ?? focusTurnId;
+    /**
+     * Replace one turn's COMPLETE fold with a canonical display seed.
+     *
+     * Replace, never merge: a node the display does not name is stale (it belonged
+     * to an attempt the record discarded, or to a frame this client invented as a
+     * provisional continuation). The seed's `text`/`reasoning` are installed too,
+     * not recomputed from the nodes, so the reader sees EXACTLY what
+     * `textOfTurnDisplay` would persist for the same document.
+     *
+     * A seed that says NOTHING while the live fold already holds text is not
+     * allowed to blank it: the display route exists only once the turn projector
+     * does, and a read served in the gap before the first body is recorded can be
+     * empty while the op stream already carries a prefix. Keeping the live fold is
+     * the only behaviour that cannot lose content.
+     */
+    const installSeed = (turnId: string, seed: HarnessTurnSeed): void => {
+        const current = textByTurn.get(turnId) ?? '';
 
+        if (seed.text.length === 0 && current.length > 0) return;
+
+        for (const key of [...nodes.keys()]) {
+            if (key.startsWith(`${turnId}::`)) nodes.delete(key);
+        }
+        for (const key of [...sectionOwns.keys()]) {
+            if (key.startsWith(`${turnId}::`)) sectionOwns.delete(key);
+        }
+        for (const section of seed.sections) sectionOwns.set(foldKey(turnId, section.id), section.answer);
+
+        let order = 0;
+        for (const node of seed.nodes) {
+            const answer =
+                node.sectionId === undefined
+                    ? true
+                    : sectionOwns.get(foldKey(turnId, node.sectionId)) === true;
+
+            nodes.set(foldKey(turnId, node.id), {
+                kind: node.kind,
+                text: node.text,
+                answer,
+                order,
+                preview: node.preview,
+                ...(node.chars === undefined ? {} : { chars: node.chars })
+            });
+            order += 1;
+        }
+        orderByTurn.set(turnId, order);
+
+        const textChanged = (textByTurn.get(turnId) ?? '') !== seed.text;
+        const reasoningChanged = (reasoningByTurn.get(turnId) ?? '') !== seed.reasoning;
+
+        textByTurn.set(turnId, seed.text);
+        reasoningByTurn.set(turnId, seed.reasoning);
+
+        if (textChanged) events.onText?.(seed.text, turnId);
+        if (reasoningChanged) events.onReasoning?.(seed.reasoning, turnId);
+    };
+
+    /** Apply one display op to the fold. Painting happens through the callbacks.
+     *  `turnId` is REQUIRED: an op that names no turn is never attributed to
+     *  another turn (the pre-repair `focusTurnId` fallback could route a sibling's
+     *  frame into the answer being watched). */
+    const applyOp = (op: WsDisplayOp, turnId: string): void => {
         switch (op.op) {
             case 'section:open': {
-                if (turnId === undefined || op.section?.id === undefined) return;
+                if (op.section?.id === undefined) return;
                 // THE rule, shared with the REST read: root-shaped AND the entry agent's
                 // own flow. A parentless section whose agent is NOT the entry is a
                 // delegated lane recorded without lineage (or an `inline:<agent>`
@@ -615,92 +858,137 @@ export const createHarnessStream = (
                 return;
             }
             case 'node:insert': {
-                if (turnId === undefined || op.node?.id === undefined || op.node.kind === undefined) return;
-                insertOrder += 1;
+                if (op.node?.id === undefined || op.node.kind === undefined) return;
 
                 const kind = op.node.kind;
-                const text = typeof op.node.text === 'string' ? op.node.text : '';
+                const key = foldKey(turnId, op.node.id);
+                const existing = nodes.get(key);
+                // An INSERT is creation, never a rewrite: a replayed/stale insert of a
+                // node the canonical seed already installed must not shrink its body
+                // back to the (possibly empty) opening text. A genuine re-creation after
+                // an `attempt:discard` arrives only after that discard deleted the node,
+                // so `existing` is undefined there and the insert's text applies.
+                const text = existing === undefined && typeof op.node.text === 'string' ? op.node.text : (existing?.text ?? '');
                 // Classification lives in `answersAsFlow` (shared with the provisional
                 // append below): root-shaped + entry agent, and an unclassified section
                 // is the CHILD side, never a silent participant in the answer.
                 const answer = answersAsFlow(turnId, op.sectionId);
 
-                nodes.set(foldKey(turnId, op.node.id), { kind, text, answer, order: insertOrder });
+                nodes.set(key, {
+                    kind,
+                    text,
+                    answer,
+                    order: existing?.order ?? takeOrder(turnId),
+                    preview: existing?.preview ?? false
+                });
 
                 // A node can arrive WITH text (a replayed or committed node, or the
                 // first chunk an attempt publishes), and that text is already part
                 // of the answer. Waiting for the next `node:append` would leave the
-                // surface showing nothing for a turn that already has content.
-                if (kind === 'text' && answer && text.length > 0) {
-                    const next = foldAnswerText(turnId);
-
-                    textByTurn.set(turnId, next);
-                    events.onText?.(next, turnId);
-                }
+                // surface showing nothing for a turn that already has content. Only a
+                // CREATION paints: an insert of a node already in the fold adds no
+                // information (and a stale one must not repaint).
+                if (existing !== undefined || text.length === 0) return;
+                if (kind === 'text' && answer) emitText(turnId);
+                else if (kind === 'reasoning') emitReasoning(turnId);
 
                 return;
             }
             case 'node:append': {
-                if (turnId === undefined || op.nodeId === undefined || typeof op.delta !== 'string') return;
+                if (op.nodeId === undefined || typeof op.delta !== 'string') return;
                 const key = foldKey(turnId, op.nodeId);
                 const node = nodes.get(key);
                 const delta = op.delta;
 
                 // A delta for a node whose `node:insert` was the frame that got
                 // dropped is NOT discarded: it folds into a provisional text node
-                // so the answer keeps growing, and the gap resync's REST re-read
-                // replaces the fold with the canonical text a moment later. The
-                // provisional node is classified by the SAME rule as an insert
-                // (`answersAsFlow`) — it is the missing `section:open`/`node:insert`
-                // pair that this path exists for, so defaulting it to the answer side
+                // so the answer keeps growing while the gap replay/re-seed closes
+                // the window. The provisional node is classified by the SAME rule
+                // as an insert (`answersAsFlow`) — defaulting it to the answer side
                 // is precisely how a foreign agent's prose used to leak in.
-                const resolved: NodeFold = node ?? {
-                    kind: 'text',
-                    text: '',
-                    answer: answersAsFlow(turnId, op.sectionId),
-                    order: ++insertOrder
-                };
+                const resolved: NodeFold =
+                    node ??
+                    {
+                        kind: 'text',
+                        text: '',
+                        answer: answersAsFlow(turnId, op.sectionId),
+                        order: takeOrder(turnId),
+                        preview: false
+                    };
 
                 resolved.text += delta;
                 if (node === undefined) nodes.set(key, resolved);
 
-                if (resolved.kind === 'reasoning') {
-                    const next = `${reasoningByTurn.get(turnId) ?? ''}${delta}`;
-
-                    reasoningByTurn.set(turnId, next);
-                    events.onReasoning?.(next, turnId);
-
-                    return;
-                }
-                if (resolved.kind !== 'text') return;
-
-                const next = foldAnswerText(turnId);
-
-                textByTurn.set(turnId, next);
-                events.onText?.(next, turnId);
+                if (resolved.kind === 'reasoning') emitReasoning(turnId);
+                else if (resolved.kind === 'text') emitText(turnId);
 
                 return;
             }
             case 'node:set': {
-                if (turnId === undefined || op.nodeId === undefined) return;
+                if (op.nodeId === undefined) return;
                 const node = nodes.get(foldKey(turnId, op.nodeId));
-                const patch = (op as { patch?: { text?: string } }).patch;
+                const patch = op.patch;
 
-                if (node !== undefined && typeof patch?.text === 'string') node.text = patch.text;
+                if (node === undefined || patch === undefined) return;
+
+                let changed = false;
+
+                if (typeof patch.chars === 'number') node.chars = patch.chars;
+
+                // Text CONTENT of prose changes only through `node:append`; a
+                // `node:set.text` on a text/reasoning node is a redaction statement
+                // (T9/T23), never an arbitrary rewrite. Honouring a plain one would let a
+                // stale patch replace a recovered body with an empty/older string.
+                const prose = node.kind === 'text' || node.kind === 'reasoning';
+
+                if (patch.unredacted === true) {
+                    // The node regained the tail after a discard: `text` is the WHOLE
+                    // recorded body again, and the preview marker must be dropped.
+                    if (typeof patch.text === 'string' && node.text !== patch.text) {
+                        node.text = patch.text;
+                        changed = true;
+                    }
+                    if (node.preview) {
+                        node.preview = false;
+                        changed = true;
+                    }
+                } else if (typeof patch.text === 'string' && (!prose || patch.redacted === true)) {
+                    // `redacted: true` states `text` is a BOUNDED PREVIEW of a body the
+                    // server no longer ships whole. A live fold that already accumulated
+                    // that body must not shrink to the preview — the reader watched those
+                    // bytes arrive, and a later append would then extend a truncated
+                    // string. A seeded preview is replaced (the same bounded text).
+                    const keepsWholeBody =
+                        patch.redacted === true && !node.preview && node.text.length > patch.text.length;
+
+                    if (!keepsWholeBody) {
+                        if (node.text !== patch.text) {
+                            node.text = patch.text;
+                            changed = true;
+                        }
+                        if (patch.redacted === true && !node.preview) {
+                            node.preview = true;
+                            changed = true;
+                        }
+                    }
+                }
+
+                if (!changed) return;
+                if (node.kind === 'reasoning') emitReasoning(turnId);
+                else if (node.kind === 'text' && node.answer) emitText(turnId);
 
                 return;
             }
             case 'node:remove': {
-                if (turnId === undefined || op.nodeId === undefined) return;
-                nodes.delete(foldKey(turnId, op.nodeId));
+                if (op.nodeId === undefined) return;
+                dropNodes(turnId, [op.nodeId]);
 
                 return;
             }
             case 'attempt:discard': {
-                if (turnId === undefined) return;
                 // A retry names the EXACT nodes to drop, so the fold never has to
                 // track an attempt window itself.
-                for (const id of op.nodeIds ?? []) nodes.delete(foldKey(turnId, id));
+                dropNodes(turnId, op.nodeIds ?? []);
 
                 return;
             }
@@ -713,23 +1001,129 @@ export const createHarnessStream = (
         }
     };
 
-    /** The answer of one turn: the TEXT nodes classified answer-side by `answersAsFlow` (root-shaped AND the entry agent's flow), in insertion order. */
-    const foldAnswerText = (turnId: string): string => {
-        const parts: Array<{ order: number; text: string }> = [];
-
-        for (const [key, fold] of nodes) {
-            if (!key.startsWith(`${turnId}::`)) continue;
-            if (fold.kind !== 'text' || !fold.answer) continue;
-            parts.push({ order: fold.order, text: fold.text });
+    /** The turn-scope subscription watching `turnId`, if this observation has one. */
+    const turnSubscriptionOf = (turnId: string): Subscription | undefined => {
+        for (const sub of subscriptions.values()) {
+            if (sub.scope === 'turn' && sub.turnId === turnId) return sub;
         }
 
-        return parts
-            .sort((left, right) => left.order - right.order)
-            .map((part) => part.text)
-            .join('');
+        return undefined;
+    };
+
+    /**
+     * Finish one seed: install the canonical fold (when the evidence allows it) and
+     * apply every op buffered while the read was outstanding, in arrival order.
+     *
+     * The buffer is applied even when the read FAILED: the local fold is the best
+     * available state, and dropping the ops would lose chunks on top of a missing
+     * prefix. A superseded seed (`seeding.get(turnId) !== buffer`) or a close hands
+     * the decision to the owner of the newer state.
+     */
+    const finishSeed = (turnId: string, buffer: SeedBuffer, seed: HarnessTurnSeed | null): void => {
+        // A closed observation is final: a read that resolves afterwards is a
+        // late read and may not repaint or emit (B3).
+        if (closed || manualClose) return;
+        if (seeding.get(turnId) !== buffer) return;
+        seeding.delete(turnId);
+
+        if (seed !== null && !terminalTurns.has(turnId)) {
+            // Revision evidence is per kind/id/epoch (harness-stream.ts:381-395). A
+            // read BELOW the subscription's baseline was served by a replica that
+            // has not seen what this stream already saw: installing it would move
+            // the fold backwards, and the buffered ops would then re-add fragments
+            // on top of the stale prefix. Skip the install, keep the stream state.
+            const staleRevision =
+                seed.revision !== undefined &&
+                buffer.baselineRevision !== undefined &&
+                seed.revision < buffer.baselineRevision;
+            const foreignEpoch =
+                seed.epoch !== undefined &&
+                buffer.baselineEpoch !== undefined &&
+                seed.epoch !== buffer.baselineEpoch;
+
+            if (!staleRevision && !foreignEpoch) installSeed(turnId, seed);
+        }
+
+        for (const entry of buffer.ops) applyOp(entry.op, entry.turnId);
+    };
+
+    /**
+     * Start (or supersede) the canonical seed of one turn.
+     *
+     * All THREE recovery causes converge here — a fresh turn follow (the turn scope
+     * starts at the server's CURRENT position, so the prefix exists only in the
+     * display), a server `resync_required` (the retained window is gone), and an
+     * explicit `requestResync`. A plain sequence gap does NOT: it re-subscribes from
+     * its cursor and the server replays.
+     *
+     * A NEW follow and the socket's opening registration can both reach this for the
+     * same turn (a follow issued while the socket is still connecting is seen again by
+     * `onopen`). They are the same recovery, not two: a non-forced seed is issued at
+     * most ONCE per turn. Genuine re-recoveries pass `force` — an explicit resync, a
+     * server resync demand, or a reconnect with nothing to replay.
+     *
+     * Ops for this turn are buffered from this instant until `finishSeed` applies
+     * them; that is what makes "quiesce during the read, then continue" exact.
+     */
+    const startSeed = (
+        turnId: string,
+        reason?: StreamResyncReason,
+        evidence?: { revision?: number; epoch?: string },
+        force = false
+    ): void => {
+        if (closed || manualClose) return;
+        if (!force && seededTurns.has(turnId)) return;
+
+        seededTurns.add(turnId);
+
+        const previous = seeding.get(turnId);
+        const sub = turnSubscriptionOf(turnId);
+        // The resync frame's own resource record is the authoritative baseline when
+        // present (the client is stated to be behind revision R, so an older read is
+        // stale by definition); otherwise the registration baseline is the best
+        // evidence available.
+        const baselineRevision = evidence?.revision ?? sub?.baselineRevision;
+        const baselineEpoch = evidence?.epoch ?? sub?.baselineEpoch;
+        const buffer: SeedBuffer = {
+            token: ++seedCounter,
+            // A seed that supersedes an in-flight one inherits its buffer: those
+            // frames have not been applied yet, and the newer read does not make
+            // them disappear.
+            ops: previous?.ops ?? [],
+            ...(baselineRevision === undefined ? {} : { baselineRevision }),
+            ...(baselineEpoch === undefined ? {} : { baselineEpoch })
+        };
+
+        seeding.set(turnId, buffer);
+        if (reason !== undefined) events.onResync?.(reason, turnId);
+
+        // `readSeed` is the full fold; `readText` remains the text-only fallback a
+        // pre-R4 host may pass. The DEFAULT is the harness display read.
+        const pending: Promise<HarnessTurnSeed | null> =
+            options.readSeed !== undefined
+                ? options.readSeed(options.sessionId, turnId, entryAgent)
+                : options.readText !== undefined
+                  ? options.readText(options.sessionId, turnId).then(
+                        (text): HarnessTurnSeed => ({
+                            turnId,
+                            sections: [],
+                            nodes: [],
+                            text,
+                            reasoning: ''
+                        })
+                    )
+                  : readHarnessTurnSeed(options.sessionId, turnId, entryAgent);
+
+        void pending.then(
+            (seed) => finishSeed(turnId, buffer, seed),
+            () => finishSeed(turnId, buffer, null)
+        );
     };
 
     const handleFrame = (raw: unknown): void => {
+        // A frame delivered in the same tick as `close()` (a synchronous socket
+        // double, or an event already queued by the host) is not observable.
+        if (closed) return;
         if (typeof raw !== 'object' || raw === null || typeof (raw as { type?: unknown }).type !== 'string') return;
         const frame = raw as WsServerFrame;
 
@@ -771,6 +1165,24 @@ export const createHarnessStream = (
             sub.cursor = state.cursor;
             sub.want = state.sequence + 1;
 
+            // The atomic counter baseline at registration (engine/shared/
+            // harness-stream.ts:622-639): a REST read issued AFTER this frame that
+            // returns a revision at or above the matching record already reflects
+            // everything the stream said up to `sequence`. Only the `turn_display`
+            // record is compared (display and events are pure folds of the turn
+            // record and share its revision), and only within one epoch.
+            for (const record of Array.isArray(state.revisions) ? state.revisions : []) {
+                if (typeof record !== 'object' || record === null) continue;
+                const candidate = record as { resource?: unknown; id?: unknown; revision?: unknown; epoch?: unknown };
+
+                if (candidate.resource !== 'turn_display') continue;
+                if (sub.turnId !== undefined && candidate.id !== sub.turnId) continue;
+                if (typeof candidate.revision !== 'number') continue;
+
+                sub.baselineRevision = candidate.revision;
+                if (typeof candidate.epoch === 'string') sub.baselineEpoch = candidate.epoch;
+            }
+
             return;
         }
 
@@ -778,14 +1190,19 @@ export const createHarnessStream = (
             const update = frame as WsUpdate;
             const sub = subscriptions.get(update.subscription_id);
             const want = sub?.want ?? null;
+            const gapped = sub !== undefined && want !== null && update.sequence > want;
 
             // GAP by arithmetic: a server that dropped frames must say so, and a
-            // client that can count notices when it did not.
-            if (sub !== undefined && want !== null && update.sequence > want) {
+            // client that can count notices when it did not. The recovery is the
+            // REPLAY: re-subscribe from the last APPLIED cursor and the server
+            // re-sends the retained window (`subscription_state.replayed_frames`
+            // says how much). Never a REST replacement here — that would throw away
+            // the whole prefix this fold already holds.
+            if (gapped && sub !== undefined) {
                 sub.want = null;
                 send({ type: 'unsubscribe', subscription_id: sub.id });
                 sendSubscribe(sub);
-                recoverTurn(sub.turnId, 'frames_dropped');
+                events.onResync?.('frames_dropped', sub.turnId);
             }
 
             if (sub !== undefined) {
@@ -800,17 +1217,59 @@ export const createHarnessStream = (
                 return;
             }
 
+            // A TURN-scope frame above the expected sequence is NOT applied here: the
+            // retained window is about to re-deliver it (and everything between) in
+            // order, and applying it now would append the delta a second time once the
+            // replay arrives. If the window is gone the server answers `resync_required`
+            // and the canonical seed replaces the fold, which covers the same bytes.
+            // SESSION frames are last-writer-wins rows, so applying them immediately is
+            // safe and avoids holding a terminal `turn.upsert` hostage to a replay.
+            if (gapped && sub.scope === 'turn') return;
+
             if (update.kind === 'turn.upsert' && update.turn !== undefined) {
+                // A terminal row is the turn's final outcome. Record it BEFORE the
+                // caller sees it, so a canonical read that resolves after this frame
+                // is a LATE read and cannot repaint the settled surface. A seed still
+                // in flight is cancelled here and its buffer FLUSHED, because those
+                // chunks arrived before the terminal row and the caller's settle
+                // snapshot must include them.
+                if (isTerminalTurnStatus(update.turn.status)) {
+                    terminalTurns.add(update.turn.id);
+
+                    const pendingSeed = seeding.get(update.turn.id);
+
+                    if (pendingSeed !== undefined) {
+                        seeding.delete(update.turn.id);
+                        for (const entry of pendingSeed.ops) applyOp(entry.op, entry.turnId);
+                    }
+                }
                 events.onTurn?.(update.turn);
 
                 return;
             }
 
             if (update.kind === 'display.ops') {
-                const turnId = update.turn_id ?? sub?.turnId;
+                const frameTurnId = update.turn_id ?? sub?.turnId;
 
-                if (turnId !== undefined) focusTurnId = turnId;
-                for (const op of update.ops ?? []) applyOp(op, turnId);
+                if (frameTurnId !== undefined) focusTurnId = frameTurnId;
+                for (const op of update.ops ?? []) {
+                    // Each op carries its own turn when a frame batches several; an op
+                    // that names NO turn is not attributable to the focused one (a
+                    // sibling's prose must never be routed into the watched answer).
+                    const turnId = op.turnId ?? frameTurnId;
+
+                    if (turnId === undefined) continue;
+                    const buffer = seeding.get(turnId);
+
+                    if (buffer !== undefined) {
+                        // Quiesce during the in-flight canonical read. The op is kept,
+                        // in arrival order, and applied right after the seed lands.
+                        buffer.ops.push({ op, turnId });
+
+                        continue;
+                    }
+                    applyOp(op, turnId);
+                }
 
                 return;
             }
@@ -841,11 +1300,49 @@ export const createHarnessStream = (
             const sub = subscriptions.get(resync.subscription_id);
 
             epoch = resync.epoch;
-            cursor = resync.cursor;
-            if (sub === undefined) return;
-            sub.cursor = resync.cursor;
+            if (sub === undefined) {
+                cursor = resync.cursor;
+
+                return;
+            }
+
+            // A server `resync_required` REPLACES registration: the subscription was
+            // never opened (or lost its window), so no further `update` would arrive.
+            // Re-subscribe it FRESH — sending the resync cursor back would name the
+            // expired window again and loop — and seed the fold while the new
+            // subscription's ops are buffered. The fresh `subscription_state` supplies
+            // the next baseline; the display read closes the gap the lost frames left.
+            sub.cursor = null;
             sub.want = null;
-            recoverTurn(sub.turnId, resync.reason);
+            cursor = null;
+            sendSubscribe(sub);
+
+            // The server stated the retained window is GONE (cursor_expired /
+            // epoch_mismatch / frames_dropped): a replay cannot restore it, so this
+            // is the case that escalates to the canonical fold seed. A session-scope
+            // resync has no display tree to fold; the caller re-reads its own rows.
+            if (sub.scope === 'turn' && sub.turnId !== undefined) {
+                // The frame names the resources the client is behind, with their
+                // revisions and epoch — a stronger baseline than the registration
+                // one. A display read below it cannot be the current fold.
+                const required = (resync.resources ?? []).find(
+                    (resource) =>
+                        (resource.resource === 'turn_display' || resource.resource === 'turn') &&
+                        (resource.id === sub.turnId || resource.id === null)
+                );
+
+                startSeed(
+                    sub.turnId,
+                    resync.reason,
+                    required === undefined ? undefined : { revision: required.revision, epoch: required.epoch },
+                    // The server demanded a reconciliation: it supersedes any seed
+                    // already running for this turn, whose evidence may predate the
+                    // lost window.
+                    true
+                );
+            } else {
+                events.onResync?.(resync.reason, sub.turnId);
+            }
 
             return;
         }
@@ -861,6 +1358,9 @@ export const createHarnessStream = (
     };
 
     const connect = (): void => {
+        // Close is FINAL for this observation (B2): the caller settled its turn,
+        // so a later connect/follow must never reopen the socket.
+        if (closed) return;
         if (factory === undefined) {
             // No socket in this host at all (a bare-node test, a locked-down
             // browser). Degraded observation, never a failed task: the caller
@@ -873,7 +1373,6 @@ export const createHarnessStream = (
         if (status === 'connecting' || status === 'open') return;
 
         setStatus(attempts === 0 ? 'connecting' : 'reconnecting');
-        manualClose = false;
 
         let created: StreamSocket;
 
@@ -902,13 +1401,33 @@ export const createHarnessStream = (
 
             for (const sub of subscriptions.values()) sendSubscribe(sub);
 
-            // A reconnect can silently miss deltas (the run kept going while the
-            // socket was down), so the fold of every followed turn is re-read
-            // once, bounded — this is what makes "dropped socket, still correct"
-            // true rather than merely "still running".
-            if (attempts > 0) {
+            // A FRESH turn subscription starts at the server's CURRENT position
+            // (contract: a new subscription's `sequence` is its own baseline), so
+            // every op published before this point exists only in the canonical
+            // display. Seed each pre-subscribed turn ONCE, here — a turn followed
+            // later seeds in `followTurn`, and a RECONNECT resumes by cursor (a
+            // `resync_required` frame escalates to a seed, so a correct fold is
+            // never overwritten by a reconnect). An observation resumed from a
+            // persisted {epoch, cursor} is a reconnect in everything but name: the
+            // server replays from that cursor, so it must not be seeded on top.
+            if (attempts === 0 && options.resume === undefined) {
                 for (const sub of subscriptions.values()) {
-                    if (sub.scope === 'turn' && sub.turnId !== undefined) recoverTurn(sub.turnId, 'reconnected');
+                    // Non-forced: a follow issued before this open may already have
+                    // seeded the same turn. One recovery, one display read.
+                    if (sub.scope === 'turn' && sub.turnId !== undefined) startSeed(sub.turnId);
+                }
+            } else if (attempts > 0) {
+                // A reconnect normally resumes from its cursor. A subscription whose
+                // cursor was cleared (a resync replaced registration and the fresh
+                // state frame never arrived) has NOTHING to replay, so its fold is
+                // stale by construction: seed it instead of silently watching the
+                // server's current position without the prefix.
+                for (const sub of subscriptions.values()) {
+                    if (sub.scope === 'turn' && sub.turnId !== undefined && sub.cursor === null) {
+                        // Forced: an earlier seed exists for this turn, and this fold
+                        // must be re-anchored after a connection that cannot replay.
+                        startSeed(sub.turnId, undefined, undefined, true);
+                    }
                 }
             }
         };
@@ -963,16 +1482,34 @@ export const createHarnessStream = (
         connect,
 
         followTurn: (turnId: string): void => {
+            // An explicitly closed observation is inert (B2): a follow that lost
+            // the race against Stop must not add a scope, seed, or redial.
+            if (closed) return;
+
             for (const sub of subscriptions.values()) {
                 if (sub.scope === 'turn' && sub.turnId === turnId) return;
             }
 
             focusTurnId = turnId;
             openSubscription('turn', turnId);
+            // Seed the fold on EVERY fresh follow, not only when nothing has been
+            // painted yet: the turn scope registers at the server's current
+            // position, so the delta that started the answer is already behind it.
+            // A follow issued before the socket opens is seen again by `onopen`;
+            // `seededTurns` keeps that opening pass from issuing a SECOND read.
+            startSeed(turnId);
         },
 
         requestResync: (turnId?: string): void => {
-            recoverTurn(turnId ?? focusTurnId, 'frames_dropped');
+            if (closed) return;
+
+            const target = turnId ?? focusTurnId;
+
+            // Explicit caller demand: ALWAYS a fresh read, even if the follow already
+            // seeded this turn (a caller uses it when it wants certainty about the
+            // prefix, e.g. an explicit late join).
+            if (target !== undefined) startSeed(target, 'frames_dropped', undefined, true);
+            else events.onResync?.('frames_dropped', undefined);
         },
 
         resumeState: () => ({ epoch, cursor }),
@@ -980,20 +1517,21 @@ export const createHarnessStream = (
         status: () => status,
 
         // The accumulated answer of one turn (or of the focused turn), so a
-        // surface that mounts mid-stream can paint what already arrived.
-        textOf: (turnId?: string): string => {
-            const key = turnId ?? focusTurnId ?? '';
-
-            if (textByTurn.has(key)) return textByTurn.get(key) as string;
-
-            // No key match: the single followed turn, when there is exactly one.
-            if (textByTurn.size === 1) return [...textByTurn.values()][0] as string;
-
-            return '';
-        },
+        // surface that mounts mid-stream can paint what already arrived. Strictly
+        // keyed by turn: with two concurrent folds alive, returning "the only text
+        // there is" for an unrelated id would hand one turn's answer to another.
+        textOf: (turnId?: string): string => textByTurn.get(turnId ?? focusTurnId ?? '') ?? '',
 
         close: (reason?: string): void => {
+            // Finality first: every callback that could re-enter this observation
+            // (a seed that resolves, a socket event, a caller's late `followTurn`)
+            // observes `closed` and does nothing.
+            closed = true;
             manualClose = true;
+            // A read that resolves after this point is a LATE read: its buffer is
+            // dropped with the seed, and `finishSeed` refuses a replaced entry. No
+            // callback may fire after the caller closed the observation.
+            seeding.clear();
             clearHeartbeat();
 
             if (reconnectCancel !== undefined) {

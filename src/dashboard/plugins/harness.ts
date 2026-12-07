@@ -40,7 +40,10 @@ import { API_ROOT_STORAGE_KEY } from '@loadscript/harness';
 import { createChatDashboard, type ChatDashboardOptions } from '../composition';
 import type { Dashboard } from '@rightless/dashboards';
 import type { StreamSocket } from '../../api/harness-stream';
-import type { ChatAttachment } from '../../api/conversation';
+import {
+    TRACKED_CONVERSATION_NAMESPACES_KEY,
+    type ChatAttachment
+} from '../../api/conversation';
 import {
     HARNESS_PRELOAD_PLUGIN_ID,
     HARNESS_PRELOAD_SOURCE_SETTING
@@ -311,6 +314,29 @@ export type HarnessTransportOptions = {
     sessionsStatus?: number;
     /** The sentence the failing session list reports. */
     sessionsMessage?: string;
+    /**
+     * B4: hold the session LISTING open until the returned value settles. The
+     * snapshot (ids + rows) is taken when the request ARRIVES, so the parked page
+     * is exactly the one that predates the create/delete/rename a test performs
+     * while it is held.
+     */
+    sessionsGate?: (list: { ids: readonly string[] }) => unknown;
+    /**
+     * B1: hold `POST /sessions` open until the returned value settles. Nothing is
+     * committed until the wait is over, so this is the "record creation genuinely
+     * in flight while the operator navigates" window.
+     */
+    sessionCreateGate?: (create: { model: string }) => unknown;
+    /** Refuse `POST /sessions` with this status/message (after the gate). */
+    sessionCreateStatus?: number;
+    /** The sentence the refused create reports. */
+    sessionCreateMessage?: string;
+    /**
+     * B5: hold `DELETE /sessions/{id}` open until the returned value settles. The
+     * row is removed only AFTER the wait, so a test can select the doomed
+     * conversation while its deletion is genuinely in flight.
+     */
+    sessionDeleteGate?: (session: { sessionId: string }) => unknown;
     /** Answer the identified READ of one id with this status/message. */
     readErrors?: Record<string, { status: number; message: string }>;
     /**
@@ -363,6 +389,75 @@ export type HarnessTransportOptions = {
      * already committed, exactly like the real server's durable-before-answer rule).
      */
     preloadWriteGate?: (write: { sessionId: string; sourceId: string | null }) => unknown;
+    /**
+     * The canonical `GET /sessions/{id}/turns/{turnId}/display` answer (R4). Returning
+     * `undefined` keeps the pre-R4 behaviour: the read answers the contract's 404, so a
+     * test that never described a display keeps exercising the "seed unavailable" path.
+     */
+    display?: (read: { sessionId: string; turnId: string }) => { display: unknown } | undefined;
+    /**
+     * How a submitted turn's ops reach the client.
+     *
+     * `'auto'` (default) waits until a session AND a turn subscription exist, then
+     * streams — the shape the pre-R4 integration tests pin. `'manual'` publishes
+     * nothing on its own: the test drives `publishOps`/`settleTurn`, which is the
+     * PRODUCTION race a late-joining turn scope actually faces (deltas exist before
+     * the subscription does).
+     */
+    turnDelivery?: 'auto' | 'manual';
+    /**
+     * MANUAL mode only: ops the SERVER publishes inside the submit handler, before the
+     * receipt is answered. The client cannot have a turn subscription yet, so these are
+     * exactly the deltas a fresh follow must recover from canonical display.
+     */
+    opsOnSubmit?: (turn: {
+        sessionId: string;
+        turnId: string;
+        input: string;
+        reply: string;
+    }) => readonly unknown[] | undefined;
+    /**
+     * `'all'` replays every retained op to a FRESH turn subscription. The real server
+     * does not: a new subscription starts at its current position, and only a resuming
+     * cursor replays. Default `'none'`, so the double models the production race; a
+     * test that needs the old shortcut asks for it explicitly.
+     */
+    replay?: 'none' | 'all';
+    /**
+     * The status the submit receipt reports. `'done'` models a scripted preset that
+     * finished before the observation existed, which is the terminal canonical-read
+     * fallback in services/provider.ts.
+     */
+    receiptStatus?: 'queued' | 'running' | 'done' | 'cancelled';
+    /**
+     * Hold `PATCH /sessions/{id}` (the model write `stream()` issues when the pick
+     * moved) open until the returned value settles. B2 needs a model PATCH that is
+     * genuinely in flight when Stop arrives.
+     */
+    modelPatchGate?: (patch: { sessionId: string; body: Record<string, unknown> }) => unknown;
+    /**
+     * Hold `GET /sessions/{id}/threads` (the conversation-thread roster) open until
+     * the returned value settles — the second distinct pre-submit await.
+     */
+    threadsGate?: (read: { sessionId: string }) => unknown;
+    /**
+     * Hold `GET /sessions/{id}/definition` (the entry-agent resolve) open until the
+     * returned value settles — the third distinct pre-submit await.
+     */
+    definitionGate?: (read: { sessionId: string }) => unknown;
+    /**
+     * Hold the `POST /tasks` RESPONSE open until the returned value settles. The
+     * turn is already recorded server-side (a real submit is committed before its
+     * receipt), so this is exactly the "submit genuinely in flight" window B2 must
+     * survive: the client has no receipt yet, and Stop must not discard the only
+     * identity that can cancel the run.
+     */
+    submitGate?: (turn: {
+        sessionId: string;
+        turnId: string;
+        input: string;
+        status: 'queued' | 'running' | 'done' | 'cancelled';
+    }) => unknown;
 };
 
 export type HarnessTransport = {
@@ -404,6 +499,25 @@ export type HarnessTransport = {
      * failure that stops failing without reinstalling the whole double.
      */
     setPreloadError: (sessionId: string, error: { status: number; message: string } | null) => void;
+    /**
+     * Publish display ops on one turn's scope NOW, server-side (R4). In `'manual'`
+     * delivery this is the live projector; `drop: true` records an op WITHOUT
+     * emitting it, which is how a test produces a real sequence gap whose retained
+     * window a resuming cursor replays.
+     */
+    publishOps: (input: {
+        sessionId: string;
+        turnId: string;
+        ops: readonly unknown[];
+        drop?: boolean;
+    }) => void;
+    /** Emit one turn's terminal row (and its usage) on the session scope. */
+    settleTurn: (input: {
+        sessionId: string;
+        turnId: string;
+        status?: 'done' | 'error' | 'cancelled';
+        detail?: string;
+    }) => void;
 };
 
 type WireSession = {
@@ -448,9 +562,13 @@ type PendingTurn = {
     threadId: string;
     input: string;
     reply: string;
-    /** Ops buffered for a turn scope that subscribed after the deltas were produced. */
+    /** Every op the turn produced, in server order. The INDEX is the op's turn-scope sequence (1-based). */
     ops: any[];
     delivered: boolean;
+    /** True once the terminal row was published (a manual `settleTurn` or auto delivery). */
+    settled?: boolean;
+    /** The `turn_display` revision the subscription baseline and a display read are compared against. */
+    displayRevision?: number;
 };
 
 const sessionIdCounter = { value: 0 };
@@ -596,14 +714,39 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
     const find = (id: string): WireSession | undefined => sessions.get(id);
 
     // ——— the stream double ————————————————————————————————————————————————————
+    type FakeSubscription = {
+        id: string;
+        scope: string;
+        sessionId?: string;
+        turnId?: string;
+        sequence: number;
+        cursor: string;
+    };
     type FakeConnection = StreamSocket & {
         frames: any[];
         receive: (frame: unknown) => void;
         open: () => void;
         shut: (code?: number) => void;
-        subscriptions: Array<{ id: string; scope: string; sessionId?: string; turnId?: string; sequence: number; cursor: string }>;
+        subscriptions: FakeSubscription[];
         /** Emit one `update` frame on the subscription matching the scope/ids. */
-        emit: (scope: 'session' | 'turn', payload: Record<string, unknown>, ids?: { sessionId?: string; turnId?: string }) => void;
+        emit: (
+            scope: 'session' | 'turn',
+            payload: Record<string, unknown>,
+            ids?: { sessionId?: string; turnId?: string },
+            sequence?: number
+        ) => void;
+    };
+
+    /**
+     * The sequence a resuming cursor names. The fake uses the client's own cursor
+     * spelling (`${subscriptionId}-${sequence}`); a malformed cursor means "start
+     * fresh" rather than a crash, which is the only honest reading of garbage.
+     */
+    const sequenceOfCursor = (cursor: unknown): number | undefined => {
+        if (typeof cursor !== 'string') return undefined;
+        const value = Number(cursor.slice(cursor.lastIndexOf('-') + 1));
+
+        return Number.isFinite(value) && value >= 0 ? value : undefined;
     };
 
     const makeConnection = (): FakeConnection => {
@@ -638,7 +781,12 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
             shut: (code?: number) => {
                 socket.onclose?.({ code });
             },
-            emit: (scope: 'session' | 'turn', payload: Record<string, unknown>, ids?: { sessionId?: string; turnId?: string }) => {
+            emit: (
+                scope: 'session' | 'turn',
+                payload: Record<string, unknown>,
+                ids?: { sessionId?: string; turnId?: string },
+                sequence?: number
+            ) => {
                 const matches = socket.subscriptions.filter(
                     (sub) =>
                         sub.scope === scope &&
@@ -648,7 +796,10 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                 );
 
                 for (const sub of matches) {
-                    sub.sequence += 1;
+                    // A TURN op carries the sequence its retained position names (so a
+                    // replay is byte-identical to the live frame). A session frame keeps
+                    // its own per-subscription counter.
+                    sub.sequence = sequence === undefined ? sub.sequence + 1 : sequence;
                     sub.cursor = `${sub.id}-${sub.sequence}`;
                     socket.receive({
                         type: 'update',
@@ -664,6 +815,27 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
 
         const handleClientFrame = (frame: any): void => {
             if (frame.type === 'subscribe') {
+                const pending =
+                    frame.scope === 'turn' && frame.turn_id !== undefined
+                        ? turns.find((turn) => turn.turnId === frame.turn_id)
+                        : undefined;
+                const requested = sequenceOfCursor(frame.cursor);
+                // PRODUCTION SEMANTICS: a FRESH subscription starts at the server's
+                // CURRENT position and receives nothing from before it; only a
+                // RESUMING cursor replays the retained window from that position. The
+                // old double replayed every op to every fresh late subscriber, which
+                // hid the very race the client has to recover from. `replay: 'all'`
+                // restores the old shortcut explicitly.
+                const from =
+                    pending === undefined
+                        ? 0
+                        : requested !== undefined
+                          ? Math.min(requested, pending.ops.length)
+                          : options.replay === 'all'
+                            ? 0
+                            : pending.ops.length;
+                const baseline = pending === undefined ? requested ?? 0 : pending.ops.length;
+
                 const existing = socket.subscriptions.find((sub) => sub.id === frame.subscription_id);
 
                 if (existing === undefined) {
@@ -672,8 +844,8 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                         scope: frame.scope,
                         ...(frame.session_id === undefined ? {} : { sessionId: frame.session_id }),
                         ...(frame.turn_id === undefined ? {} : { turnId: frame.turn_id }),
-                        sequence: 0,
-                        cursor: `${frame.subscription_id}-0`
+                        sequence: from,
+                        cursor: `${frame.subscription_id}-${from}`
                     });
                 }
 
@@ -682,21 +854,47 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                     subscription_id: frame.subscription_id,
                     scope: frame.scope,
                     epoch: 'test-epoch',
-                    sequence: 0,
-                    cursor: `${frame.subscription_id}-0`,
-                    revisions: [],
+                    // Registration is the atomic baseline: the sequence the client is
+                    // reconciled against, and the revision a later REST read can be
+                    // compared with.
+                    sequence: baseline,
+                    cursor: `${frame.subscription_id}-${baseline}`,
+                    revisions:
+                        pending === undefined
+                            ? []
+                            : [
+                                  {
+                                      resource: 'turn_display',
+                                      id: pending.turnId,
+                                      revision: pending.displayRevision ?? 0,
+                                      epoch: 'test-epoch'
+                                  }
+                              ],
                     publishes: []
                 });
 
-                // A turn scope opened AFTER the deltas were produced replays them,
-                // which is the late-subscribe case the send flow handles.
-                if (frame.scope === 'turn' && frame.turn_id !== undefined) {
-                    const pending = turns.find((turn) => turn.turnId === frame.turn_id);
+                // The retained window, from the requested position up to the last op
+                // the turn produced. A fresh subscription with `replay: 'none'` starts
+                // at the end, so this loop runs zero times.
+                if (pending !== undefined && from < pending.ops.length) {
+                    const subscription = socket.subscriptions.find((sub) => sub.id === frame.subscription_id);
 
-                    if (pending !== undefined) {
-                        for (const op of pending.ops) {
-                            socket.emit('turn', { kind: 'display.ops', turn_id: pending.turnId, ops: [op] }, { turnId: pending.turnId });
-                        }
+                    for (let index = from; index < pending.ops.length; index += 1) {
+                        socket.receive({
+                            type: 'update',
+                            subscription_id: frame.subscription_id,
+                            sequence: index + 1,
+                            cursor: `${frame.subscription_id}-${index + 1}`,
+                            at: Date.now(),
+                            kind: 'display.ops',
+                            turn_id: pending.turnId,
+                            ops: [pending.ops[index]]
+                        });
+                    }
+
+                    if (subscription !== undefined) {
+                        subscription.sequence = pending.ops.length;
+                        subscription.cursor = `${subscription.id}-${pending.ops.length}`;
                     }
                 }
 
@@ -711,6 +909,79 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
         connections.push(socket);
 
         return socket;
+    };
+
+    /** A turn row in the wire shape the session scope publishes. */
+    const turnRowOf = (turn: PendingTurn, status: 'running' | 'done' | 'error' | 'cancelled', detail?: string) => ({
+        id: turn.turnId,
+        index: 1,
+        promptPreview: turn.input,
+        promptChars: turn.input.length,
+        status,
+        state: status === 'running' ? 'streaming' : status === 'done' ? 'complete' : status,
+        threadId: turn.threadId,
+        updatedAt: Date.now(),
+        ...(status === 'done' ? { usage } : {}),
+        ...(detail === undefined ? {} : { detail }),
+        sectionCount: 1,
+        stepCount: 0,
+        activeAgents: ['instruct'],
+        blocks: []
+    });
+
+    /** Publish one turn row (and, when it completed, its usage) on the session scope. */
+    const emitTurnRow = (turn: PendingTurn, status: 'running' | 'done' | 'error' | 'cancelled', detail?: string): void => {
+        for (const connection of connections) {
+            connection.emit(
+                'session',
+                { kind: 'turn.upsert', turn: turnRowOf(turn, status, detail) },
+                { sessionId: turn.sessionId }
+            );
+            if (status === 'done') {
+                connection.emit(
+                    'session',
+                    { kind: 'usage.updated', turn_id: turn.turnId, usage_patch: usage },
+                    { sessionId: turn.sessionId }
+                );
+            }
+        }
+    };
+
+    /**
+     * Record one display op and send it to every listening turn scope. The op's
+     * POSITION in `ops` is its turn-scope sequence, so a later cursor replay
+     * reproduces the live frames exactly. `drop` records without sending — the frame
+     * the broker lost — and is what makes the client's gap arithmetic reachable.
+     */
+    const publishTurnOp = (turn: PendingTurn, op: unknown, drop = false): void => {
+        turn.ops.push(op);
+        turn.displayRevision = (turn.displayRevision ?? 0) + 1;
+
+        if (drop) return;
+
+        const sequence = turn.ops.length;
+
+        for (const connection of connections) {
+            connection.emit(
+                'turn',
+                { kind: 'display.ops', turn_id: turn.turnId, ops: [op] },
+                { turnId: turn.turnId },
+                sequence
+            );
+        }
+    };
+
+    /** Publish the terminal row exactly once. */
+    const settleTurnNow = (
+        turn: PendingTurn,
+        status: 'done' | 'error' | 'cancelled',
+        detail?: string
+    ): void => {
+        if (turn.settled) return;
+        turn.settled = true;
+        turn.delivered = true;
+        turn.displayRevision = (turn.displayRevision ?? 0) + 1;
+        emitTurnRow(turn, status, detail);
     };
 
     /** Wait (briefly) for a session-scope subscription, then stream the turn. */
@@ -741,75 +1012,23 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
 
         const chunks = turn.reply.length > 0 ? [turn.reply.slice(0, Math.ceil(turn.reply.length / 2)), turn.reply.slice(Math.ceil(turn.reply.length / 2))] : [];
 
-        // Every op this turn produces is RECORDED (for a turn scope that subscribes
-        // late — see the replay in the `subscribe` handler) AND SENT on the turn scope
-        // the moment it exists. The send matters: the stream's ordering contract is
-        // "`section:open` precedes every op naming that section"
-        // (packages/underload/harness/src/shared/harness-stream.ts:148), and the client
-        // fold classifies a node by the section it was opened with — a double that
-        // streamed only the appends would exercise a shape the real projector never
-        // produces (an insert whose `section:open` was never seen).
-        const emitOp = (op: any): void => {
-            turn.ops.push(op);
-
-            for (const connection of connections) {
-                connection.emit('turn', { kind: 'display.ops', turn_id: turn.turnId, ops: [op] }, { turnId: turn.turnId });
-            }
-        };
-
         // The entry agent's own flow: NO `parentSectionId` AND `agent` is the session's
         // entry (`'instruct'`, the `entry` the frozen definition below states), which is
         // what marks its text as the answer — the stream fold and `textOfTurnDisplay`
         // both read that rule, never `rank`. `rank: 'A'` is the rank the `instruct`
         // agent holds in this harness — display data, shared by any number of members.
-        emitOp({ op: 'section:open', turnId: turn.turnId, section: { id: 'sec-1', rank: 'A', agent: 'instruct' } });
-        emitOp({ op: 'node:insert', turnId: turn.turnId, sectionId: 'sec-1', node: { id: 'node-1', kind: 'text', text: '' } });
+        // `section:open` precedes every op naming that section, exactly as the ordering
+        // contract requires.
+        publishTurnOp(turn, { op: 'section:open', turnId: turn.turnId, section: { id: 'sec-1', rank: 'A', agent: 'instruct' } });
+        publishTurnOp(turn, { op: 'node:insert', turnId: turn.turnId, sectionId: 'sec-1', node: { id: 'node-1', kind: 'text', text: '' } });
 
-        for (const connection of connections) {
-            connection.emit('session', {
-                kind: 'turn.upsert',
-                turn: {
-                    id: turn.turnId,
-                    index: 1,
-                    promptPreview: turn.input,
-                    promptChars: turn.input.length,
-                    status: 'running',
-                    state: 'streaming',
-                    threadId: turn.threadId,
-                    updatedAt: Date.now(),
-                    sectionCount: 1,
-                    stepCount: 0,
-                    activeAgents: ['instruct'],
-                    blocks: []
-                }
-            }, { sessionId: turn.sessionId });
-        }
+        emitTurnRow(turn, 'running');
 
         for (const chunk of chunks) {
-            emitOp({ op: 'node:append', turnId: turn.turnId, sectionId: 'sec-1', nodeId: 'node-1', delta: chunk });
+            publishTurnOp(turn, { op: 'node:append', turnId: turn.turnId, sectionId: 'sec-1', nodeId: 'node-1', delta: chunk });
         }
 
-        for (const connection of connections) {
-            connection.emit('session', {
-                kind: 'turn.upsert',
-                turn: {
-                    id: turn.turnId,
-                    index: 1,
-                    promptPreview: turn.input,
-                    promptChars: turn.input.length,
-                    status: 'done',
-                    state: 'complete',
-                    threadId: turn.threadId,
-                    updatedAt: Date.now(),
-                    usage,
-                    sectionCount: 1,
-                    stepCount: 0,
-                    activeAgents: ['instruct'],
-                    blocks: []
-                }
-            }, { sessionId: turn.sessionId });
-            connection.emit('session', { kind: 'usage.updated', turn_id: turn.turnId, usage_patch: usage }, { sessionId: turn.sessionId });
-        }
+        settleTurnNow(turn, 'done');
     };
 
     const socketFactory = (): StreamSocket => makeConnection();
@@ -831,18 +1050,36 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
         // ——— sessions ————————————————————————————————————————————————————————
         {
             match: (url, method) => method === 'GET' && splitQuery(url).path === `${root}/sessions`,
-            reply: () =>
-                options.sessionsStatus !== undefined && options.sessionsStatus >= 400
+            reply: async () => {
+                // B4: the page is the snapshot AT REQUEST TIME. A test holds the
+                // answer open, mutates a row, then releases it to prove the delayed
+                // page cannot overwrite the newer mutation.
+                const ids = [...sessions.keys()];
+                const page = pageOf([...sessions.values()].map(sessionRow));
+
+                await options.sessionsGate?.({ ids });
+
+                return options.sessionsStatus !== undefined && options.sessionsStatus >= 400
                     ? errorResponse(options.sessionsStatus, options.sessionsMessage ?? 'The harness server is unreachable')
-                    : jsonResponse(200, pageOf([...sessions.values()].map(sessionRow)))
+                    : jsonResponse(200, page);
+            }
         },
         {
             match: (url, method) => method === 'POST' && splitQuery(url).path === `${root}/sessions`,
-            reply: (_url, init) => {
+            reply: async (_url, init) => {
                 const body = respond(init);
                 const model = typeof body?.settings === 'object' && body.settings !== null
                     ? String((body.settings as Record<string, unknown>).model ?? 'test/model')
                     : 'test/model';
+                // B1: a create held open (then optionally refused) is the window in
+                // which the operator can open another conversation or switch mode.
+                await options.sessionCreateGate?.({ model });
+                if (options.sessionCreateStatus !== undefined && options.sessionCreateStatus >= 400) {
+                    return errorResponse(
+                        options.sessionCreateStatus,
+                        options.sessionCreateMessage ?? 'The harness refused the session'
+                    );
+                }
                 // A test that pre-seeded the record its create would return (the
                 // old doubles answered the follow-up GET with a fixture) keeps that
                 // fixture's timestamps and status: the double's job is to answer what
@@ -877,7 +1114,7 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
         },
         {
             match: (url, method) => splitQuery(url).path.startsWith(`${root}/sessions/`),
-            reply: (url, init) => {
+            reply: async (url, init) => {
                 const method = (init?.method ?? 'GET').toUpperCase();
                 const path = splitQuery(url).path.slice(`${root}/sessions/`.length);
                 const [id, ...rest] = path.split('/');
@@ -898,6 +1135,10 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
 
                         if (refused !== undefined) return errorResponse(refused.status, refused.message);
 
+                        // B5: the row survives until the hold settles, exactly the
+                        // "DELETE genuinely in flight" window in which the operator
+                        // can select the conversation that is being removed.
+                        await options.sessionDeleteGate?.({ sessionId: session.id });
                         sessions.delete(session.id);
 
                         return jsonResponse(200, { deleted: true, session_id: session.id, aborted_turns: 0, dropped_queued_tasks: 0 });
@@ -922,7 +1163,17 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                         }
                         session.revision += 1;
 
-                        return jsonResponse(200, { session: { ...sessionRow(session), definition_revision: 0, agent_models: session.agent_models, endpoint: { base_url: 'http://provider.test/v1', model: session.model, has_api_key: true }, runtime_execution: 'inline', pending_action_count: 0, created_tool_count: 0, created_tool_limit: 24 } });
+                        const answer = jsonResponse(200, { session: { ...sessionRow(session), definition_revision: 0, agent_models: session.agent_models, endpoint: { base_url: 'http://provider.test/v1', model: session.model, has_api_key: true }, runtime_execution: 'inline', pending_action_count: 0, created_tool_count: 0, created_tool_limit: 24 } });
+
+                        // A gated model write COMMITS the row (as the real server does)
+                        // and answers LATER: B2 needs the pre-submit PATCH genuinely in
+                        // flight when Stop arrives.
+                        if (options.modelPatchGate === undefined) return answer;
+                        if (typeof body.agent_models !== 'object' || body.agent_models === null) return answer;
+
+                        return Promise.resolve(
+                            options.modelPatchGate({ sessionId: session.id, body })
+                        ).then(() => answer);
                     }
 
                     const answer = jsonResponse(200, {
@@ -947,10 +1198,30 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                     );
                 }
 
+                // `GET /sessions/{id}/turns/{turnId}/display` — the canonical fold a late
+                // join / cursor loss seeds from (R4). Only answered when the test
+                // described a display; otherwise the contract's 404 keeps the "seed
+                // unavailable" path observable.
+                if (suffix.startsWith('turns/') && method === 'GET') {
+                    const [, turnId, action] = suffix.split('/');
+                    const resolvedTurn = decodeURIComponent(turnId ?? '');
+
+                    if (action === 'display' && options.display !== undefined) {
+                        const answer = options.display({ sessionId: session.id, turnId: resolvedTurn });
+
+                        if (answer !== undefined) return jsonResponse(200, answer);
+                    }
+
+                    return errorResponse(404, `Unknown turn "${resolvedTurn}".`);
+                }
+
                 if (suffix === 'threads' && method === 'GET') {
                     const hasThread = session.thread_created === true || session.messages.length > 0;
+                    const answer = jsonResponse(200, pageOf(hasThread ? [threadRow(session)] : []));
 
-                    return jsonResponse(200, pageOf(hasThread ? [threadRow(session)] : []));
+                    if (options.threadsGate === undefined) return answer;
+
+                    return Promise.resolve(options.threadsGate({ sessionId: session.id })).then(() => answer);
                 }
 
                 if (suffix === 'threads' && method === 'POST') {
@@ -1079,7 +1350,7 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                 // Spell the row the way the contract does, so `entryAgentId` resolves the
                 // same id here that the real server would hand the UI.
                 if (suffix === 'definition' && method === 'GET') {
-                    return jsonResponse(200, {
+                    const answer = jsonResponse(200, {
                         definition: {
                             session_id: session.id,
                             name: session.harness,
@@ -1099,6 +1370,12 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                             current: true
                         }
                     });
+
+                    // B2: hold the entry-agent resolve open. The request must never
+                    // submit a turn once Stop lands during this pre-submit read.
+                    if (options.definitionGate === undefined) return answer;
+
+                    return Promise.resolve(options.definitionGate({ sessionId: session.id })).then(() => answer);
                 }
 
                 if (suffix === 'agents') {
@@ -1266,27 +1543,56 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                     session.updated_ms += 1000;
                     session.revision += 1;
 
-                    const turn: PendingTurn = { turnId, sessionId: session.id, threadId, input, reply, ops: [], delivered: false };
+                    const turn: PendingTurn = {
+                        turnId,
+                        sessionId: session.id,
+                        threadId,
+                        input,
+                        reply,
+                        ops: [],
+                        delivered: false,
+                        displayRevision: 0
+                    };
 
                     turns.push(turn);
 
-                    // The stream settles the turn once the client is LISTENING on this
-                    // session's scope: the subscribe frame travels over a socket that
-                    // opens asynchronously, and a terminal row emitted before the
-                    // subscription is a row nobody receives (the real server has the same
-                    // ordering, it simply has a connection already). Bounded, so a test
-                    // that never subscribes still gets its answer.
-                    scheduleDelivery(turn);
+                    if (options.turnDelivery === 'manual') {
+                        // The test drives this turn. Ops produced INSIDE this handler are
+                        // published before the receipt exists, so the client provably has
+                        // no turn subscription yet — the production late-join race.
+                        for (const op of options.opsOnSubmit?.({ sessionId: session.id, turnId, input, reply }) ?? []) {
+                            publishTurnOp(turn, op);
+                        }
+                    } else {
+                        // The stream settles the turn once the client is LISTENING on this
+                        // session's scope: the subscribe frame travels over a socket that
+                        // opens asynchronously, and a terminal row emitted before the
+                        // subscription is a row nobody receives (the real server has the same
+                        // ordering, it simply has a connection already). Bounded, so a test
+                        // that never subscribes still gets its answer.
+                        scheduleDelivery(turn);
+                    }
 
-                    return jsonResponse(202, {
+                    const status = options.receiptStatus ?? 'queued';
+                    const receipt = jsonResponse(202, {
                         session_id: session.id,
                         turn_id: turnId,
-                        status: 'queued',
+                        status,
                         thread_id: threadId,
                         session_revision: session.revision,
                         accepted_at: session.updated_ms,
                         links: { turn: 't', turns: 'ts', thread: 'th', stream: 's' }
                     });
+
+                    // B2: a gated submit answers LATER, but the turn above is already
+                    // recorded (the real server commits before it acknowledges). That
+                    // is the only window in which Stop has no receipt yet, and it must
+                    // wait for this answer rather than discard the run's identity.
+                    if (options.submitGate === undefined) return receipt;
+
+                    return Promise.resolve(
+                        options.submitGate({ sessionId: session.id, turnId, input, status })
+                    ).then(() => receipt);
                 }
 
                 if (suffix === 'cancel' && method === 'POST') {
@@ -1574,6 +1880,22 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
         setPreloadError: (sessionId: string, error: { status: number; message: string } | null) => {
             if (error === null) delete preloadErrors[sessionId];
             else preloadErrors[sessionId] = error;
+        },
+        publishOps: (input) => {
+            const turn = turns.find(
+                (candidate) => candidate.sessionId === input.sessionId && candidate.turnId === input.turnId
+            );
+
+            if (turn === undefined) return;
+            for (const op of input.ops) publishTurnOp(turn, op, input.drop === true);
+        },
+        settleTurn: (input) => {
+            const turn = turns.find(
+                (candidate) => candidate.sessionId === input.sessionId && candidate.turnId === input.turnId
+            );
+
+            if (turn === undefined) return;
+            settleTurnNow(turn, input.status ?? 'done', input.detail);
         }
     };
 
@@ -1616,6 +1938,9 @@ const ALL_KEYS = [
     MODEL_STORAGE_KEY,
     SETTINGS_STORAGE_KEY,
     TRACKED_STORAGE_KEY,
+    // R3 tracked-ownership sidecar (online/offline split). It must reset with the
+    // compatibility union or a stale split leaks between tests.
+    TRACKED_CONVERSATION_NAMESPACES_KEY,
     AGENTS_STORAGE_KEY,
     TOOLS_STORAGE_KEY,
     OFFLINE_STORAGE_KEY,

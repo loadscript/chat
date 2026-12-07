@@ -30,17 +30,17 @@
 import type { DashboardPlugin } from '@rightless/dashboards';
 import type { ChatMessage } from '../../api/conversation';
 import {
-    CHAT_ACTIVITY_SERVICE,
     CHAT_CELLS_SERVICE,
     CHAT_EPOCH_SERVICE,
     CHAT_ERROR_EVENT,
+    CHAT_RUNTIME_SERVICE,
     CHAT_SESSION_CREATED_EVENT,
     CHAT_SYSTEM_BEGIN_COMMAND,
     CHAT_SYSTEM_CANCEL_COMMAND,
+    CHAT_SYSTEM_DRAFT_SET_COMMAND,
     CHAT_SYSTEM_SAVE_COMMAND,
     CHAT_TRANSCRIPT_UPDATED_EVENT,
     PLUGIN_IDS,
-    type ChatActivity,
     type ChatCells,
     type ChatEpoch,
     type ChatMode,
@@ -48,6 +48,7 @@ import {
     type SessionCreatedEvent,
     type TranscriptUpdatedEvent
 } from '../contract';
+import { isNewSurface, type ChatRuntime, type ChatRuntimeKey } from '../runtime';
 import {
     defaultCollapsedIndices,
     isRegenerating,
@@ -62,16 +63,39 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
 
     return {
         id: PLUGIN_IDS.chatSystemPrompt,
-        // Reads `chat.cells` + the epoch guard during setup.
+        // Reads `chat.cells` + the keyed runtime + the epoch guard during setup.
         requires: [PLUGIN_IDS.chatCore],
         setup(api) {
             const cells = api.getService<ChatCells>(CHAT_CELLS_SERVICE);
             const epoch = api.getService<ChatEpoch>(CHAT_EPOCH_SERVICE);
-            const activity = api.getService<ChatActivity>(CHAT_ACTIVITY_SERVICE);
+            const runtime = api.getService<ChatRuntime>(CHAT_RUNTIME_SERVICE);
             let alive = true;
 
             const storeFor = (mode: ChatMode) =>
                 namespaceStore(config, mode, cells.providerBase.get());
+
+            /**
+             * Move the new-chat gesture onto the record a prompt save created.
+             * A migrated-but-unselected first-send id (cell null, no live run) is
+             * still the new-chat surface and migrates too; a live run never moves.
+             */
+            const adoptCreated = (sessionId: string): void => {
+                if (
+                    !isNewSurface(runtime.surface()) &&
+                    cells.activeSessionId.get() === null &&
+                    runtime.run() === null
+                ) {
+                    runtime.migrateSurface(runtime.surface(), runtime.sessionSurface(sessionId));
+                    return;
+                }
+                runtime.adoptSession(sessionId);
+            };
+
+            /** Report a conversation-scoped failure (see CHAT_RUNTIME_SERVICE). */
+            const report = (key: ChatRuntimeKey, message: string): void => {
+                runtime.setError(key, message);
+                api.emit(CHAT_ERROR_EVENT, { message, key } satisfies NoticeEvent);
+            };
 
             /**
              * Commit the draft bubble's delivered text.
@@ -90,58 +114,46 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
              */
             const saveSystemPrompt = async (): Promise<boolean> => {
                 if (!alive) return false;
-                const text = cells.systemDraft.get().trim();
+                // The draft, its editor flag and its save lock are all keyed to the
+                // conversation being edited (R3). A save in A never gates B.
+                const key = runtime.activeKey();
+                const selection = runtime.beginSelection();
+                const entry = runtime.snapshot(key);
+                const text = entry.systemDraft.trim();
                 const sessionId = cells.activeSessionId.get();
-                cells.editingSystem.set(false);
-                cells.systemDraft.set(text);
+                runtime.setEditingSystem(key, false);
+                runtime.setSystemDraft(key, text);
                 if (!text) return false;
                 // A live regeneration owns the transcript: offline this save is a
                 // whole-history PUT, so committing it now would be silently reverted
-                // by the regeneration's completion write (the same lost-update race
-                // the transcript commands guard against). The draft text stays for a
+                // by the regeneration's completion write. The draft text stays for a
                 // retry once the regeneration settles.
                 if (isRegenerating(cells)) return false;
-                // The prompt PUT/create owns the conversation until it settles: a
-                // second edit or a send must not race it and overwrite the history
-                // the prompt is being prepended to (:3230, and the matching
-                // `savingSystemPrompt()` guard in the send pipeline).
-                if (activity.isBusy('saving')) return false;
+                // The prompt PUT/create owns ITS conversation until it settles.
+                if (runtime.isBusy(key, 'saving')) return false;
 
                 // EPOCH GUARD: the persist belongs to the namespace at COMMIT time.
-                // A switch during the save moves the surface to the other namespace;
-                // the write still lands in the captured one, but its response
-                // applies nothing — record, sidebar row, banner and draft — to the
-                // new mode (:3232-3239).
                 const guard = epoch.capture();
                 const mode: ChatMode = cells.mode.get() === 'offline' ? 'offline' : 'online';
                 const store = storeFor(mode);
-                activity.begin('saving');
+                runtime.beginPhase(key, 'saving');
 
                 // ─── ONLINE: the prompt is an AGENT INSTRUCTION, not a message ───
                 // The harness conversation has no leading system entry to prepend:
                 // its opening prompt is the ENTRY agent's `instruction` override
                 // (`PATCH /sessions/{id}/agents/{id}`), which never appears in the
-                // transcript. Two consequences, both deliberate:
-                //   - the transcript is untouched by this save, so the draft
-                //     bubble STAYS as the prompt's representation (clearing it, as
-                //     the offline path does, would make the just-saved prompt
-                //     vanish from the surface);
-                //   - a busy conversation answers 409, and the rejection below
-                //     surfaces the harness's own sentence in the banner rather than
-                //     queueing an edit the run would ignore.
+                // transcript. The draft bubble STAYS as its representation.
                 let saved = false;
                 if (mode === 'online') {
                     try {
                         let conversationId = sessionId;
 
                         if (conversationId === null) {
-                            // A new-chat prompt still needs a conversation of its
-                            // own, or leaving the page loses the edit. The store's
-                            // create maps `systemPrompt` onto the instruction write
-                            // (a harness session has no transcript to seed — parity
-                            // issue 0005).
+                            // A new-chat prompt needs a conversation of its own, or
+                            // leaving the page loses the edit. It becomes the open
+                            // surface ONLY while this save still owns the latest
+                            // navigation intent.
                             const model = cells.model.get();
-
                             const created = await store.create(
                                 model ? { model, systemPrompt: text } : { systemPrompt: text }
                             );
@@ -157,12 +169,10 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
                                 title: created.title
                             };
                             api.emit(CHAT_SESSION_CREATED_EVENT, createdEvent);
-                            // A prompt-created conversation BECOMES the open surface, which
-                            // is the oracle's `selected(result)` on the no-record branch
-                            // (:3272) and what the offline branch above does too. Without it
-                            // the operator keeps typing on a new-chat surface whose NEXT send
-                            // opens a second session, and the instruction just written would
-                            // belong to a conversation they are no longer in.
+                            if (!runtime.selectionCurrent(selection)) return false;
+                            // Migrate the new-chat key onto the created record so the
+                            // prompt draft and the composer draft travel with it.
+                            adoptCreated(created.conversationId);
                             cells.activeSessionId.set(created.conversationId);
                         } else {
                             await store.setSystemPrompt?.(conversationId, text);
@@ -170,23 +180,17 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
                             if (!epoch.namespaceCurrent(guard)) return false;
                         }
 
-                        // The committed text stays visible as the draft bubble (see
-                        // the note above), the editor closes, and only the failure
-                        // banner clears. No notice row: the view pulses the system
-                        // turn green from this command's truthful result instead.
-                        cells.error.set('');
+                        runtime.setError(key, '');
                         saved = true;
                     } catch (reason) {
                         if (alive && epoch.namespaceCurrent(guard)) {
-                            const message = readableFailure(reason);
-
-                            cells.error.set(message);
-                            api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
+                            report(key, readableFailure(reason));
                         }
                     } finally {
-                        // EPOCH-GATED RELEASE, the same rule every other flow's
-                        // `finally` carries (see plugins/sessions.ts `releasePhase`).
-                        if (alive && epoch.namespaceCurrent(guard)) activity.end('saving');
+                        // NOT epoch-gated: the count belongs to THIS key, so a mode
+                        // switch must not strand the old conversation 'saving' (see
+                        // plugins/sessions.ts `releasePhase`).
+                        if (alive) runtime.endPhase(key, 'saving');
                     }
 
                     return saved;
@@ -196,8 +200,7 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
                     let record;
                     if (sessionId !== null) {
                         // The draft only renders while the record has NO leading
-                        // system message, so prepending is safe and leaves the rest
-                        // of the history untouched.
+                        // system message, so prepending is safe.
                         const history: ChatMessage[] = [
                             { role: 'system', content: text },
                             ...cells.transcript.get()
@@ -205,15 +208,10 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
                         record = await store.replace(sessionId, { messages: history });
                     } else {
                         // A new-chat prompt must have a record of its own in the
-                        // active namespace, otherwise leaving the page before the
-                        // first user send loses the edit. The model is only sent
-                        // when one is selected (a blank model would fail the
-                        // store's own validation, api/offline.ts:314-328).
+                        // active namespace, otherwise leaving loses the edit.
                         const model = cells.model.get();
                         record = await store.create(
-                            model
-                                ? { model, systemPrompt: text }
-                                : { systemPrompt: text }
+                            model ? { model, systemPrompt: text } : { systemPrompt: text }
                         );
                     }
                     if (!alive) return false;
@@ -221,38 +219,35 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
 
                     const frozen: readonly ChatMessage[] = Object.freeze([...record.messages]);
                     const summary = summaryFromRecord(record);
-                    // The write can land after New chat or another chat pick, so the
+                    // The write can land after New chat or another pick, so the
                     // record applies only while the surface that committed the text
-                    // still owns it — the oracle's `sameSurface` (:3265-3270): the id
-                    // it started on, AND a draft that still carries the committed text
-                    // (a newer edit owns the bubble now).
+                    // still owns it — the same-surface rule, now including the latest
+                    // navigation token (R3's selection race).
                     const sameSurface =
+                        runtime.selectionCurrent(selection) &&
                         cells.activeSessionId.get() === sessionId &&
-                        cells.systemDraft.get() === text;
+                        runtime.snapshot(key).systemDraft === text;
                     saved = sameSurface;
                     if (sameSurface) {
-                        // Same surface: adopt the canonical record, and the draft is
-                        // now persisted, so it and its editor clear — the system turn
-                        // returns to the persisted message's chrome (:3271-3275).
+                        // A prompt-created conversation becomes the open surface,
+                        // and the new-chat key migrates onto it so the composer draft
+                        // and this prompt bubble are not lost.
+                        if (sessionId === null) {
+                            adoptCreated(record.conversationId);
+                        }
                         cells.transcript.set(frozen);
                         cells.collapsedTurns.set(defaultCollapsedIndices(frozen));
                         cells.usage.set(record.usage ?? null);
-                        cells.systemDraft.set('');
+                        runtime.setSystemDraft(key, '');
                         cells.editingIndex.set(null);
                         if (sessionId === null) {
-                            // A prompt-created conversation BECOMES the open surface:
-                            // the oracle's `selected(result)` on the no-record branch
-                            // (:3272), since it did not exist when the operator started
-                            // typing. Written last, because adopting a new id is itself
-                            // a surface switch.
                             cells.activeSessionId.set(record.conversationId);
                         }
                     }
                     // The sidebar row follows the write regardless of which surface
-                    // is open, so the server write stays discoverable after the
-                    // operator navigates away (:3277-3281).
+                    // is open, so the server write stays discoverable after navigation.
                     cells.sessions.set((previous) => mergeSummary(previous, summary));
-                    cells.error.set('');
+                    runtime.setError(key, '');
 
                     const created: SessionCreatedEvent = {
                         sessionId: summary.conversationId,
@@ -265,42 +260,45 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
                     };
                     api.emit(CHAT_TRANSCRIPT_UPDATED_EVENT, updated);
                 } catch (reason) {
-                    // A switch during the persist: the new namespace's banner must
-                    // not receive the stale failure. Otherwise keep the typed prompt
-                    // visible for retry, but never overwrite a different surface's
-                    // state after navigation (:3283-3292).
+                    // Keep the typed prompt visible for retry, but never overwrite a
+                    // different surface's state after navigation.
                     if (alive && epoch.namespaceCurrent(guard)) {
-                        const message = readableFailure(reason);
-                        cells.error.set(message);
-                        api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
+                        report(key, readableFailure(reason));
                     }
                 } finally {
-                    // The mode switch owns the busy flag for the new namespace; a
-                    // stale settle must not clear (or re-take) it there (:3293-3297).
-                    // `reset()` already dropped this flow's count, so an unguarded
-                    // `end()` here would zero a count the new namespace just took and
-                    // leave `chat.status` at 'idle' during a live save.
-                    if (alive && epoch.namespaceCurrent(guard)) activity.end('saving');
+                    // NOT epoch-gated: see the online branch above — the phase is
+                    // keyed, so a stale settle still owns its own decrement.
+                    if (alive) runtime.endPhase(key, 'saving');
                 }
 
                 return saved;
             };
-
             api.command<void, void>(CHAT_SYSTEM_BEGIN_COMMAND, () => {
                 // Open the draft editor. There is NO textarea: the bubble IS the
                 // contentEditable, its text lives in the DOM until blur commits it
-                // into `chat.systemDraft` (or Escape cancels), exactly as the
-                // oracle's keyed remount worked (:2525-2530).
-                cells.editingSystem.set(true);
+                // into the keyed draft (or Escape cancels).
+                runtime.setEditingSystem(runtime.activeKey(), true);
+            });
+
+            /**
+             * Commit the DOM editor's text into the ACTIVE conversation's draft
+             * (R3). The view used to write `chat.systemDraft` directly; that write
+             * is now keyed so a switch between blur and save cannot carry the text
+             * into another conversation.
+             */
+            api.command<string, void>(CHAT_SYSTEM_DRAFT_SET_COMMAND, (value) => {
+                const key = runtime.activeKey();
+                const next = typeof value === 'string' ? value : '';
+                if (runtime.snapshot(key).systemDraft === next) return;
+                runtime.setSystemDraft(key, next);
             });
 
             api.command<void, Promise<boolean>>(CHAT_SYSTEM_SAVE_COMMAND, () => saveSystemPrompt());
 
             api.command<void, void>(CHAT_SYSTEM_CANCEL_COMMAND, () => {
                 // Abandon the EDITOR only. The saved draft text is untouched — the
-                // keyed bubble remount reverts any half-typed DOM text on its own
-                // (:3202-3207).
-                cells.editingSystem.set(false);
+                // keyed bubble remount reverts any half-typed DOM text on its own.
+                runtime.setEditingSystem(runtime.activeKey(), false);
             });
 
             return () => {

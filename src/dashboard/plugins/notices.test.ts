@@ -12,6 +12,7 @@ import { dashboard } from '@rightless/dashboards';
 import type { Dashboard } from '@rightless/dashboards';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+    CHAT_ACTIVE_SESSION_STATE,
     CHAT_ERROR_EVENT,
     CHAT_ERROR_STATE,
     CHAT_MODE_STATE,
@@ -90,6 +91,9 @@ describe('the error surface (`chat.error`)', () => {
 
     it('is cleared by a successful action, not by an unrelated notice', () => {
         const chat = compose();
+        // The completion is scoped to the OPEN conversation (R3); a session id that
+        // does not match the surface must not clear its banner.
+        chat.state<string | null>(CHAT_ACTIVE_SESSION_STATE).set('chat-1');
         chat.emit(CHAT_ERROR_EVENT, { message: 'catalog fetch failed' });
         announce(chat, 'System prompt saved.');
 
@@ -112,8 +116,23 @@ describe('the error surface (`chat.error`)', () => {
         ]);
     });
 
+    it('keeps the open banner when ANOTHER conversation settles', () => {
+        const chat = compose();
+        chat.state<string | null>(CHAT_ACTIVE_SESSION_STATE).set('chat-open');
+        chat.emit(CHAT_ERROR_EVENT, { message: 'the open chat failed' });
+        chat.emit(CHAT_STREAM_COMPLETED_EVENT, {
+            sessionId: 'chat-background',
+            requestId: 'request-9',
+            text: 'background reply'
+        });
+        chat.emit(CHAT_TRANSCRIPT_UPDATED_EVENT, { sessionId: 'chat-background', turnCount: 9 });
+
+        expect(chat.state<string>(CHAT_ERROR_STATE).get()).toBe('the open chat failed');
+    });
+
     it('is cleared when a flow rewrote the transcript', () => {
         const chat = compose();
+        chat.state<string | null>(CHAT_ACTIVE_SESSION_STATE).set('chat-2');
         chat.emit(CHAT_ERROR_EVENT, { message: 'that conversation is gone' });
 
         chat.emit(CHAT_TRANSCRIPT_UPDATED_EVENT, { sessionId: 'chat-2', turnCount: 4 });

@@ -18,9 +18,11 @@ import {
     CHAT_CELLS_SERVICE,
     CHAT_MESSAGE_REGENERATE_COMMAND,
     CHAT_MESSAGE_SEND_COMMAND,
+    CHAT_RUNTIME_SERVICE,
     CHAT_SESSION_SELECT_COMMAND,
     type ChatCells
 } from '../contract';
+import type { ChatRuntime } from '../runtime';
 import { PRELOAD_SOURCE_MISSING_MESSAGE } from '../preload';
 import { getLocalConversation, upsertLocalConversation } from '../../api/offline';
 import {
@@ -164,21 +166,32 @@ describe('chat source — the offline preload read cannot mutate a surface it ou
         await vi.waitFor(() => {
             expect(sourceGate.state.entered).toBe(1);
         });
-        // The turn has not started: the source read owns it, not the 'sending'
-        // phase (which is taken only after the guard).
-        expect(chat.cells.status.get()).toBe('idle');
+        // R3: the send OWNS its conversation while the source read is in flight,
+        // so the keyed run already holds the sending phase even though no
+        // composer/pending write or provider call has happened yet. The status is
+        // per-key truth, not a global "a turn was accepted" label.
+        const runtime = instance!.service<ChatRuntime>(CHAT_RUNTIME_SERVICE);
+        const originKey = runtime.keyFor('offline', runtime.sessionSurface('conv-target'));
+        expect(chat.cells.status.get()).toBe('sending');
+        expect(runtime.isBusy(originKey, 'sending')).toBe(true);
         expect(chat.cells.pending.get()).toBeNull();
 
         await instance!.execute<string, Promise<void>>(CHAT_SESSION_SELECT_COMMAND, 'conv-other');
         expect(chat.cells.activeSessionId.get()).toBe('conv-other');
-        const draftOnNewSurface = chat.cells.draft.get();
+        // The draft belongs to the surface that started the turn; the newly
+        // selected conversation never inherits it.
+        expect(chat.cells.draft.get()).toBe('');
+        // The run in the background does not make the visible surface busy.
+        expect(chat.cells.status.get()).toBe('idle');
 
         // The stale source read now settles. It must abandon without touching the
-        // new surface, its composer or the provider.
+        // new surface, its composer or the provider. The origin key keeps the
+        // draft for the return trip.
         sourceGate.finish();
         await sending;
 
-        expect(chat.cells.draft.get()).toBe(draftOnNewSurface);
+        expect(chat.cells.draft.get()).toBe('');
+        expect(runtime.snapshot(originKey).draft).toBe('New question');
         expect(chat.cells.pending.get()).toBeNull();
         expect(chat.cells.streaming.get()).toBe('');
         expect(chat.cells.transcript.get()).toEqual(OTHER.messages);
@@ -205,17 +218,26 @@ describe('chat source — the offline preload read cannot mutate a surface it ou
         await vi.waitFor(() => {
             expect(sourceGate.state.entered).toBe(1);
         });
+        const runtime = instance!.service<ChatRuntime>(CHAT_RUNTIME_SERVICE);
+        const originKey = runtime.keyFor('offline', runtime.sessionSurface('conv-target'));
+        expect(chat.cells.status.get()).toBe('sending');
+        expect(runtime.isBusy(originKey, 'sending')).toBe(true);
+
         await instance!.execute<string, Promise<void>>(CHAT_SESSION_SELECT_COMMAND, 'conv-other');
         expect(chat.cells.error.get()).toBe('');
+        expect(chat.cells.draft.get()).toBe('');
 
         sourceGate.finish();
         await sending;
 
         // The read failed, but the failure belongs to the conversation the turn
-        // started in. The new chat keeps its banner, composer and transcript.
+        // started in. The new chat keeps its banner, composer and transcript; the
+        // origin key keeps the draft AND the specific keyed refusal.
         expect(chat.cells.activeSessionId.get()).toBe('conv-other');
         expect(chat.cells.error.get()).toBe('');
-        expect(chat.cells.draft.get()).toBe('New question');
+        expect(chat.cells.draft.get()).toBe('');
+        expect(runtime.snapshot(originKey).draft).toBe('New question');
+        expect(runtime.snapshot(originKey).error).toBe(PRELOAD_SOURCE_MISSING_MESSAGE);
         expect(chat.cells.pending.get()).toBeNull();
         expect(chat.cells.streaming.get()).toBe('');
         expect(chat.cells.transcript.get()).toEqual(OTHER.messages);

@@ -99,7 +99,8 @@
 .station .tool {
     position: relative;
     list-style: none;
-    border: 1px solid var(--line);
+    /* The row is the select control's frame; --line-strong is the >=3:1 boundary. */
+    border: 1px solid var(--line-strong);
     border-left: var(--rail) solid transparent;
     border-radius: var(--radius-sm);
     background: var(--surface);
@@ -273,7 +274,8 @@
     min-height: var(--tools-source-min);
     box-sizing: border-box;
     padding: 12px;
-    border: 1px solid var(--line);
+    /* Editable source is a control: the strong boundary keeps its frame >=3:1. */
+    border: 1px solid var(--line-strong);
     border-radius: var(--radius-sm);
     background: var(--surface);
     color: var(--text);

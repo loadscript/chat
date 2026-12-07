@@ -35,6 +35,7 @@ import {
     CHAT_MESSAGE_COPY_COMMAND,
     CHAT_PENDING_STATE,
     CHAT_REGENERATING_INDEX_STATE,
+    CHAT_RUNTIME_SERVICE,
     CHAT_STATUS_STATE,
     CHAT_STREAMING_STATE,
     CHAT_STREAMING_TURN_SENTINEL,
@@ -48,7 +49,8 @@ import {
     type ChatStatus
 } from '../contract';
 import { nextChatRole } from '../../api/conversation';
-import { useDashboardValue } from '../state-hooks';
+import { useDashboardValue, useOptionalDashboardService } from '../state-hooks';
+import type { ChatRuntime } from '../runtime';
 import { useWorkbench } from '../workbench';
 import { ChatAttachmentChips } from './ChatAttachmentChips';
 import { MessageTurn, useStickyStrip } from './MessageTurn';
@@ -95,6 +97,8 @@ export type TranscriptStreamProps = {
 
 export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: TranscriptStreamProps) {
     const instance = useWorkbench();
+    // Optional for component-only compositions; production always provides it.
+    const runtime = useOptionalDashboardService<ChatRuntime>(CHAT_RUNTIME_SERVICE);
     const turns = useDashboardValue<readonly ChatTurn[]>(CHAT_TURNS_STATE) ?? NO_TURNS;
     const pending = useDashboardValue<ChatPendingTurn | null>(CHAT_PENDING_STATE);
     const streaming = useDashboardValue<string>(CHAT_STREAMING_STATE);
@@ -267,11 +271,12 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
     }, []);
 
     const saveSystemDraft = (text: string) => {
-        // `chat.system.save` takes void, so the committed DOM text is published to
-        // its cell first: contract.ts registers `chat.systemDraft` as state but
-        // publishes no system-draft setter command (same gap as the sidebar tab /
-        // drawer cells — see the ChatSidebar header note).
-        instance.state<string>(CHAT_SYSTEM_DRAFT_STATE).set(text);
+        // The committed DOM text is published through the keyed store first (R3):
+        // a switch between this blur and the save must not carry the text into the
+        // conversation now on screen. A component-only composition falls back to
+        // the single cell.
+        if (runtime === null) instance.state<string>(CHAT_SYSTEM_DRAFT_STATE).set(text);
+        else runtime.setSystemDraft(runtime.activeKey(), text);
         // The command's boolean says the save LANDED. Only that truthful result
         // starts the green pulse — a refused/failed save never flashes.
         void instance.execute<void, Promise<boolean>>(CHAT_SYSTEM_SAVE_COMMAND).then((saved) => {

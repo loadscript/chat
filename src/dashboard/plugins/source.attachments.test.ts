@@ -17,6 +17,9 @@ import {
     CHAT_MODE_STATE,
     CHAT_MODEL_STATE,
     CHAT_PENDING_STATE,
+    CHAT_RUNTIME_SERVICE,
+    CHAT_SESSION_CLEAR_COMMAND,
+    CHAT_SESSION_SELECT_COMMAND,
     CHAT_STATUS_STATE,
     CHAT_TRANSCRIPT_STATE,
     type ChatAttachment,
@@ -25,13 +28,17 @@ import {
     type ChatPendingTurn
 } from '../contract';
 import type { ChatMode } from '../contract';
+import type { ChatRuntime } from '../runtime';
 import {
     createTestChat,
     errorResponse,
     installHarness,
+    readTrackedIds,
+    recordFixture,
     resetStorage,
     seedModel,
     seedSettings,
+    seedTrackedIds,
     TEST_HARNESS_ROOT,
     type FetchDouble
 } from './harness';
@@ -344,7 +351,7 @@ describe('failure and cancel restore the sent snapshot safely', () => {
         expect(cells.pending.get()).toBeNull();
     });
 
-    it('releases the sent preview once when the failure settles after a mode switch', async () => {
+    it('keeps the sent snapshot IN THE SENDING NAMESPACE when the failure lands after a mode switch', async () => {
         let releaseTask: () => void = () => undefined;
         const parked = new Promise<void>((resolve) => {
             releaseTask = resolve;
@@ -373,6 +380,7 @@ describe('failure and cancel restore the sent snapshot safely', () => {
         });
         instance = createTestChat({ pollIntervalMs: 5_000 });
         const cells = instance.service<ChatCells>(CHAT_CELLS_SERVICE);
+        const runtime = instance.service<ChatRuntime>(CHAT_RUNTIME_SERVICE);
         await vi.waitFor(() => expect(cells.model.get()).toBe('alpha/flash'));
         double.reset();
 
@@ -380,23 +388,42 @@ describe('failure and cancel restore the sent snapshot safely', () => {
         cells.attachments.set(Object.freeze([draft]));
         cells.draft.set('Old [PDF 1]');
         const send = instance.execute<void, Promise<void>>(CHAT_MESSAGE_SEND_COMMAND);
-        await vi.waitFor(() => expect(cells.pending.get()).not.toBeNull());
+        await vi.waitFor(() =>
+            expect(runtime.surface()).toBe('session:conv-1')
+        );
 
-        // A mode switch detaches the sending namespace while the POST is parked;
-        // the composer cell was already cleared by the send and belongs to the NEW
-        // namespace now. Nothing can ever restore the old snapshot, so its preview
-        // must be released HERE — exactly once, and without touching the new state.
+        // A mode switch detaches the sending namespace while the POST is parked.
+        // B1: the failure restores the snapshot onto the ORIGIN conversation's key
+        // in the ONLINE namespace, which the operator can re-enter by selecting its
+        // row — releasing the preview here would leave that recovered chip pointing
+        // at a revoked URL, so ownership must survive the switch.
         instance.state<ChatMode>(CHAT_MODE_STATE).set('offline');
         releaseTask();
         await send;
 
-        expect(revokeObjectURL).toHaveBeenCalledTimes(1);
-        expect(revokeObjectURL).toHaveBeenCalledWith('blob:switched-away');
+        // The OFFLINE composer stays empty; nothing crossed namespaces.
         expect(cells.attachments.get()).toEqual([]);
         expect(cells.draft.get()).toBe('');
         expect(cells.error.get()).toBe('');
         expect(cells.pending.get()).toBeNull();
         expect(cells.status.get()).toBe('idle');
+        // The snapshot is still owned by the online conversation; no release yet.
+        expect(revokeObjectURL).not.toHaveBeenCalled();
+        const recovered = runtime.snapshot(
+            runtime.keyFor('online', runtime.sessionSurface('conv-1'))
+        );
+        expect(recovered.draft).toBe('Old [PDF 1]');
+        expect(recovered.attachments).toEqual([draft]);
+        expect(recovered.error).toBe('late failure');
+
+        // Re-entering ONLINE and opening the conversation shows all three.
+        instance.state<ChatMode>(CHAT_MODE_STATE).set('online');
+        await instance.execute<string, Promise<void>>(CHAT_SESSION_SELECT_COMMAND, 'conv-1');
+        expect(cells.activeSessionId.get()).toBe('conv-1');
+        expect(cells.draft.get()).toBe('Old [PDF 1]');
+        expect(cells.attachments.get()).toEqual([draft]);
+        expect(cells.error.get()).toBe('late failure');
+        expect(revokeObjectURL).not.toHaveBeenCalled();
     });
 
     it('releases the sent preview when the failure settles after dispose', async () => {
@@ -561,5 +588,106 @@ describe('offline mode rejects attachments before sending', () => {
         expect(cells.attachments.get()).toHaveLength(1);
         expect(cells.transcript.get()).toEqual([]);
         expect(cells.activeSessionId.get()).toBeNull();
+    });
+});
+
+describe('B1 — a failed create keeps the input recoverable', () => {
+    let instance: Dashboard | null = null;
+    let double: FetchDouble | null = null;
+
+    beforeEach(() => resetStorage());
+
+    afterEach(() => {
+        instance?.dispose();
+        instance = null;
+        double = null;
+        vi.unstubAllGlobals();
+    });
+
+    // Scenario (b) of the review: the FIRST send's `store.create` fails while the
+    // operator is looking at another conversation. No record id ever existed, so
+    // there is no sidebar row to restore onto; the draft/chips/error belong to the
+    // originating `new:<n>` gesture. Pre-B1 the next "New chat" minted a DIFFERENT
+    // blank gesture, so the input was unreachable. The core now re-enters the
+    // newest parked new-chat surface with input.
+    it('restores text, chips and the keyed error to the origin gesture after opening B', async () => {
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        const recordB = recordFixture('conv-b', {
+            title: 'Chat B',
+            model: 'alpha/flash',
+            messages: [{ role: 'user', content: 'B question' }]
+        });
+        seedTrackedIds(['conv-b']);
+        double = installHarness({
+            records: [recordB],
+            models: ['alpha/flash'],
+            reply: 'unused',
+            sessionCreateGate: () => gate,
+            sessionCreateStatus: 503,
+            sessionCreateMessage: 'Session storage is full'
+        });
+        instance = createTestChat({ pollIntervalMs: 5_000 });
+        const cells = instance.service<ChatCells>(CHAT_CELLS_SERVICE);
+        const runtime = instance.service<ChatRuntime>(CHAT_RUNTIME_SERVICE);
+        await vi.waitFor(() => expect(cells.model.get()).toBe('alpha/flash'));
+        await vi.waitFor(() =>
+            expect(cells.sessions.get().map((row) => row.conversationId)).toEqual(['conv-b'])
+        );
+        double.reset();
+
+        const draft = pdfDraft();
+        cells.attachments.set(Object.freeze([draft]));
+        cells.draft.set('Lost but recoverable [PDF 1]');
+        const send = instance.execute<void, Promise<void>>(CHAT_MESSAGE_SEND_COMMAND);
+        // The composer is cleared before the create is issued; the origin gesture
+        // is the only place the snapshot can go back to.
+        expect(cells.draft.get()).toBe('');
+        expect(cells.attachments.get()).toEqual([]);
+        expect(cells.pending.get()).toEqual({
+            text: 'Lost but recoverable [PDF 1]',
+            at: expect.any(Number),
+            attachments: [pdfRecord]
+        });
+
+        // ——— the operator opens B while the create is parked ———————————————
+        await instance.execute<string, Promise<void>>(CHAT_SESSION_SELECT_COMMAND, 'conv-b');
+        expect(cells.activeSessionId.get()).toBe('conv-b');
+        expect(cells.transcript.get()).toEqual([{ role: 'user', content: 'B question' }]);
+
+        release();
+        await send;
+
+        // B is untouched: no draft, no chips, no banner, its own transcript.
+        expect(cells.activeSessionId.get()).toBe('conv-b');
+        expect(cells.draft.get()).toBe('');
+        expect(cells.attachments.get()).toEqual([]);
+        expect(cells.error.get()).toBe('');
+        expect(cells.transcript.get()).toEqual([{ role: 'user', content: 'B question' }]);
+        expect(cells.pending.get()).toBeNull();
+        expect(cells.status.get()).toBe('idle');
+        // The failed create produced no row and no tracked id; B stays tracked.
+        expect(cells.sessions.get().map((row) => row.conversationId)).toEqual(['conv-b']);
+        expect(readTrackedIds()).toEqual(['conv-b']);
+
+        // The origin gesture is the recovery destination, and the failure is keyed
+        // to it (visible only there).
+        expect(runtime.recoverySurface('online')).toBe('new:1');
+        expect(runtime.snapshot(runtime.keyFor('online', 'new:1'))).toMatchObject({
+            draft: 'Lost but recoverable [PDF 1]',
+            attachments: [draft],
+            error: 'Session storage is full'
+        });
+
+        // ——— "New chat" from B re-enters that parked gesture ——————————————
+        await instance.execute<void, void>(CHAT_SESSION_CLEAR_COMMAND);
+        expect(cells.activeSessionId.get()).toBeNull();
+        expect(runtime.surface()).toBe('new:1');
+        expect(cells.draft.get()).toBe('Lost but recoverable [PDF 1]');
+        expect(cells.attachments.get()).toEqual([draft]);
+        expect(cells.error.get()).toBe('Session storage is full');
+        expect(cells.transcript.get()).toEqual([]);
     });
 });

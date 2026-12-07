@@ -36,9 +36,9 @@
 // NO REACT, NO JSX, NO DOM.
 import type { DashboardPlugin } from '@rightless/dashboards';
 import {
-    CHAT_ACTIVITY_SERVICE,
     CHAT_CELLS_SERVICE,
     CHAT_EPOCH_SERVICE,
+    CHAT_RUNTIME_SERVICE,
     CHAT_ERROR_EVENT,
     CHAT_PRELOAD_ARM_COMMAND,
     CHAT_PRELOAD_CANCEL_COMMAND,
@@ -46,7 +46,6 @@ import {
     CHAT_PRELOAD_SERVICE,
     CHAT_PRELOAD_SET_COMMAND,
     PLUGIN_IDS,
-    type ChatActivity,
     type ChatCells,
     type ChatEpoch,
     type ChatGuard,
@@ -82,6 +81,7 @@ import {
     writePreloadSource
 } from '../preload';
 import { namespaceStore, readableFailure } from './source';
+import type { ChatRuntime } from '../runtime';
 import { describeChatOptions, type ChatConfig, type ChatPluginOptions } from './options';
 
 /**
@@ -180,7 +180,7 @@ export function createPreloadPlugin(options: ChatPluginOptions = {}): DashboardP
         setup(api) {
             const cells = api.getService<ChatCells>(CHAT_CELLS_SERVICE);
             const epoch = api.getService<ChatEpoch>(CHAT_EPOCH_SERVICE);
-            const activity = api.getService<ChatActivity>(CHAT_ACTIVITY_SERVICE);
+            const runtime = api.getService<ChatRuntime>(CHAT_RUNTIME_SERVICE);
             // Teardown flag: a write to a DETACHED cell throws 'disposed', so every
             // async settle re-checks it before touching one.
             let alive = true;
@@ -324,7 +324,17 @@ export function createPreloadPlugin(options: ChatPluginOptions = {}): DashboardP
             const releaseMutationActivity = (state: PreloadMutation): void => {
                 if (state.released) return;
                 state.released = true;
-                if (alive && epoch.namespaceCurrent(state.guard)) activity.end('saving');
+                // NOT epoch-gated: the phase was taken on the TARGET key in the
+                // mode's namespace, so a mode switch (or a surface move) must not
+                // strand that conversation 'saving' for the next visit. The old
+                // global tracker was reset by the namespace switch; a keyed count
+                // is not (see plugins/sessions.ts `releasePhase`).
+                if (alive) {
+                    runtime.endPhase(
+                        runtime.keyFor(state.mode, runtime.sessionSurface(state.targetId)),
+                        'saving'
+                    );
+                }
             };
 
             /**
@@ -352,7 +362,10 @@ export function createPreloadPlugin(options: ChatPluginOptions = {}): DashboardP
                     banner: cells.error.get()
                 };
                 mutation = state;
-                activity.begin('saving');
+                runtime.beginPhase(
+                    runtime.keyFor(mode, runtime.sessionSurface(targetId)),
+                    'saving'
+                );
                 publish();
 
                 return state;
@@ -631,7 +644,13 @@ export function createPreloadPlugin(options: ChatPluginOptions = {}): DashboardP
                 // A reply in flight has already frozen its own context snapshot;
                 // changing the binding now would silently apply to the NEXT turn
                 // while the composer shows the new source. Refuse instead.
-                if (activity.isBusy('sending')) {
+                // A run in THIS target conversation freezes its context snapshot;
+                // a run in another conversation (A while the user preloads B) does
+                // not. `chat.preload.set` touches only the target's binding (R3).
+                // B6: the lookup is namespace-scoped — a same-string run in the
+                // other transport must neither block this gesture nor be affected
+                // by it.
+                if (runtime.runForSession(targetId, modeNow()) !== null) {
                     fail(PRELOAD_SENDING_MESSAGE);
                     return false;
                 }
@@ -670,7 +689,8 @@ export function createPreloadPlugin(options: ChatPluginOptions = {}): DashboardP
                     // cancelled or navigated away, and the new surface must not
                     // receive a stale failure.
                     if (!attemptWritable(state)) return false;
-                    if (activity.isBusy('sending')) {
+                    // B6: the same-id run in the OTHER namespace no longer blocks.
+                    if (runtime.runForSession(targetId, mode) !== null) {
                         if (attemptCurrent(state.token)) fail(PRELOAD_SENDING_MESSAGE);
                         return false;
                     }

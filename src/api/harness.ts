@@ -372,8 +372,135 @@ export type AnswerFlowSection = { parentSectionId?: string; agent?: string };
 export const isAnswerSection = (section: AnswerFlowSection, entryAgent: string): boolean =>
     section.parentSectionId === undefined && section.agent === entryAgent;
 
+// ---------------------------------------------------------------------------
+// The complete recovery FOLD of one turn display (R4)
+// ---------------------------------------------------------------------------
+//
+// WHY A FOLD AND NOT A STRING (the R4 streaming defect): the live stream folds
+// `display.ops` node by node, and a late join / cursor loss has to REPLACE that
+// whole fold — section ownership, ordered nodes and the two text accumulators —
+// or the next `node:append` lands on an unknown node and paints a blank or
+// truncated answer. A text-only REST read cannot provide that: the subsequent
+// append would either be dropped or appended to a synthetic node, duplicating the
+// prefix. So the canonical read is projected once, here, into the exact shape the
+// stream fold consumes.
+//
+// FULL-BODY SEMANTICS (the display's own designation): a `DisplayTextNode` /
+// `DisplayReasoningNode` carries the WHOLE recorded body only while the server
+// designates it the section's `tail` or the section's newest answer. Every older
+// body is rewritten to a bounded PREVIEW and stamped `redacted: true`
+// (engine/shared/turn-display.ts:846-910). The preview is display-only metadata:
+// concatenating it would persist a truncated fragment, so this fold SKIPS
+// redacted nodes and keeps only whole bodies. `chars` still reports the exact
+// recorded length for a caller that wants to show a count.
+//
+// THE ANSWER PREDICATE IS NOT DUPLICATED HERE: `isAnswerSection` (above) is the
+// ONE rule, shared with the live fold in ./harness-stream.ts.
+export type HarnessTurnSeedNode = {
+    /** Stable node id — the address a later `node:append`/`node:set` names. */
+    id: string;
+    /** The section that owns the node; absent when the display did not nest it in one. */
+    sectionId?: string;
+    /** `'text'` | `'reasoning'` | `'notice'` | `'tool'` | `'action'` | … (wire kind, verbatim). */
+    kind: string;
+    /** The canonical text. For a preview this is BOUNDED and `preview` is true. */
+    text: string;
+    /** True when `text` is a bounded preview (`redacted: true`), never a whole body. */
+    preview: boolean;
+    /** Exact recorded length when the display states one (`chars`). */
+    chars?: number;
+};
+
+export type HarnessTurnSeed = {
+    turnId: string;
+    /**
+     * The `turn_display` revision the display document was read at, when the
+     * producer states one. The stream compares it with the subscription's
+     * `turn_display` baseline revision, so a read served by a stale replica can
+     * never overwrite a fold the stream has already advanced.
+     */
+    revision?: number;
+    /** Epoch of the revision, when a producer states one (the REST body currently does not). */
+    epoch?: string;
+    /** Sections in display order, with the ONE answer classification each. */
+    sections: Array<{ id: string; answer: boolean }>;
+    /** Nodes in display order: section order first, node order within each section. */
+    nodes: HarnessTurnSeedNode[];
+    /** The ANSWER text: whole text nodes of answer sections, display order. */
+    text: string;
+    /** The reasoning text: whole reasoning nodes, every section, display order. */
+    reasoning: string;
+};
+
 /**
- * The answer text of one turn display: the text nodes of the ENTRY agent's
+ * Project one `GET .../turns/{id}/display` document into the stream's complete
+ * fold. Pure, so a test pins the exact projection without a server.
+ *
+ * Ordering is the DISPLAY's order (sections, then each section's nodes), which is
+ * the same order the stream's `node:insert` sequence produces for the same turn.
+ * A duplicate node id is kept once (a fold keyed by id cannot hold two), at its
+ * FIRST position — that is where the live stream would have created it.
+ */
+export const seedOfTurnDisplay = (display: HarnessTurnDisplay, entryAgent: string): HarnessTurnSeed => {
+    const record = display as HarnessTurnDisplay & { revision?: unknown; epoch?: unknown };
+    const sections: Array<{ id: string; answer: boolean }> = [];
+    const nodes: HarnessTurnSeedNode[] = [];
+    const seen = new Set<string>();
+    const answerParts: string[] = [];
+    const reasoningParts: string[] = [];
+
+    for (const section of display.sections) {
+        // ONE rule, shared with the live fold: root-shaped AND the entry agent.
+        const answer = isAnswerSection(section, entryAgent);
+
+        sections.push({ id: section.id, answer });
+
+        for (const node of section.nodes ?? []) {
+            if (typeof node.id !== 'string' || node.id.length === 0 || seen.has(node.id)) continue;
+            seen.add(node.id);
+            // The union narrows per kind; the copy keeps the fields every kind
+            // carries and reports the two body-bearing kinds accurately. A notice
+            // is server-written status prose and can never be an answer body.
+            const body = node as { kind: string; text?: unknown; redacted?: unknown; chars?: unknown };
+            const text = typeof body.text === 'string' ? body.text : '';
+            const preview = body.redacted === true;
+            const chars = typeof body.chars === 'number' ? body.chars : undefined;
+
+            nodes.push({
+                id: node.id,
+                sectionId: section.id,
+                kind: body.kind,
+                text,
+                preview,
+                ...(chars === undefined ? {} : { chars })
+            });
+
+            // A reasoning window is a separate surface, and the live fold routes
+            // every reasoning delta (any section) to it (./harness-stream.ts).
+            if (body.kind === 'reasoning') {
+                if (!preview && text.length > 0) reasoningParts.push(text);
+
+                continue;
+            }
+            // Only an answer section's TEXT node is the answer, and only its whole
+            // body: a preview is a bounded copy of an older answer.
+            if (body.kind === 'text' && answer && !preview && text.length > 0) answerParts.push(text);
+        }
+    }
+
+    return {
+        turnId: display.turnId,
+        ...(typeof record.revision === 'number' ? { revision: record.revision } : {}),
+        ...(typeof record.epoch === 'string' ? { epoch: record.epoch } : {}),
+        sections,
+        nodes,
+        text: answerParts.join(''),
+        reasoning: reasoningParts.join('')
+    };
+};
+
+/**
+ * The answer text of one turn display: the WHOLE text bodies of the ENTRY agent's
  * root-shaped flows, in document order (see `isAnswerSection` for the rule).
  *
  * `entryAgent` is REQUIRED on purpose: without the entry identity this read
@@ -382,23 +509,16 @@ export const isAnswerSection = (section: AnswerFlowSection, entryAgent: string):
  * `readHarnessTurnText` resolves it from the frozen definition; the caller that
  * already resolved it passes the same id.
  *
+ * REDACTED NODES ARE SKIPPED, exactly as in `seedOfTurnDisplay`: their `text` is
+ * a `DISPLAY_NODE_PREVIEW_CHARS`-bounded preview of an older answer (turn-display
+ * T9/T23), and a preview concatenated into the answer would print and persist a
+ * truncated fragment. The whole body stays one lazy block-detail click away.
+ *
  * Reasoning nodes are excluded — they are a separate surface, and the old
  * assistant persisted only the answer.
  */
-export const textOfTurnDisplay = (display: HarnessTurnDisplay, entryAgent: string): string => {
-    const answerFlows = display.sections.filter((section) => isAnswerSection(section, entryAgent));
-    const parts: string[] = [];
-
-    for (const section of answerFlows) {
-        for (const node of section.nodes ?? []) {
-            if (node.kind !== 'text') continue;
-            if (typeof node.text !== 'string' || node.text.length === 0) continue;
-            parts.push(node.text);
-        }
-    }
-
-    return parts.join('');
-};
+export const textOfTurnDisplay = (display: HarnessTurnDisplay, entryAgent: string): string =>
+    seedOfTurnDisplay(display, entryAgent).text;
 
 // ---------------------------------------------------------------------------
 // Paging helper
@@ -704,6 +824,31 @@ export const readHarnessTurnText = async (sessionId: string, turnId: string): Pr
     const entryAgent = await entryAgentId(sessionId);
 
     return textOfTurnDisplay(display, entryAgent);
+};
+
+/**
+ * The COMPLETE recovery fold of one turn (the stream's resync target, R4).
+ *
+ * The DISPLAY is read first and the entry identity second, exactly like
+ * `readHarnessTurnText` (it is the resource the turn scope streams, and the entry
+ * resolve is only the key that interprets it). `entryAgent` is accepted from a
+ * caller that already resolved it — the stream client does — so the recovery adds
+ * one request, not two.
+ *
+ * The display is the canonical fold: section ownership, ordered nodes, the full
+ * designated answer bodies and the reasoning bodies (see `seedOfTurnDisplay`).
+ * The response's `revision` is carried through when the server states one, so the
+ * stream can reject a read that is behind its own revision baseline.
+ */
+export const readHarnessTurnSeed = async (
+    sessionId: string,
+    turnId: string,
+    entryAgent?: string
+): Promise<HarnessTurnSeed> => {
+    const display = await getTurnDisplay(sessionId, turnId);
+    const entry = entryAgent ?? (await entryAgentId(sessionId));
+
+    return seedOfTurnDisplay(display, entry);
 };
 
 // ---------------------------------------------------------------------------

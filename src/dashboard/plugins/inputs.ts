@@ -1,41 +1,39 @@
-// Chat INPUTS plugin: the two composer-facing commands that are pure cell writes.
+// Chat INPUTS plugin: the composer-facing commands that write keyed state.
 //
 // WHY THIS PLUGIN EXISTS (T6): `chat.draft.set` and `chat.model.set` are in the
-// frozen contract (../contract.ts:463-464 — `string -> void` each) and
-// components/ComposerDeck.tsx:127 + components/ModelPicker.tsx:248 execute them on
-// every keystroke and every model pick, but NO chat plugin registered them: the T3
-// set (plugins/chat.ts) owns the flows, and every add-on worker left these two to
-// the composition seam. Unregistered is not inert — `execute` throws
-// `unknown-command` (packages/rightless/dashboards/src/extensions/registries.ts:77),
-// so typing in the composer and picking a model both failed in the assembled app.
+// frozen contract and components/ComposerDeck.tsx + ModelPicker.tsx execute them
+// on every keystroke and every model pick. Before R3 they were pure cell writes;
+// R3 moves the composer draft (and the staged attachment list) into the
+// conversation-keyed runtime, so a FileReader completion or a keystroke can never
+// land on the wrong conversation.
 //
-// WHY A PLAIN CELL WRITE IS THE WHOLE IMPLEMENTATION: state is truth in this graph,
-// and the consequences of these two cells changing are already subscriptions owned
-// by the plugins that read them —
-//   chat.draft     -> nothing else has to react; ChatStage's follow effect treats a
-//                     draft change as an EXPLICIT pin signal (components/ChatStage.tsx:
-//                     108-118 `isExplicitFollowSignal`), which is exactly what a typed
-//                     character should do (oracle 5175-5178 grew the field and scrolled
-//                     on the same keystroke).
-//   chat.model     -> plugins/source.ts:830-832 subscribes `cells.model` and re-writes
-//                     MODEL_STORAGE_KEY (`chat-assistant:model`) on every real change,
-//                     which is the oracle's `model(value) + rememberModel(value)` pair
-//                     (monolith :5141-5145). Registering the write here rather than
-//                     persisting here keeps ONE persistence path for every way the
-//                     model moves (catalog adoption, a selected record's model, a
-//                     completed turn, this command).
+// WHERE EACH WRITE GOES:
+//   chat.draft.set        -> runtime, ACTIVE key. The core projects the entry
+//                           back into `chat.draft`, so the composer keeps reading
+//                           one cell while the truth is the key.
+//   chat.attachments.set  -> runtime, ACTIVE key. Components use this command for
+//                           ordinary chip removal/typing; a completion that was
+//                           STARTED on another key uses the runtime API directly
+//                           with the key captured at paste time.
+//   chat.model.set        -> `chat.model` cell, unchanged. The model pick is a
+//                           browser preference (persisted, mode-agnostic), not a
+//                           per-conversation overlay; the brief keeps true global
+//                           preferences global.
 //
-// NO EPOCH GUARD, NO ACTIVITY SLOT: both are synchronous, local and cancellation is
-// meaningless (the in-flight request already holds its own model snapshot — the
-// oracle's `chosenModel` capture at monolith :3881).
+// NO EPOCH GUARD, NO ACTIVITY SLOT: these are synchronous local writes. The
+// in-flight request already holds its own model/draft snapshot.
 import type { DashboardPlugin } from '@rightless/dashboards';
 import {
+    CHAT_ATTACHMENTS_SET_COMMAND,
     CHAT_CELLS_SERVICE,
     CHAT_DRAFT_SET_COMMAND,
     CHAT_MODEL_SET_COMMAND,
+    CHAT_RUNTIME_SERVICE,
     PLUGIN_IDS,
-    type ChatCells
+    type ChatCells,
+    type ChatDraftAttachment
 } from '../contract';
+import type { ChatRuntime } from '../runtime';
 
 /**
  * Plugin id. Like the agents/tools add-ons (plugins/agents.ts:51,
@@ -47,40 +45,57 @@ export const INPUTS_PLUGIN_ID = 'chat.inputs';
 
 /**
  * Build the inputs plugin for one dashboard.
- * No options: neither command has configuration.
+ * No options: none of the commands has configuration.
  */
 export function createInputsPlugin(): DashboardPlugin {
     return {
         id: INPUTS_PLUGIN_ID,
-        // The cells handle is resolved DURING setup, so the edge is what makes the
-        // lookup defined rather than a lucky coincidence (`requires` orders, it does
-        // not validate — see composition.ts:9-16).
+        // The cells handle, the runtime and `chat.attachments` are resolved DURING
+        // setup, so the edge is what makes the lookup defined rather than a lucky
+        // coincidence (`requires` orders, it does not validate — composition.ts:9-16).
         requires: [PLUGIN_IDS.chatCore],
         setup(api) {
             const cells = api.getService<ChatCells>(CHAT_CELLS_SERVICE);
+            const runtime = api.getService<ChatRuntime>(CHAT_RUNTIME_SERVICE);
 
             /**
              * `chat.draft.set` — the composer's value, verbatim.
              * NO trim: the oracle holds the raw typed string in state (monolith
-             * :2517, and the send flow trims at submit time in plugins/source.ts:429),
-             * so trailing spaces a writer typed survive to the next render instead of
-             * jumping the caret. A non-string payload (an untyped caller) degrades to
-             * the empty composer rather than throwing.
+             * :2517, and the send flow trims at submit time in plugins/source.ts),
+             * so trailing spaces a writer typed survive to the next render instead
+             * of jumping the caret. A non-string payload (an untyped caller)
+             * degrades to the empty composer rather than throwing.
              */
             api.command<string, void>(CHAT_DRAFT_SET_COMMAND, (value) => {
                 const next = typeof value === 'string' ? value : '';
-                // SameValueZero on the cell's own value: an equal write notifies
-                // nobody, so a re-typed identical value costs React nothing.
-                if (next === cells.draft.get()) return;
-                cells.draft.set(next);
+                const key = runtime.activeKey();
+                // SameValueZero on the keyed entry: an equal write notifies nobody,
+                // so a re-typed identical value costs React nothing.
+                if (next === runtime.snapshot(key).draft) return;
+                runtime.setDraft(key, next);
             });
+
+            /**
+             * `chat.attachments.set` — replace the ACTIVE surface's staged files.
+             * The component sends a frozen list; the runtime stores it by key and
+             * the core projects it into `chat.attachments`.
+             */
+            api.command<readonly ChatDraftAttachment[], void>(
+                CHAT_ATTACHMENTS_SET_COMMAND,
+                (value) => {
+                    const next = Object.freeze(Array.isArray(value) ? [...value] : []);
+                    const key = runtime.activeKey();
+                    if (next === runtime.snapshot(key).attachments) return;
+                    runtime.setAttachments(key, next);
+                }
+            );
 
             /**
              * `chat.model.set` — the picker's value, verbatim.
              * NOT validated against `chat.models`: the oracle assigns whatever the
              * select answers, and three legitimate writers are outside the catalog
-             * (a remembered model with an unreachable catalog, monolith :2741-2743; a
-             * selected record's own model, :3172-3174; a fork record's model, :3722).
+             * (a remembered model with an unreachable catalog, monolith :2741-2743;
+             * a selected record's own model, :3172-3174; a fork record's model, :3722).
              * A blank id is legal too — it is what an empty catalog selects, and
              * `send()` refuses it (:436) rather than the setter inventing a default.
              */

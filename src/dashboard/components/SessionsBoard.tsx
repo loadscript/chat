@@ -15,7 +15,7 @@
 //
 // Styles come from styles/sessions.css (class vocabulary `.rail*`); nothing here
 // writes an inline style object.
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import type {
     KeyboardEvent as ReactKeyboardEvent,
     MouseEvent as ReactMouseEvent,
@@ -36,10 +36,10 @@ export type BoardEntry = {
     disabled?: boolean;
     /**
      * T3: this conversation is the current target's preload SOURCE. The flag only
-     * adds a non-interactive text + icon badge inside the row label; it never
-     * changes the select/delete sibling structure or makes the badge itself a
-     * control. The caller resolves it from `chat.preloads`; the title is never
-     * stored with the binding.
+     * adds a non-interactive icon (plus visually hidden text) on the row's TITLE
+     * line; it never changes the select/delete sibling structure or makes the
+     * marker itself a control. The caller resolves it from `chat.preloads`; the
+     * title is never stored with the binding.
      */
     preloaded?: boolean;
 };
@@ -63,7 +63,8 @@ export type SessionsBoardProps = {
     emptyTestId?: string;
     /** Row testid builder — conversation rows must be `session-entry-{id}`. */
     entryTestId: (entry: BoardEntry) => string;
-    /** Accessible name of the row's select control. */
+    /** Accessible name of the row's select control; a preloaded row also exposes
+     * the hidden marker text as its accessible description. */
     selectLabel: (entry: BoardEntry) => string;
     /** Omit for a read-only registry (renders a div, never a dead button). */
     onSelect?: (id: string) => void;
@@ -109,6 +110,12 @@ export function SessionsBoard({
 }: SessionsBoardProps) {
     // id of the row whose title is the inline editor, or null when none is.
     const [renamingId, setRenamingId] = useState<string | null>(null);
+    // R2: the preloaded state is icon-only in the row, so the badge's visually
+    // hidden words are the screen-reader copy of that state. useId keeps the
+    // per-row description ids unique when two boards share a page; the select
+    // control points at its badge with aria-describedby, which preserves the
+    // status even when a standalone caller's selectLabel omits "(preloaded)".
+    const preloadNotePrefix = useId();
     const headingCount = count ?? entries.length;
 
     return (
@@ -126,26 +133,36 @@ export function SessionsBoard({
                 </p>
             ) : (
                 <ul className="rail__list" data-testid={listTestId}>
-                    {entries.map((entry) => {
+                    {entries.map((entry, index) => {
                         const renaming = renamingId === entry.id;
                         const selected = entry.selected === true;
                         const disabled = entry.disabled === true;
-                        // The two title lines every row shape shares (title + meta),
-                        // plus T3's READ-ONLY preload badge. The badge is a <span>
-                        // inside this label fragment: it adds no button, so the row's
-                        // select/actions SIBLING contract is untouched.
+                        // The badge's hidden text id only needs to be unique within
+                        // this board; the row index is stable while the list renders.
+                        const preloadNoteId = `${preloadNotePrefix}-preload-${index}`;
+                        // The two title lines every row shape shares (title + meta).
+                        // R2: the preload marker is an ICON inside the title line, not
+                        // a pill/chip and not a second text line. The badge remains a
+                        // <span> (no button), so the row's select/actions SIBLING
+                        // contract is untouched; its text lives visually hidden for
+                        // assistive tech only.
                         const label = (
                             <>
-                                <span className="rail__title">{entry.title}</span>
-                                {entry.preloaded ? (
-                                    <span
-                                        className="rail__badge"
-                                        data-testid={`session-preload-badge-${entry.id}`}
-                                    >
-                                        <BookIcon size={12} />
-                                        <span className="rail__badge-text">Preloaded</span>
-                                    </span>
-                                ) : null}
+                                <span className="rail__title-row">
+                                    <span className="rail__title">{entry.title}</span>
+                                    {entry.preloaded ? (
+                                        <span
+                                            className="rail__badge"
+                                            data-testid={`session-preload-badge-${entry.id}`}
+                                            title="Preloaded"
+                                        >
+                                            <BookIcon size={12} />
+                                            <span className="rail__badge-text" id={preloadNoteId}>
+                                                Preloaded
+                                            </span>
+                                        </span>
+                                    ) : null}
+                                </span>
                                 {entry.meta ? <span className="rail__meta">{entry.meta}</span> : null}
                             </>
                         );
@@ -200,6 +217,12 @@ export function SessionsBoard({
                                         disabled={disabled}
                                         aria-current={selected ? 'true' : undefined}
                                         aria-label={selectLabel(entry)}
+                                        // The icon-only preload marker is described, not
+                                        // named, so the caller's action label stays exact
+                                        // ("Open Draft ideas (preloaded)" in ChatSidebar)
+                                        // while a plain "Open First row" host still
+                                        // announces the status.
+                                        aria-describedby={entry.preloaded ? preloadNoteId : undefined}
                                         // The title words are the rename trigger (the
                                         // oracle renames by clicking the words); a plain
                                         // click still selects, exactly as before.

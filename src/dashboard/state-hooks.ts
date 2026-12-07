@@ -102,6 +102,24 @@ export function useDashboardService<S>(serviceId: string): S {
 }
 
 /**
+ * Like `useDashboardService`, but a composition that does not provide the service
+ * (a component-only test harness, an embedder rendering one surface) degrades to
+ * `null` instead of throwing `unknown-service`. Production chat compositions
+ * always provide `chat.runtime`; the fallback exists so a presentational test or a
+ * standalone surface keeps rendering without the full graph.
+ */
+export function useOptionalDashboardService<S>(serviceId: string): S | null {
+    const instance = useWorkbench();
+    return useMemo(() => {
+        try {
+            return instance.service<S>(serviceId);
+        } catch {
+            return null;
+        }
+    }, [instance, serviceId]);
+}
+
+/**
  * Read one slot. Also setup-time only, so it is computed once: slot contents
  * are frozen when composition finishes, which is what lets the shell render the
  * arrays directly instead of subscribing to a slot-change event.

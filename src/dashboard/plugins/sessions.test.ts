@@ -15,9 +15,9 @@
 // touched by that clear (plugins/sessions.ts:147-165 + :192).
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Dashboard } from '@rightless/dashboards';
+import type { ChatRuntime } from '../runtime';
 import {
     CHAT_ACTIVE_SESSION_STATE,
-    CHAT_ACTIVITY_SERVICE,
     CHAT_AUTOSCROLL_STATE,
     CHAT_CELLS_SERVICE,
     CHAT_COLLAPSED_TURNS_STATE,
@@ -26,9 +26,11 @@ import {
     CHAT_EDITING_SYSTEM_STATE,
     CHAT_ERROR_EVENT,
     CHAT_ERROR_STATE,
+    CHAT_MESSAGE_SEND_COMMAND,
     CHAT_MODE_STATE,
     CHAT_MODELS_STATE,
     CHAT_MODEL_STATE,
+    CHAT_RUNTIME_SERVICE,
     CHAT_SESSION_CLEAR_COMMAND,
     CHAT_SESSION_CREATE_COMMAND,
     CHAT_SESSION_DELETE_COMMAND,
@@ -43,7 +45,6 @@ import {
     CHAT_TRANSCRIPT_UPDATED_EVENT,
     CHAT_TURNS_STATE,
     CHAT_USAGE_STATE,
-    type ChatActivity,
     type ChatCells,
     type ChatMode,
     type ChatSession,
@@ -51,6 +52,7 @@ import {
     type NoticeEvent,
     type TranscriptUpdatedEvent
 } from '../contract';
+import { readLocalConversations, upsertLocalConversation } from '../../api/offline';
 import {
     installFetch,
     jsonResponse,
@@ -440,8 +442,9 @@ describe('chat sessions — select', () => {
         // envelope is `{error: {message}}` and `requestResource` flattens it to the
         // server's sentence (packages/underload/harness/src/frontend/api.ts:547-556).
         expect(instance!.state<string>(CHAT_ERROR_STATE).get()).toContain('Unknown session');
+        const runtime = instance!.service<ChatRuntime>(CHAT_RUNTIME_SERVICE);
         expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([
-            { message: 'Unknown session "conv-missing".' }
+            { message: 'Unknown session "conv-missing".', key: runtime.activeKey() }
         ]);
         // The failed read left the surface exactly where it was.
         expect(instance!.state<string | null>(CHAT_ACTIVE_SESSION_STATE).get()).toBe(null);
@@ -722,8 +725,12 @@ describe('chat sessions — create, rename, delete', () => {
         ]);
         expect(readTrackedIds()).toEqual(['conv-1']);
         expect(instance.state<string>(CHAT_STATUS_STATE).get()).toBe('idle');
+        const runtime = instance!.service<ChatRuntime>(CHAT_RUNTIME_SERVICE);
         expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([
-            { message: 'Delete refused' }
+            {
+                message: 'Delete refused',
+                key: runtime.keyFor('online', runtime.sessionSurface('conv-1'))
+            }
         ]);
     });
 });
@@ -854,8 +861,9 @@ describe('chat sessions — clear (deselect the open chat)', () => {
         // clear policy (issue 0003, decision B) refuses while it is live: the open
         // record still owns the surface, so silently abandoning the stream would
         // strand it behind the null surface.
-        const activity = instance.service<ChatActivity>(CHAT_ACTIVITY_SERVICE);
-        activity.begin('sending');
+        const runtime = instance!.service<ChatRuntime>(CHAT_RUNTIME_SERVICE);
+        const openKey = runtime.activeKey();
+        runtime.beginPhase(openKey, 'sending');
         instance.state<string>(CHAT_SYSTEM_DRAFT_STATE).set('still typing');
         double.reset();
 
@@ -872,7 +880,7 @@ describe('chat sessions — clear (deselect the open chat)', () => {
         expect(double.calls()).toEqual([]);
 
         // Once the reply settles, the same clear succeeds and performs the reset.
-        activity.end('sending');
+        runtime.endPhase(openKey, 'sending');
         instance.execute<void>(CHAT_SESSION_CLEAR_COMMAND);
 
         expect(instance.state<string | null>(CHAT_ACTIVE_SESSION_STATE).get()).toBe(null);
@@ -1221,5 +1229,440 @@ describe('chat sessions — an unchanged title is not a write', () => {
         expect(instance.state<readonly ChatSession[]>(CHAT_SESSIONS_STATE).get()).toEqual([
             summaryFixture(renamed)
         ]);
+    });
+});
+
+// B4 — a listing answers with the server's snapshot at REQUEST time. Before the
+// mutation generation, a slow `GET /sessions` that overlapped a create/delete/
+// rename replaced the whole cell with that older snapshot: the new row vanished,
+// the deleted row came back, the rename reverted. The mode bounce is the only
+// production trigger for a re-list, so every case parks the ONLINE listing that
+// the bounce issues and mutates while it is genuinely in flight.
+describe('chat sessions — a stale listing cannot overwrite row mutations (B4)', () => {
+    let instance: Dashboard | null = null;
+
+    beforeEach(() => resetStorage());
+
+    afterEach(() => {
+        instance?.dispose();
+        instance = null;
+        vi.unstubAllGlobals();
+    });
+
+    /** One held ONLINE listing, plus the counter that parks only the second call. */
+    const parkableListing = () => {
+        let listCalls = 0;
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+
+        return {
+            // The MOUNT listing answers immediately; every later one is parked
+            // until the test releases it. The page is snapshotted before the gate
+            // (plugins/harness.ts sessionsGate), which is what makes it stale.
+            sessionsGate: () => {
+                listCalls += 1;
+                return listCalls === 1 ? undefined : gate;
+            },
+            calls: () => listCalls,
+            release
+        };
+    };
+
+    /** Switch away and back, which is the production trigger for a fresh ONLINE list. */
+    const bounceMode = async (dashboard: Dashboard): Promise<void> => {
+        dashboard.state<ChatMode>(CHAT_MODE_STATE).set('offline');
+        dashboard.state<ChatMode>(CHAT_MODE_STATE).set('online');
+    };
+
+    it('keeps a created row when the parked page predates it', async () => {
+        const first = recordFixture('conv-1', { title: 'First', messages: [] });
+        const second = recordFixture('conv-2', { title: 'Second', messages: [] });
+        seedTrackedIds(['conv-1', 'conv-2']);
+        const listing = parkableListing();
+        const transport = installHarness({
+            records: [first, second],
+            models: ['alpha/flash'],
+            createdIds: ['conv-new'],
+            sessionsGate: listing.sessionsGate
+        });
+        instance = createTestChat();
+        const rows = (): readonly ChatSession[] =>
+            instance!.state<readonly ChatSession[]>(CHAT_SESSIONS_STATE).get();
+
+        await vi.waitFor(() =>
+            expect(rows().map((row) => row.conversationId)).toEqual(['conv-1', 'conv-2'])
+        );
+        await bounceMode(instance);
+        await vi.waitFor(() => expect(listing.calls()).toBe(2));
+
+        // The create lands while the page (which predates it) is parked.
+        const created = await instance.execute<void, Promise<string | null>>(
+            CHAT_SESSION_CREATE_COMMAND
+        );
+        expect(created).toBe('conv-new');
+        expect(rows().map((row) => row.conversationId)).toEqual(['conv-new']);
+        expect(transport.recordOf('conv-new')).toBeDefined();
+
+        listing.release();
+
+        // The parked page is reconciled: the NEW row survives, the untouched rows
+        // follow the server, and no duplicate is inserted.
+        await vi.waitFor(() =>
+            expect(rows().map((row) => row.conversationId)).toEqual([
+                'conv-new',
+                'conv-1',
+                'conv-2'
+            ])
+        );
+    });
+
+    it('does not resurrect a row deleted while the page was parked', async () => {
+        const first = recordFixture('conv-1', { title: 'First', messages: [] });
+        const second = recordFixture('conv-2', { title: 'Second', messages: [] });
+        seedTrackedIds(['conv-1', 'conv-2']);
+        const listing = parkableListing();
+        const transport = installHarness({
+            records: [first, second],
+            models: ['alpha/flash'],
+            sessionsGate: listing.sessionsGate
+        });
+        instance = createTestChat();
+        const rows = (): readonly ChatSession[] =>
+            instance!.state<readonly ChatSession[]>(CHAT_SESSIONS_STATE).get();
+
+        await vi.waitFor(() =>
+            expect(rows().map((row) => row.conversationId)).toEqual(['conv-1', 'conv-2'])
+        );
+        await bounceMode(instance);
+        await vi.waitFor(() => expect(listing.calls()).toBe(2));
+
+        // The parked page still CONTAINS conv-1; the DELETE removes it meanwhile.
+        await instance.execute<string, Promise<void>>(CHAT_SESSION_DELETE_COMMAND, 'conv-1');
+        expect(transport.recordOf('conv-1')).toBeUndefined();
+
+        listing.release();
+
+        await vi.waitFor(() =>
+            expect(rows().map((row) => row.conversationId)).toEqual(['conv-2'])
+        );
+        expect(readTrackedIds()).toEqual(['conv-2']);
+    });
+
+    it('keeps a first-turn record created while the MOUNT page was parked (B1+B4)', async () => {
+        // The send's own create is a row mutation at the SOURCE seam, not the
+        // sessions command seam. The listing's requested-id watermark is what keeps
+        // it: the id was not requested, it is tracked now, so the row is newer than
+        // the page. Without it a slow mount read would erase the ONLY sidebar row
+        // that makes a failed first send's draft recoverable.
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        const transport = installHarness({
+            records: [],
+            models: ['alpha/flash'],
+            createdIds: ['conv-1'],
+            reply: 'unused',
+            sessionsGate: () => gate,
+            passthrough: [
+                {
+                    match: (url: string, method?: string) =>
+                        method === 'POST' &&
+                        url.split('?')[0] === `${TEST_HARNESS_ROOT}/sessions/conv-1/tasks`,
+                    reply: () => errorResponse(500, 'Turn refused')
+                }
+            ]
+        });
+        instance = createTestChat({ pollIntervalMs: 60_000 });
+        const dashboard = instance;
+        const cells = dashboard.service<ChatCells>(CHAT_CELLS_SERVICE);
+        const runtime = dashboard.service<ChatRuntime>(CHAT_RUNTIME_SERVICE);
+        const rows = (): readonly ChatSession[] =>
+            dashboard.state<readonly ChatSession[]>(CHAT_SESSIONS_STATE).get();
+
+        await vi.waitFor(() => expect(cells.model.get()).toBe('alpha/flash'));
+        // The mount read is genuinely parked: no rows yet, and its page is the
+        // empty snapshot the create below will postdate.
+        expect(rows()).toEqual([]);
+        expect(transport.callsFor(`${TEST_HARNESS_ROOT}/sessions?`).length).toBe(1);
+
+        cells.draft.set('A question');
+        await dashboard.execute<void, Promise<void>>(CHAT_MESSAGE_SEND_COMMAND);
+
+        // The create committed a record, the turn failed, and B1 kept the record as
+        // the selectable destination.
+        const keptId = runtime.surface().replace('session:', '');
+        expect(keptId).toBe('conv-1');
+        expect(rows().map((row) => row.conversationId)).toEqual(['conv-1']);
+        expect(cells.draft.get()).toBe('A question');
+        expect(cells.error.get()).toBe('Turn refused');
+        expect(readTrackedIds()).toEqual(['conv-1']);
+
+        const beforePage = rows();
+        release();
+        // The parked page applies (a fresh list reference) but cannot drop the row
+        // that was created after its snapshot.
+        await vi.waitFor(() => expect(rows()).not.toBe(beforePage));
+        expect(rows().map((row) => row.conversationId)).toEqual(['conv-1']);
+        // The online create answers an empty COMPLETE session (the harness
+        // preset); what matters is that the row itself survives the stale page.
+        expect(rows()[0]).toMatchObject({ conversationId: 'conv-1', messageCount: 0 });
+        // The draft/error destination is still the kept record.
+        expect(cells.activeSessionId.get()).toBe('conv-1');
+        expect(cells.draft.get()).toBe('A question');
+        expect(cells.error.get()).toBe('Turn refused');
+    });
+
+    it('keeps a rename applied while the page was parked', async () => {
+        const first = recordFixture('conv-1', { title: 'First', messages: [] });
+        const second = recordFixture('conv-2', { title: 'Second', messages: [] });
+        seedTrackedIds(['conv-1', 'conv-2']);
+        const listing = parkableListing();
+        const transport = installHarness({
+            records: [first, second],
+            models: ['alpha/flash'],
+            sessionsGate: listing.sessionsGate
+        });
+        instance = createTestChat();
+        const rows = (): readonly ChatSession[] =>
+            instance!.state<readonly ChatSession[]>(CHAT_SESSIONS_STATE).get();
+
+        await vi.waitFor(() =>
+            expect(rows().map((row) => row.conversationId)).toEqual(['conv-1', 'conv-2'])
+        );
+        await bounceMode(instance);
+        await vi.waitFor(() => expect(listing.calls()).toBe(2));
+
+        await instance.execute(CHAT_SESSION_RENAME_COMMAND, {
+            sessionId: 'conv-2',
+            title: 'Renamed while parked'
+        });
+        expect(transport.recordOf('conv-2')?.title).toBe('Renamed while parked');
+
+        listing.release();
+
+        // The fetched page still carries "Second"; the local rename is newer.
+        await vi.waitFor(() =>
+            expect(
+                rows().map((row) => [row.conversationId, row.title])
+            ).toEqual([
+                ['conv-1', 'First'],
+                ['conv-2', 'Renamed while parked']
+            ])
+        );
+    });
+});
+
+// B5 — delete/select race. The delete's completion must clear the deleted
+// conversation when it is the CURRENTLY open one, even if it was idle when the
+// DELETE started; and it must not steal a different conversation selected
+// afterwards.
+describe('chat sessions — delete/select race (B5)', () => {
+    let instance: Dashboard | null = null;
+
+    beforeEach(() => resetStorage());
+
+    afterEach(() => {
+        instance?.dispose();
+        instance = null;
+        vi.unstubAllGlobals();
+    });
+
+    const setupRace = () => {
+        const recordA = recordFixture('conv-a', {
+            title: 'Chat A',
+            messages: [{ role: 'user', content: 'A question' }]
+        });
+        const recordB = recordFixture('conv-b', {
+            title: 'Chat B',
+            messages: [{ role: 'user', content: 'B question' }]
+        });
+        seedTrackedIds(['conv-a', 'conv-b']);
+        let deleteStarted = false;
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        const transport = installHarness({
+            records: [recordA, recordB],
+            models: ['alpha/flash'],
+            sessionDeleteGate: () => {
+                deleteStarted = true;
+                return gate;
+            }
+        });
+        return {
+            transport,
+            started: () => deleteStarted,
+            release,
+            recordA,
+            recordB
+        };
+    };
+
+    it('clears the deleted row selected while its DELETE was in flight', async () => {
+        const race = setupRace();
+        instance = createTestChat();
+        const dashboard = instance;
+        const runtime = dashboard.service<ChatRuntime>(CHAT_RUNTIME_SERVICE);
+        const rows = (): readonly ChatSession[] =>
+            dashboard.state<readonly ChatSession[]>(CHAT_SESSIONS_STATE).get();
+
+        await vi.waitFor(() =>
+            expect(rows().map((row) => row.conversationId)).toEqual(['conv-a', 'conv-b'])
+        );
+        await dashboard.execute<string, Promise<void>>(CHAT_SESSION_SELECT_COMMAND, 'conv-a');
+        expect(dashboard.state<readonly unknown[]>(CHAT_TRANSCRIPT_STATE).get()).toEqual([
+            { role: 'user', content: 'A question' }
+        ]);
+
+        // The DELETE starts while B is IDLE (`wasActive` false) and parks.
+        const deletion = dashboard.execute<string, Promise<void>>(
+            CHAT_SESSION_DELETE_COMMAND,
+            'conv-b'
+        );
+        await vi.waitFor(() => expect(race.started()).toBe(true));
+
+        // The operator selects the doomed row while the removal is in flight.
+        await dashboard.execute<string, Promise<void>>(CHAT_SESSION_SELECT_COMMAND, 'conv-b');
+        expect(dashboard.state<string | null>(CHAT_ACTIVE_SESSION_STATE).get()).toBe('conv-b');
+        expect(dashboard.state<readonly unknown[]>(CHAT_TRANSCRIPT_STATE).get()).toEqual([
+            { role: 'user', content: 'B question' }
+        ]);
+
+        race.release();
+        await deletion;
+
+        // The CURRENT id at completion is the deleted one, so the surface clears
+        // (even though the stale `wasActive` flag said B was closed at start).
+        expect(dashboard.state<string | null>(CHAT_ACTIVE_SESSION_STATE).get()).toBeNull();
+        expect(dashboard.state<readonly unknown[]>(CHAT_TRANSCRIPT_STATE).get()).toEqual([]);
+        expect(rows().map((row) => row.conversationId)).toEqual(['conv-a']);
+        expect(readTrackedIds()).toEqual(['conv-a']);
+        // The deleted conversation's keyed entry is gone, not restorable.
+        expect(
+            runtime.peek(runtime.keyFor('online', runtime.sessionSurface('conv-b')))
+        ).toBeUndefined();
+    });
+
+    it('leaves a different conversation selected during the DELETE open', async () => {
+        const race = setupRace();
+        instance = createTestChat();
+        const dashboard = instance;
+        const rows = (): readonly ChatSession[] =>
+            dashboard.state<readonly ChatSession[]>(CHAT_SESSIONS_STATE).get();
+
+        await vi.waitFor(() =>
+            expect(rows().map((row) => row.conversationId)).toEqual(['conv-a', 'conv-b'])
+        );
+        await dashboard.execute<string, Promise<void>>(CHAT_SESSION_SELECT_COMMAND, 'conv-a');
+
+        const deletion = dashboard.execute<string, Promise<void>>(
+            CHAT_SESSION_DELETE_COMMAND,
+            'conv-b'
+        );
+        await vi.waitFor(() => expect(race.started()).toBe(true));
+
+        // Select the doomed B, then move to A again: the LATEST intent is A.
+        await dashboard.execute<string, Promise<void>>(CHAT_SESSION_SELECT_COMMAND, 'conv-b');
+        await dashboard.execute<string, Promise<void>>(CHAT_SESSION_SELECT_COMMAND, 'conv-a');
+        expect(dashboard.state<string | null>(CHAT_ACTIVE_SESSION_STATE).get()).toBe('conv-a');
+
+        race.release();
+        await deletion;
+
+        // The deleted id is not the CURRENT selection: A keeps the surface and
+        // its transcript; only the row disappears.
+        expect(dashboard.state<string | null>(CHAT_ACTIVE_SESSION_STATE).get()).toBe('conv-a');
+        expect(dashboard.state<readonly unknown[]>(CHAT_TRANSCRIPT_STATE).get()).toEqual([
+            { role: 'user', content: 'A question' }
+        ]);
+        expect(rows().map((row) => row.conversationId)).toEqual(['conv-a']);
+    });
+});
+
+// B6 — the same conversation id may be tracked in BOTH namespaces (the store
+// supports same-string dual ownership). A run in one transport must not be found
+// by the other's delete/clear/preload guard, while the SAME namespace's guard
+// must stay exactly as conservative as before.
+describe('chat sessions — run guards are namespace-scoped (B6)', () => {
+    let instance: Dashboard | null = null;
+
+    beforeEach(() => resetStorage());
+
+    afterEach(() => {
+        instance?.dispose();
+        instance = null;
+        vi.unstubAllGlobals();
+    });
+
+    it('allows an ONLINE delete while the same id runs OFFLINE, and still refuses ONLINE', async () => {
+        const shared = recordFixture('shared-id', { title: 'Online copy', messages: [] });
+        const guarded = recordFixture('guarded-id', { title: 'Guarded', messages: [] });
+        seedTrackedIds(['shared-id', 'guarded-id']);
+        const transport = installHarness({
+            records: [shared, guarded],
+            models: ['alpha/flash']
+        });
+        instance = createTestChat();
+        const dashboard = instance;
+        const runtime = dashboard.service<ChatRuntime>(CHAT_RUNTIME_SERVICE);
+        const offlineCopy = recordFixture('shared-id', { title: 'Offline copy', messages: [] });
+
+        await vi.waitFor(() =>
+            expect(
+                dashboard
+                    .state<readonly ChatSession[]>(CHAT_SESSIONS_STATE)
+                    .get()
+                    .map((row) => row.conversationId)
+            ).toEqual(['shared-id', 'guarded-id'])
+        );
+        upsertLocalConversation(offlineCopy);
+
+        // The OFFLINE namespace is busy with the same string id; the ONLINE delete
+        // targets the online record and must not be blocked by it.
+        const offlineKey = runtime.keyFor('offline', runtime.sessionSurface('shared-id'));
+        const offlineRun = runtime.beginRun(offlineKey, {
+            requestId: 'request-offline',
+            kind: 'send',
+            sessionId: 'shared-id',
+            mode: 'offline',
+            providerBase: 'http://provider.test/v1',
+            controller: null
+        });
+        expect(offlineRun).not.toBeNull();
+        // The default lookup is the ACTIVE namespace (online), so it sees nothing.
+        expect(runtime.runForSession('shared-id')).toBeNull();
+        expect(runtime.runForSession('shared-id', 'offline')).toBe(offlineRun);
+
+        await dashboard.execute<string, Promise<void>>(CHAT_SESSION_DELETE_COMMAND, 'shared-id');
+        expect(transport.recordOf('shared-id')).toBeUndefined();
+        // The other transport keeps its record AND its run.
+        expect(readLocalConversations()['shared-id']?.title).toBe('Offline copy');
+        expect(runtime.run(offlineKey)).toBe(offlineRun);
+
+        // The SAME namespace's guard is unchanged: an ONLINE run on another id
+        // refuses its delete (the record stays listed and on the server).
+        const onlineKey = runtime.keyFor('online', runtime.sessionSurface('guarded-id'));
+        const onlineRun = runtime.beginRun(onlineKey, {
+            requestId: 'request-online',
+            kind: 'send',
+            sessionId: 'guarded-id',
+            mode: 'online',
+            providerBase: '',
+            controller: null
+        });
+        expect(onlineRun).not.toBeNull();
+        await dashboard.execute<string, Promise<void>>(CHAT_SESSION_DELETE_COMMAND, 'guarded-id');
+        expect(transport.recordOf('guarded-id')).toBeDefined();
+        expect(runtime.run(onlineKey)).toBe(onlineRun);
+        expect(
+            dashboard
+                .state<readonly ChatSession[]>(CHAT_SESSIONS_STATE)
+                .get()
+                .map((row) => row.conversationId)
+        ).toEqual(['guarded-id']);
     });
 });

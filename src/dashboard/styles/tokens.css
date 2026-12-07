@@ -15,26 +15,30 @@
  */
 
 .station {
-    /* Ink: the default dark workstation skin — lifted teal-slate surfaces, bright
-       teal accent, amber for warnings. Still a dark theme (see contrast.test.ts,
-       which pins --surface luminance < 0.05), just no longer near-black. */
-    --surface: #18272f;
-    --raised: #21353f;
-    --line: #38525f;
-    --text: #eef7fa;
-    --muted: #a3c0cb;
-    --accent: #5eead4;
-    --warn: #fbbf24;
+    /* Ink: the default dark workstation skin — neutral graphite surfaces with
+       near-white primary text and a restrained steel-blue accent. Still a dark
+       theme (see contrast.test.ts, which pins --surface luminance < 0.05).
+       --line is the quiet DECORATIVE separator (below 3:1 by design); controls
+       that must read as controls take --line-strong instead. */
+    --surface: #15171a;
+    --raised: #1f2226;
+    --line: #34373c;
+    --line-strong: #70767d;
+    --text: #f1f3f5;
+    --muted: #b3b8bf;
+    --accent: #9cc3e5;
+    --warn: #f0c674;
 
     /* Chat role rails: the turn border/label colour per message role, so a
        transcript never invents its own palette. --user mirrors --accent and
        --system mirrors --muted on purpose; keep the twins identical. */
-    --user: #5eead4;
-    --assistant: #c6d8e0;
-    --system: #a3c0cb;
-    --danger: #ff9d9d;
-    /* Tinted accent fill for active rows, soft badges and the streaming rail.
-       22% (was 16%) so the fill still separates from the brighter surface. */
+    --user: #9cc3e5;
+    --assistant: #d0d5db;
+    --system: #b3b8bf;
+    --danger: #f2a0a0;
+    /* Tinted accent fill for active rows and the streaming rail. 22% (was 16%)
+       so the fill still separates from the neutral --surface while keeping --text
+       and --accent above their contrast floors (contrast.test.ts). */
     --accent-soft: color-mix(in srgb, var(--accent) 22%, var(--surface));
 
     /* Metrics. Density flips these two pairs and nothing else, so a compact
@@ -59,6 +63,9 @@
     --surface: #f2f6f7;
     --raised: #ffffff;
     --line: #d3e0e3;
+    /* The light twin of the control-boundary token: decorative --line stays quiet,
+       while fields and buttons keep a >=3:1 frame against both light surfaces. */
+    --line-strong: #6f8087;
     --text: #12262c;
     --muted: #5b7680;
     --accent: #0f766e;

@@ -487,7 +487,9 @@ describe('chat source — regenerate online (W3)', () => {
         expect(cells.streaming.get()).toBe('');
         expect(cells.status.get()).toBe('idle');
         expect(cells.error.get()).toBe('regenerate failed');
-        expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([{ message: 'regenerate failed' }]);
+        expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([
+            { message: 'regenerate failed', key: 'online\u0000session:conv-1' }
+        ]);
         expect(cells.draft.get()).toBe('composer draft');
         expect(cells.attachments.get()).toBe(ATTACHMENTS);
     });
@@ -535,7 +537,7 @@ describe('chat source — regenerate online (W3)', () => {
         // `chat.error` on success), so the source emits the failure AFTER it.
         expect(cells.error.get()).toBe('canonical read failed');
         expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([
-            { message: 'canonical read failed' }
+            { message: 'canonical read failed', key: 'online\u0000session:conv-1' }
         ]);
     });
 
@@ -1014,7 +1016,7 @@ describe('chat source — regenerate offline (W3)', () => {
 
         expect(cells.error.get()).toBe(OFFLINE_BASE_REQUIRED);
         expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([
-            { message: OFFLINE_BASE_REQUIRED }
+            { message: OFFLINE_BASE_REQUIRED, key: 'offline\u0000session:conv-1' }
         ]);
         expect(cells.transcript.get()).toBe(before);
         expect(cells.regeneratingIndex.get()).toBe(null);

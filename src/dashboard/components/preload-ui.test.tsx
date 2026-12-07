@@ -1,12 +1,13 @@
 // T3 — the preload-source UI: the System block's toggle, the sidebar picker and
-// the readonly source badge.
+// the readonly icon-only source marker.
 //
 // These tests pin the two halves against ONE harness feed: the icon arms/cancels
 // `chat.preload.*`, an armed row click becomes a `chat.preload.set` (never a
-// navigation), and the source row paints a non-interactive "Preloaded" badge from
-// the binding map. The harness registers the `chat.preloads` service and the four
-// commands with their observable effects (see test-harness.tsx), so the assertions
-// below cover what the operator sees, not only the dispatches.
+// navigation), and the source row paints a NON-INTERACTIVE, icon-only preloaded
+// marker on its title line (the words stay in the DOM, visually hidden). The
+// harness registers the `chat.preloads` service and the four commands with their
+// observable effects (see test-harness.tsx), so the assertions below cover what
+// the operator sees, not only the dispatches.
 import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -338,22 +339,37 @@ describe('the sidebar source picker (R2)', () => {
         expect(view.callsOf(CHAT_SESSION_CLEAR_COMMAND)).toEqual([]);
 
         // The harness mirrors the plugin: a successful set disarms the picker and
-        // publishes the binding, so the source row immediately carries the badge.
+        // publishes the binding, so the source row immediately carries the marker.
         await waitFor(() => expect(screen.queryByTestId('preload-picker')).toBeNull());
         const badge = screen.getByTestId('session-preload-badge-conv-2');
+        // R2: the marker is the book glyph on the TITLE line; the word "Preloaded"
+        // survives only as visually hidden text (still the span's textContent).
         expect(badge.textContent).toBe('Preloaded');
+        expect(badge.querySelector('svg[data-icon="book"]')).not.toBeNull();
+        expect(badge.querySelector('.rail__badge-text')?.textContent).toBe('Preloaded');
+        expect(badge.getAttribute('title')).toBe('Preloaded');
         const sourceRow = screen.getByTestId('session-entry-conv-2');
         const sourceButton = sourceRow.querySelector('.rail__item') as HTMLElement;
+        const titleRow = sourceRow.querySelector('.rail__title-row') as HTMLElement;
+        expect(titleRow.querySelector('.rail__title')?.textContent).toBe('Draft ideas');
+        expect(titleRow.contains(badge)).toBe(true);
         expect(sourceButton.contains(badge)).toBe(true);
+        // The accessible DESCRIPTION is the only place the status is announced:
+        // the sidebar's explicit aria-label stays the plain action, so a screen
+        // reader no longer hears "(preloaded), Preloaded" twice.
+        const describedBy = sourceButton.getAttribute('aria-describedby');
+        expect(describedBy).not.toBeNull();
+        expect(describedBy).toBe(badge.querySelector('.rail__badge-text')?.id);
+        expect(document.getElementById(describedBy as string)?.textContent).toBe('Preloaded');
         expect(badge.tagName).toBe('SPAN');
         expect(badge.querySelector('button')).toBeNull();
         expect(sourceButton.querySelector('button')).toBeNull();
         // The established sibling structure is intact: select + rename + delete.
         expect(sourceRow.querySelectorAll('button')).toHaveLength(3);
         expect(sourceRow.querySelector('.rail__actions')?.parentElement).toBe(sourceRow);
-        // The accessible name carries the badge's meaning (the visual badge is a
-        // child of a button whose aria-label overrides its text).
-        expect(sourceButton.getAttribute('aria-label')).toBe('Open Draft ideas (preloaded)');
+        // The accessible name is the action alone; the description above carries
+        // the preloaded state (R2 low dedup).
+        expect(sourceButton.getAttribute('aria-label')).toBe('Open Draft ideas');
     });
 
     it('disables rename and delete while picking, and restores them after cancel', async () => {
@@ -566,8 +582,8 @@ describe('the sidebar source picker (R2)', () => {
     });
 });
 
-describe('the source badge on the shared board', () => {
-    it('renders the BoardEntry.preloaded flag as text + icon inside the label, with no new control', () => {
+describe('the source marker on the shared board', () => {
+    it('renders the BoardEntry.preloaded flag as an icon on the title line, with no new control', () => {
         const entries: BoardEntry[] = [
             {
                 id: 'one',
@@ -596,10 +612,24 @@ describe('the source badge on the shared board', () => {
         const select = row.querySelector('.rail__item') as HTMLElement;
         const badge = screen.getByTestId('session-preload-badge-one');
         expect(row.getAttribute('data-preloaded')).toBe('true');
+        // R2: title + book glyph share ONE line, and the glyph is the only visible
+        // marker (the word is visually hidden text, not a pill label).
+        const titleRow = row.querySelector('.rail__title-row') as HTMLElement;
+        expect(titleRow.querySelector('.rail__title')?.textContent).toBe('First row');
+        expect(titleRow.contains(badge)).toBe(true);
         expect(select.contains(badge)).toBe(true);
         expect(badge.tagName).toBe('SPAN');
         expect(badge.textContent).toBe('Preloaded');
         expect(badge.querySelector('svg[data-icon="book"]')).not.toBeNull();
+        expect(badge.querySelector('.rail__badge-text')?.textContent).toBe('Preloaded');
+        expect(badge.getAttribute('title')).toBe('Preloaded');
+        // Standalone callers can pass a plain action label: aria-describedby still
+        // exposes the preloaded status through the hidden text, so the icon is not
+        // the only channel for assistive tech.
+        const describedBy = select.getAttribute('aria-describedby');
+        expect(describedBy).not.toBeNull();
+        expect(describedBy).toBe(badge.querySelector('.rail__badge-text')?.id);
+        expect(document.getElementById(describedBy as string)?.textContent).toBe('Preloaded');
         // Non-interactive: no button is added or nested, and the established
         // select + overlaid actions sibling structure is untouched.
         expect(badge.querySelector('button')).toBeNull();

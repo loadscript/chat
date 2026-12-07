@@ -44,9 +44,12 @@
 // Online it is the sidebar's authority: `create` tracks the new id BEFORE the
 // follow-up read, `remove` untracks only AFTER the store confirms, and `list`
 // prunes requested ids the server no longer returns — exactly the three rules of
-// the pre-rebuild component (:2485-2502, :2810-2817). The same cache backs
-// offline mode, while offline `list` keeps ignoring the id filter because the
-// local store is already browser-scoped.
+// the pre-rebuild component (:2485-2502, :2810-2817). R3 adds transport
+// OWNERSHIP beside the compatibility union (api/conversation.ts sidecar): each
+// namespace reads/tracks/untracks only its own ids, so an online listing never
+// prunes an offline conversation and deleting one namespace's id leaves the
+// other namespace's tracking intact. Offline `list` keeps ignoring the id filter
+// because the local store is already browser-scoped.
 //
 // THE OPTIONAL METHODS (`systemPrompt` / `setSystemPrompt`): the leading system
 // prompt is a TRANSCRIPT MESSAGE offline (a leading `system` entry, as always)
@@ -61,14 +64,16 @@ import {
     deleteLocalConversation,
     getLocalConversation,
     listLocalConversations,
+    readLocalConversations,
     replaceLocalConversationMessages
 } from '../../api/offline';
 import {
     deriveConversationTitle,
     DEFAULT_CONVERSATION_TITLE,
-    readTrackedConversationIds,
-    trackConversationId,
-    untrackConversationId
+    ensureTrackedConversationNamespaces,
+    readTrackedConversationIdsFor,
+    trackConversationIdFor,
+    untrackConversationIdFor
 } from '../../api/conversation';
 import type {
     ConversationPostRequest,
@@ -112,7 +117,8 @@ export interface ConversationStore {
     append(id: string, input: ConversationPostRequest): Promise<ConversationRecord>;
     replace(id: string, input: ConversationPutRequest): Promise<ConversationRecord>;
     remove(id: string): Promise<void>;
-    // The browser's own tracked-id cache (see the header comment).
+    // The browser's tracked ids for THIS store's transport (R3 sidecar; the
+    // legacy shared union remains the compatibility superset — see header).
     tracked(): string[];
     track(id: string): void;
     untrack(id: string): void;
@@ -144,6 +150,18 @@ export function createConversationStore(
     // loader degrades corrupt/absent settings to 'online' (api/offline.ts), so
     // the storage layer must not invent a third behavior.
     const offline = mode === 'offline';
+
+    // R3: settle the transport ownership of the shared tracked-id union BEFORE
+    // any command can read or prune it. A local durable record is the decisive
+    // evidence for an offline-owned id; every other legacy id is online-owned.
+    // The split is persisted in the sidecar so a later online listing cannot
+    // untrack an offline conversation (and vice versa). The local map is read
+    // once here; the factory is rebuilt per flow, so the reconciliation sees the
+    // latest records without any long-lived cache.
+    const localRecords = readLocalConversations();
+    ensureTrackedConversationNamespaces((id) =>
+        Object.prototype.hasOwnProperty.call(localRecords, id)
+    );
 
     // A DECLARED root is persisted through the harness client's own setting so
     // the next load dials it (the client resolves once per page). Written here,
@@ -194,7 +212,10 @@ export function createConversationStore(
             // scoped query from dropping conversations this call never asked
             // about.
             for (const id of ids) {
-                if (!returned.has(id)) untrackConversationId(id);
+                // Only the ONLINE namespace is pruned here. `ids` comes from the
+                // online-owned side of the tracked cache, so an offline id can
+                // never be reached even when both namespaces are live.
+                if (!returned.has(id)) untrackConversationIdFor(mode, id);
             }
 
             return rows;
@@ -205,7 +226,7 @@ export function createConversationStore(
                 const created = await createLocalConversation(input);
                 const conversationId = created.conversationId;
 
-                trackConversationId(conversationId);
+                trackConversationIdFor(mode, conversationId);
 
                 return (await getLocalConversation(conversationId)).conversation;
             }
@@ -224,7 +245,7 @@ export function createConversationStore(
 
             // Track BEFORE the follow-up read so a reload mid-flow still restores
             // the conversation that was just created.
-            trackConversationId(record.conversationId);
+            trackConversationIdFor(mode, record.conversationId);
 
             // A create that asked for a system prompt gets it as the agent
             // instruction rather than as a transcript entry: the harness has no
@@ -319,12 +340,12 @@ export function createConversationStore(
 
             // Untrack only AFTER the store confirmed the removal, so a failed
             // delete keeps the conversation tracked and restorable.
-            untrackConversationId(id);
+            untrackConversationIdFor(mode, id);
         },
 
-        tracked: readTrackedConversationIds,
-        track: trackConversationId,
-        untrack: untrackConversationId,
+        tracked: () => readTrackedConversationIdsFor(mode),
+        track: (id) => trackConversationIdFor(mode, id),
+        untrack: (id) => untrackConversationIdFor(mode, id),
 
         // Online only. Offline keeps its leading transcript message, which the
         // record read already carries.

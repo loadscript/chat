@@ -23,6 +23,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { upsertLocalConversation } from '../../api/offline';
 import type { Dashboard } from '@rightless/dashboards';
+import type { ChatRuntime } from '../runtime';
 import {
     CHAT_ACTIVE_SESSION_STATE,
     CHAT_AUTOSCROLL_STATE,
@@ -41,6 +42,7 @@ import {
     CHAT_MESSAGE_FORK_COMMAND,
     CHAT_MESSAGE_ROLE_COMMAND,
     CHAT_MESSAGE_UPDATE_COMMAND,
+    CHAT_RUNTIME_SERVICE,
     CHAT_MODEL_STATE,
     CHAT_NOTICE_EVENT,
     CHAT_SESSION_CREATED_EVENT,
@@ -306,8 +308,9 @@ describe('chat.transcript — copy', () => {
         await vi.waitFor(() =>
             expect(chat.state<string>(CHAT_ERROR_STATE).get()).toBe('Copy blocked')
         );
+        const runtime = chat.service<ChatRuntime>(CHAT_RUNTIME_SERVICE);
         expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([
-            { message: 'Copy blocked' } satisfies NoticeEvent
+            { message: 'Copy blocked', key: runtime.activeKey() } satisfies NoticeEvent
         ]);
         expect(copied).toEqual([]);
     });
@@ -453,8 +456,9 @@ describe('chat.transcript — role switch', () => {
             { index: 2, role: 'user' }
         );
 
+        const runtime = chat.service<ChatRuntime>(CHAT_RUNTIME_SERVICE);
         expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([
-            { message: 'Storage is down' }
+            { message: 'Storage is down', key: runtime.activeKey() }
         ]);
         expect(chat.state<string>(CHAT_ERROR_STATE).get()).toBe('Storage is down');
         expect(chat.state<ChatTranscript>(CHAT_TRANSCRIPT_STATE).get()).toEqual(
@@ -1114,7 +1118,10 @@ describe('chat.transcript — update', () => {
 
         expect(historyWrites()).toEqual([]);
         expect(cells.error.get()).toBe(message);
-        expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([{ message }]);
+        const runtime = chat.service<ChatRuntime>(CHAT_RUNTIME_SERVICE);
+        expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([
+            { message, key: runtime.activeKey() }
+        ]);
         expect(chat.state<ChatTranscript>(CHAT_TRANSCRIPT_STATE).get()).toEqual([
             { role: 'system', content: 'Answer briefly' },
             {

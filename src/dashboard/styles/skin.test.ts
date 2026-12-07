@@ -531,7 +531,100 @@ describe('the document hint agrees with the dark-only boot (T5)', () => {
 
         // The mobile status-bar tint still names the ink surface, so the two cannot drift
         // apart silently if the default palette changes (tokens.css `.station`).
-        expect(markup).toContain('name="theme-color" content="#18272f"');
-        expect(declarationsOf('tokens.css')).toContain('--surface: #18272f');
+        expect(markup).toContain('name="theme-color" content="#15171a"');
+        expect(declarationsOf('tokens.css')).toContain('--surface: #15171a');
+    });
+});
+
+describe('the ink palette wires accessibility semantics into the sheet', () => {
+    it('pins the neutral-dark palette values intentionally', () => {
+        // A palette change is a deliberate edit, not a drive-by restyle. The contrast
+        // table pins the ratios; these declarations pin the exact source values that
+        // produce them (and the role twins stay visible for the next reader).
+        const tokens = declarationsOf('tokens.css');
+        for (const declaration of [
+            '--surface: #15171a',
+            '--raised: #1f2226',
+            '--line: #34373c',
+            '--line-strong: #70767d',
+            '--text: #f1f3f5',
+            '--muted: #b3b8bf',
+            '--accent: #9cc3e5',
+            '--warn: #f0c674',
+            '--user: #9cc3e5',
+            '--assistant: #d0d5db',
+            '--system: #b3b8bf',
+            '--danger: #f2a0a0'
+        ]) {
+            expect(tokens).toContain(declaration);
+        }
+    });
+
+    it('frames controls with --line-strong, never the decorative --line', () => {
+        // A control boundary is a meaningful non-text visual (>=3:1). The adornment
+        // hairlines (.panel, .chip, .msg, .rail__count, separators) deliberately keep
+        // the quiet --line and are not conformance pairs.
+        const usesStrongBorder = (file: string, selector: string): boolean => {
+            // Whitespace is collapsed so a multi-line selector list matches the
+            // single-line spelling in this table.
+            const source = declarationsOf(file).replace(/\s+/g, ' ');
+            const pattern = new RegExp(
+                `${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\{([^}]*)\\}`
+            );
+            const match = pattern.exec(source);
+            return match !== null && /border: 1px solid var\(--line-strong\)/.test(match[1]);
+        };
+        const offenders: string[] = [];
+        const controls: Array<[string, string]> = [
+            ['base.css', '.station .btn'],
+            ['base.css', '.station .field'],
+            ['sessions.css', '.station .rail__item'],
+            ['composer.css', '.station .composer__input'],
+            ['composer.css', '.station .composer__voice, .station .composer__send'],
+            ['transcript.css', '.station .stream__add-button'],
+            ['tools.css', '.station .tool'],
+            ['tools.css', '.station .tools__source'],
+            ['agents.css', '.station .agent__pick'],
+            ['agents.css', '.station .agent__role'],
+            ['agents.css', '.station .agent__remove-row, .station .agent__add'],
+            ['agents.css', '.station .agent__tool']
+        ];
+        for (const [file, selector] of controls) {
+            if (!usesStrongBorder(file, selector)) offenders.push(`${file}: ${selector}`);
+        }
+        expect(offenders).toEqual([]);
+    });
+
+    it('ships one shared keyboard-focus ring for every control', () => {
+        // The base ring covers feature controls that do not carry .btn/.field (rail
+        // rows, tabs, ghost icon buttons); feature sheets only tune the offset.
+        const source = declarationsOf('base.css');
+        expect(
+            /\.station :focus-visible \{[^}]*outline: 2px solid var\(--accent\);[^}]*outline-offset: 2px/.test(
+                source
+            )
+        ).toBe(true);
+    });
+
+    it('keeps the preloaded marker icon-only on the title row, with no pill chrome', () => {
+        const source = declarationsOf('sessions.css');
+        // The title and marker are ONE flex line; the marker cannot take a line of
+        // its own (the old column-row placement is what R2 removes).
+        expect(/\.station \.rail__title-row \{[^}]*display: flex;[^}]*align-items: center/.test(source)).toBe(
+            true
+        );
+        expect(/\.station \.rail__badge \{[^}]*display: inline-flex;[^}]*flex: none/.test(source)).toBe(
+            true
+        );
+        const badge = /\.station \.rail__badge \{([^}]*)\}/.exec(source)?.[1].replace(/\s+/g, ' ') ?? '';
+        for (const pill of ['border:', 'border-radius', 'padding:', 'background:', 'text-transform']) {
+            expect(badge).not.toContain(pill);
+        }
+        // Its words are still in the DOM for assistive tech, visually hidden.
+        expect(
+            /\.station \.rail__badge-text \{[^}]*position: absolute;[^}]*clip-path: inset\(50%\)/.test(
+                source
+            )
+        ).toBe(true);
     });
 });

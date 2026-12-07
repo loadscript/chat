@@ -37,10 +37,10 @@
 import type { DashboardPlugin } from '@rightless/dashboards';
 import type { ChatMessage } from '../../api/conversation';
 import {
-    CHAT_ACTIVITY_SERVICE,
     CHAT_CELLS_SERVICE,
     CHAT_EPOCH_SERVICE,
     CHAT_ERROR_EVENT,
+    CHAT_RUNTIME_SERVICE,
     CHAT_SESSION_CLEAR_COMMAND,
     CHAT_SESSION_CREATE_COMMAND,
     CHAT_SESSION_DELETE_COMMAND,
@@ -50,12 +50,11 @@ import {
     CHAT_SESSION_CREATED_EVENT,
     CHAT_TRANSCRIPT_UPDATED_EVENT,
     PLUGIN_IDS,
-    type ChatActivity,
     type ChatCells,
     type ChatEpoch,
-    type ChatGuard,
     type ChatMode,
     type ChatPhase,
+    type ChatSession,
     type ChatUsage,
     type NoticeEvent,
     type SessionCreatedEvent,
@@ -63,6 +62,7 @@ import {
     type SessionSelectedEvent,
     type TranscriptUpdatedEvent
 } from '../contract';
+import { isNewSurface, type ChatRuntime, type ChatRuntimeKey } from '../runtime';
 import {
     readStoredModel,
     storeStoredModel,
@@ -76,14 +76,17 @@ import { forgetPreloadBindings } from '../preload';
 import { describeChatOptions, type ChatConfig, type ChatPluginOptions } from './options';
 
 /**
- * A conversation read is the boundary between two surfaces: the transcript, the
- * collapse set, the draft prompt and the open editors all belong to the record
- * that was just opened. Written as ONE batch so no half-switched surface is ever
- * observable, and in the order the oracle used (record -> collapse -> close
- * editors -> banner -> selection, :3320-3335).
- * `activeSessionId` is written LAST: it is the cell the core plugin watches to
- * bump the surface epoch, so any later guard check in the caller would invalidate
- * the batch's own remaining writes.
+ * A conversation read is the boundary between two surfaces: the canonical
+ * transcript, the collapse set and the open message editor all belong to the
+ * record that was just opened. Written as ONE batch so no half-switched surface
+ * is ever observable.
+ *
+ * R3: the composer draft, attachments, system-prompt draft/editor, pending/
+ * streaming overlays and error are NOT reset here. They are conversation-keyed
+ * (runtime.ts) and the core projects the target key's own entry when
+ * `activeSessionId` changes, which is what makes switch-away/back lossless.
+ * `activeSessionId` is written LAST: it is the cell the core watches to bump the
+ * surface epoch and re-project the target key.
  */
 const adoptRecord = (
     cells: ChatCells,
@@ -95,17 +98,17 @@ const adoptRecord = (
     cells.transcript.set(frozen);
     cells.collapsedTurns.set(defaultCollapsedIndices(frozen));
     cells.usage.set(usage ?? null);
-    // The draft prompt belongs to the chat being left, and so does any open inline
-    // editor (bubble or prompt draft): both are abandoned on a switch.
-    cells.systemDraft.set('');
-    cells.editingSystem.set(false);
+    // The open inline editor belongs to the chat being left. The system-prompt
+    // DRAFT does NOT reset here any more: it is conversation-keyed (R3), so
+    // selecting a chat restores its own prompt draft and its own editor flag via
+    // the core's projection. Closing the persisted-turn editor is surface-global
+    // state and stays here.
     cells.editingIndex.set(null);
     // Explicit navigation always pins the opened chat to its latest turn
     // (the oracle's one-shot `selectionPin`, :3317-3320).
     cells.autoscroll.set(true);
     // Picking a chat closes the mobile drawer (md+ ignores it via CSS, :3323-3325).
     cells.drawerOpen.set(false);
-    cells.error.set('');
     cells.activeSessionId.set(sessionId);
 };
 
@@ -120,27 +123,24 @@ export function createSessionsPlugin(options: ChatPluginOptions = {}): Dashboard
         setup(api) {
             const cells = api.getService<ChatCells>(CHAT_CELLS_SERVICE);
             const epoch = api.getService<ChatEpoch>(CHAT_EPOCH_SERVICE);
-            const activity = api.getService<ChatActivity>(CHAT_ACTIVITY_SERVICE);
+            const runtime = api.getService<ChatRuntime>(CHAT_RUNTIME_SERVICE);
             let alive = true;
 
             /**
-             * EPOCH-GATED BUSY RELEASE — the single rule every flow's `finally` uses.
+             * KEY-SCOPED BUSY RELEASE — the rule every flow's `finally` uses under
+             * R3.
              *
-             * WHY `end()` MAY NOT RUN UNGUARDED: a mode switch calls `activity.reset()`
-             * for the NEW namespace (plugins/core.ts:550), which drops every count the
-             * flows in flight had taken. A stale settle that then calls `end()` blindly
-             * decrements a count the NEW namespace just took, so `chat.status` falls to
-             * 'idle' while a save or a listing in the new mode is genuinely still
-             * running (the reported defect). The oracle gates every one of its
-             * finallys identically — `if (modeEpoch() === epochAtStart) flag(false)` at
-             * :3296 (prompt save), :3599 (edit), :3787 (rename) and :4143 (send).
-             *
-             * `namespaceCurrent` (not `surfaceCurrent`) is the right check: leaving a
-             * chat mid-request does not invalidate the busy label of a flow that is
-             * still running in the SAME namespace.
+             * The phase count belongs to the CONVERSATION that started the flow, so
+             * saving A never greys B's composer. The release is deliberately NOT
+             * epoch-gated: a mode switch makes the flow's surface writes stale, but
+             * its key lives in the namespace that took the count, and a skipped
+             * decrement would leave that conversation permanently 'saving'/'loading'
+             * (and permanently unable to send) when the operator returns to it. The
+             * old global tracker could be reset by the namespace switch; the keyed
+             * counts cannot, so this `finally` must always settle its OWN key.
              */
-            const releasePhase = (phase: ChatPhase, guard: ChatGuard): void => {
-                if (alive && epoch.namespaceCurrent(guard)) activity.end(phase);
+            const releasePhase = (key: ChatRuntimeKey, phase: ChatPhase): void => {
+                if (alive) runtime.endPhase(key, phase);
             };
 
             // The mode/provider options are per-dashboard; the live mode and base
@@ -171,23 +171,153 @@ export function createSessionsPlugin(options: ChatPluginOptions = {}): Dashboard
              * for a completed turn and a rewritten transcript.
              */
             let listError = '';
+            /**
+             * B4: a listing answers with the server's snapshot at REQUEST time, so a
+             * `GET /sessions` that was slow enough to overlap a row mutation would
+             * otherwise apply a snapshot that predates the mutation: a fresh create
+             * disappears, a deleted row reappears, a rename reverts. `listSequence`
+             * only orders listings against each other — it cannot see mutations.
+             *
+             * Every local row mutation records its kind and id here, under a monotonic
+             * epoch. A listing captures the epoch at its start; if the epoch moved, it
+             * reconciles the parked rows with the current local list instead of
+             * replacing it. The journal is bounded (a listing is a seconds-long
+             * window, and only user gestures append), and a listing whose entire
+             * window has been trimmed simply applies nothing rather than trusting a
+             * snapshot it knows is stale.
+             */
+            type SessionRowMutationKind = 'create' | 'delete' | 'rename';
+            const ROW_MUTATION_JOURNAL_LIMIT = 512;
+            let rowMutationEpoch = 0;
+            // Epoch of the OLDEST entry the bounded journal has dropped. A listing
+            // that started before it cannot reconstruct its window and must not
+            // apply its snapshot.
+            let rowMutationFloor = 0;
+            const rowMutations: Array<{
+                epoch: number;
+                // The namespace whose VISIBLE row list the mutation changed. Same-
+                // string ids may exist in both namespaces (B6), so a deletion in one
+                // must never reconcile a listing of the other.
+                mode: ChatMode;
+                kind: SessionRowMutationKind;
+                id: string;
+            }> = [];
+            const noteRowMutation = (
+                mode: ChatMode,
+                kind: SessionRowMutationKind,
+                id: string
+            ): void => {
+                rowMutationEpoch += 1;
+                rowMutations.push({ epoch: rowMutationEpoch, mode, kind, id });
+                if (rowMutations.length > ROW_MUTATION_JOURNAL_LIMIT) {
+                    const dropped = rowMutations.shift();
+                    if (dropped !== undefined) rowMutationFloor = dropped.epoch;
+                }
+            };
+            /**
+             * Apply a parked listing WITHOUT undoing newer local row truth. For every
+             * id touched since the list started, the local row is the authority:
+             * a delete drops the fetched row, a create that the snapshot predates is
+             * re-added at its local position (the sidebar's newest-first order), and a
+             * rename keeps the local summary's title. Untouched ids follow the server.
+             */
+            const reconcileListedSessions = (
+                fetched: readonly ChatSession[],
+                changed: ReadonlyArray<{ kind: SessionRowMutationKind; id: string }>
+            ): readonly ChatSession[] => {
+                const kindOf = new Map<string, SessionRowMutationKind>();
+                for (const mutation of changed) kindOf.set(mutation.id, mutation.kind);
+                const local = cells.sessions.get();
+                const localById = new Map(
+                    local.map((row) => [row.conversationId, row] as const)
+                );
+                const fetchedIds = new Set(fetched.map((row) => row.conversationId));
+                const reconciled: ChatSession[] = [];
+                for (const row of fetched) {
+                    const kind = kindOf.get(row.conversationId);
+                    if (kind === 'delete') continue;
+                    if (kind === 'create' || kind === 'rename') {
+                        const newer = localById.get(row.conversationId);
+                        if (newer !== undefined) reconciled.push(newer);
+                        else if (kind === 'rename') reconciled.push(row);
+                        continue;
+                    }
+                    reconciled.push(row);
+                }
+                // A create the parked snapshot predates has no fetched row; its
+                // local summary is newer than the snapshot, so it survives — in the
+                // sidebar's order (newest first, exactly `mergeSummary`'s prepend).
+                const created = local.filter(
+                    (row) =>
+                        kindOf.get(row.conversationId) === 'create' &&
+                        !fetchedIds.has(row.conversationId)
+                );
+                return Object.freeze([...created, ...reconciled]);
+            };
             const refreshSessions = async (): Promise<void> => {
                 const attempt = ++listSequence;
+                // Row-mutation watermark: any create/delete/rename that lands while
+                // this listing is in flight invalidates its full-replace semantics
+                // (B4), even though the listing itself is still the latest attempt.
+                const mutations = rowMutationEpoch;
                 const guard = epoch.capture();
+                const key = runtime.activeKey();
                 const mode: ChatMode = cells.mode.get() === 'offline' ? 'offline' : 'online';
                 const store = storeFor(mode);
-                activity.begin('loading');
+                runtime.beginPhase(key, 'loading');
 
                 try {
                     // ONLINE: the tracked-id cache is the sidebar's authority (the
                     // facade prunes ids the server no longer returns); OFFLINE: the
                     // local store is already browser-scoped, so the facade ignores
                     // the filter (services/conversations.ts:136-155).
-                    const rows = await store.list(store.tracked());
+                    //
+                    // The requested set is ALSO the B4 watermark for ids this page
+                    // cannot know about: every row tracked NOW but not requested was
+                    // created after this listing started (a send's first-turn record
+                    // or the New-chat command), so it is newer than the snapshot.
+                    const requested = store.tracked();
+                    const requestedIds = new Set(requested);
+                    const rows = await store.list(requested);
                     if (!alive) return;
                     if (attempt !== listSequence) return;
                     if (!epoch.namespaceCurrent(guard)) return;
-                    cells.sessions.set(Object.freeze([...rows]));
+                    if (mutations < rowMutationFloor) {
+                        // The journal no longer reaches back to this listing's start
+                        // (hundreds of gestures inside one request): the exact
+                        // mutations to reconcile are unknown, so a snapshot known to
+                        // be stale is not applied at all. Local truth stays.
+                    } else {
+                        const changed = rowMutations.filter(
+                            (mutation) => mutation.epoch > mutations && mutation.mode === mode
+                        );
+                        const applied =
+                            changed.length === 0
+                                ? Object.freeze([...rows])
+                                : reconcileListedSessions(rows, changed);
+                        // A row whose id was never requested cannot be in the page:
+                        // it was created after the snapshot. If it is still tracked
+                        // (a create tracks before its merge), it is newer truth and
+                        // survives at the front, exactly where `mergeSummary` put it.
+                        // A row deleted meanwhile is untracked, so it is not rescued.
+                        const trackedNow = new Set(store.tracked());
+                        const appliedIds = new Set(
+                            applied.map((row) => row.conversationId)
+                        );
+                        const unseen = cells.sessions
+                            .get()
+                            .filter(
+                                (row) =>
+                                    !requestedIds.has(row.conversationId) &&
+                                    trackedNow.has(row.conversationId) &&
+                                    !appliedIds.has(row.conversationId)
+                            );
+                        cells.sessions.set(
+                            unseen.length === 0
+                                ? applied
+                                : Object.freeze([...unseen, ...applied])
+                        );
+                    }
                     // R2c: the sidebar recovered, so the banner THIS path wrote goes with
                     // it. The ownership test is the text equality against `listError`
                     // (declared above); any other flow's sentence is left alone. A success
@@ -209,17 +339,22 @@ export function createSessionsPlugin(options: ChatPluginOptions = {}): Dashboard
                 } finally {
                     // Only the newest attempt may clear the busy label, and never
                     // into a namespace that has moved on (see releasePhase).
-                    releasePhase('loading', guard);
+                    releasePhase(key, 'loading');
                 }
             };
 
             const createSession = async (): Promise<string | null> => {
                 if (!alive) return null;
                 const guard = epoch.capture();
+                const key = runtime.activeKey();
+                // Navigation generation: a slower create must never steal a newer
+                // selection (the reported race). The sidebar row is still merged; only
+                // the surface adoption is skipped.
+                const selection = runtime.beginSelection();
                 const mode: ChatMode = cells.mode.get() === 'offline' ? 'offline' : 'online';
                 const store = storeFor(mode);
-                activity.begin('saving');
-                cells.error.set('');
+                runtime.beginPhase(key, 'saving');
+                runtime.setError(key, '');
                 try {
                     // The record starts EMPTY (the server derives the title from the
                     // first completed pair). `model` is sent only when one is
@@ -232,11 +367,32 @@ export function createSessionsPlugin(options: ChatPluginOptions = {}): Dashboard
                     if (!alive) return record.conversationId;
                     if (!epoch.namespaceCurrent(guard)) return record.conversationId;
                     cells.sessions.set((previous) => mergeSummary(previous, summaryFromRecord(record)));
+                    // B4: the row is newer than any listing already in flight.
+                    noteRowMutation(mode, 'create', record.conversationId);
                     const created: SessionCreatedEvent = {
                         sessionId: record.conversationId,
                         title: record.title
                     };
                     api.emit(CHAT_SESSION_CREATED_EVENT, created);
+                    if (!runtime.selectionCurrent(selection)) return record.conversationId;
+                    // A create from a new-chat gesture carries that gesture's draft
+                    // and attachments into the created conversation (the pre-R3
+                    // draft survived a create globally); selecting an EXISTING row
+                    // is the other path and never migrates. A migrated-but-unselected
+                    // first-send id (cell null, no live run — e.g. after a failed first
+                    // turn) is still the new-chat surface, so it migrates too.
+                    if (
+                        !isNewSurface(runtime.surface()) &&
+                        cells.activeSessionId.get() === null &&
+                        runtime.run() === null
+                    ) {
+                        runtime.migrateSurface(
+                            runtime.surface(),
+                            runtime.sessionSurface(record.conversationId)
+                        );
+                    } else {
+                        runtime.adoptSession(record.conversationId);
+                    }
                     adoptRecord(cells, record.conversationId, record.messages, record.usage);
                     const selected: SessionSelectedEvent = { sessionId: record.conversationId };
                     api.emit(CHAT_SESSION_SELECTED_EVENT, selected);
@@ -247,23 +403,31 @@ export function createSessionsPlugin(options: ChatPluginOptions = {}): Dashboard
                     api.emit(CHAT_TRANSCRIPT_UPDATED_EVENT, updated);
                     return record.conversationId;
                 } catch (reason) {
-                    if (alive && epoch.namespaceCurrent(guard)) {
+                    if (alive && epoch.namespaceCurrent(guard) && runtime.selectionCurrent(selection)) {
                         const message = readableFailure(reason);
-                        cells.error.set(message);
-                        api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
+                        runtime.setError(runtime.activeKey(), message);
+                        api.emit(CHAT_ERROR_EVENT, {
+                            message,
+                            key: runtime.activeKey()
+                        } satisfies NoticeEvent);
                     }
                     return null;
                 } finally {
-                    releasePhase('saving', guard);
+                    releasePhase(key, 'saving');
                 }
             };
 
             const selectSession = async (sessionId: string): Promise<void> => {
                 if (!alive) return;
                 const guard = epoch.capture();
+                const key = runtime.activeKey();
+                // Latest-intent token: slow A-then-B selection must settle B, and a
+                // create/delete/prompt-create that started earlier must not override
+                // the newer pick.
+                const selection = runtime.beginSelection();
                 const mode: ChatMode = cells.mode.get() === 'offline' ? 'offline' : 'online';
                 const store = storeFor(mode);
-                activity.begin('loading');
+                runtime.beginPhase(key, 'loading');
                 try {
                     // A missing id rejects with the 404-equivalent message, which
                     // the catch below surfaces in the banner instead of loading a
@@ -282,10 +446,10 @@ export function createSessionsPlugin(options: ChatPluginOptions = {}): Dashboard
                             : Promise.resolve(null);
                     const record = await store.read(sessionId);
                     if (!alive) return;
-                    // A switch (mode or session) during the fetch: the record
-                    // belongs to the surface that has been left, and the newer
-                    // selection owns the cells now.
-                    if (!epoch.surfaceCurrent(guard)) return;
+                    // Latest-intent gate: a slower read must never apply over a
+                    // newer selection, and the mode must not have moved.
+                    if (!runtime.selectionCurrent(selection)) return;
+                    if (!epoch.namespaceCurrent(guard)) return;
                     // Inherit the conversation's recorded model ONLY when the
                     // browser has not remembered one yet; the inherited model then
                     // becomes the remembered one (`applyModelMemory`, :3169-3176).
@@ -324,31 +488,69 @@ export function createSessionsPlugin(options: ChatPluginOptions = {}): Dashboard
                     // post-adopt surface check would fail on every real switch.
                     if (
                         alive &&
+                        runtime.selectionCurrent(selection) &&
                         epoch.namespaceCurrent(guard) &&
                         cells.activeSessionId.get() === record.conversationId &&
                         prompt !== null &&
                         prompt.trim().length > 0 &&
-                        record.messages[0]?.role !== 'system'
+                        record.messages[0]?.role !== 'system' &&
+                        // R3: a draft already staged for THIS conversation is an
+                        // unsaved edit the operator made before switching away.
+                        // Re-seeding it from the persisted instruction would throw
+                        // that edit away on the return trip; only an empty keyed
+                        // draft adopts the server's current value.
+                        runtime.snapshot(runtime.activeKey()).systemDraft.length === 0
                     ) {
-                        cells.systemDraft.set(prompt);
-                    }                    const selected: SessionSelectedEvent = { sessionId: record.conversationId };
+                        // Conversation-keyed prompt draft: the core projects it to
+                        // `chat.systemDraft` while this record is open.
+                        runtime.setSystemDraft(runtime.activeKey(), prompt);
+                    }
+                    // B1: opening a conversation is NAVIGATION, not a successful
+                    // retry. The transcript-updated event below is the notices
+                    // rule's "a rewrite retires the banner", so a keyed failure
+                    // that PREDATES this select (a background send that left a
+                    // recoverable draft on this very conversation) would be erased
+                    // exactly when the operator travels back to the input it
+                    // explains. Capture the target's own sentence now and restore
+                    // it after the success events; a select-generated failure comes
+                    // from the catch below and is untouched.
+                    const keyedFailure =
+                        runtime.peek(
+                            runtime.keyFor(mode, runtime.sessionSurface(record.conversationId))
+                        )?.error ?? '';
+                    const selected: SessionSelectedEvent = { sessionId: record.conversationId };
                     api.emit(CHAT_SESSION_SELECTED_EVENT, selected);
                     const updated: TranscriptUpdatedEvent = {
                         sessionId: record.conversationId,
                         turnCount: record.messages.length
                     };
                     api.emit(CHAT_TRANSCRIPT_UPDATED_EVENT, updated);
+                    if (
+                        keyedFailure !== '' &&
+                        alive &&
+                        runtime.selectionCurrent(selection) &&
+                        epoch.namespaceCurrent(guard) &&
+                        cells.activeSessionId.get() === record.conversationId
+                    ) {
+                        runtime.setError(runtime.activeKey(), keyedFailure);
+                        cells.error.set(keyedFailure);
+                    }
                 } catch (reason) {
                     // A banner belonging to the previous namespace: the switch
                     // already cleared the new one, so a stale failure must not
-                    // re-surface it (:3336-3342).
-                    if (alive && epoch.namespaceCurrent(guard)) {
+                    // re-surface it (:3336-3342). A failure that loses the
+                    // latest-intent race is dropped entirely.
+                    if (alive && epoch.namespaceCurrent(guard) && runtime.selectionCurrent(selection)) {
                         const message = readableFailure(reason);
-                        cells.error.set(message);
-                        api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
+                        const target = runtime.activeKey();
+                        runtime.setError(target, message);
+                        api.emit(CHAT_ERROR_EVENT, {
+                            message,
+                            key: target
+                        } satisfies NoticeEvent);
                     }
                 } finally {
-                    releasePhase('loading', guard);
+                    releasePhase(key, 'loading');
                 }
             };
 
@@ -386,25 +588,55 @@ export function createSessionsPlugin(options: ChatPluginOptions = {}): Dashboard
              */
             const clearSession = (): void => {
                 if (!alive) return;
-                // Refuse while a save or a reply owns the open conversation. 'sending'
-                // is the ChatPhase the send/regenerate flows hold; 'streaming' is a
-                // status label only, never a phase (contract.ts ChatPhase), so it
-                // needs no second check here.
-                if (activity.isBusy('saving') || activity.isBusy('sending')) return;
+                // Refuse while a run or a save owns the OPEN conversation. Both are
+                // keyed to that conversation, so clearing an idle B while A streams or
+                // saves is allowed (the R3 requirement); only the conversation being
+                // abandoned is guarded.
+                const key = runtime.activeKey();
+                if (
+                    runtime.run(key) !== null ||
+                    runtime.isBusy(key, 'sending') ||
+                    runtime.isBusy(key, 'saving')
+                ) {
+                    return;
+                }
                 if (cells.activeSessionId.get() === null) return;
+                // Latest intent: a prompt auto-create or a slower select that began
+                // earlier must not re-take the surface after this clear.
+                runtime.beginSelection();
                 adoptRecord(cells, null, [], null);
             };
 
             const deleteSession = async (sessionId: string): Promise<void> => {
                 if (!alive) return;
-                // One delete at a time: the guard is the shared 'saving' label, the
-                // oracle's `deleting()` flag (:3513).
-                if (activity.isBusy('saving')) return;
+                const activeNamespace = runtime.namespace();
+                const targetKey = runtime.keyFor(
+                    activeNamespace,
+                    runtime.sessionSurface(sessionId)
+                );
+                // CONSERVATIVE: a conversation that is running or being saved is not
+                // deletable. Deleting an idle B while A runs remains allowed — the
+                // guard is per key, not the old shared `saving` label. B6: the run
+                // lookup is scoped to THIS namespace, so a same-string run in the
+                // other transport can neither block nor be deleted by this call.
+                if (
+                    runtime.runForSession(sessionId, activeNamespace) !== null ||
+                    runtime.isBusy(targetKey, 'saving')
+                ) {
+                    return;
+                }
                 const guard = epoch.capture();
                 const mode: ChatMode = cells.mode.get() === 'offline' ? 'offline' : 'online';
                 const store = storeFor(mode);
                 const wasActive = cells.activeSessionId.get() === sessionId;
-                activity.begin('saving');
+                // Deleting the OPEN chat invalidates navigation commands that began
+                // before it: their read may still resolve and try to re-open the id
+                // that is now gone (latest-intent rule). A delete of an idle row
+                // leaves navigation alone — the B5 fix below observes the LIVE id,
+                // so a select of the deleted row that lands during the request is
+                // cleared by the current-id check rather than by an epoch.
+                if (wasActive) runtime.beginSelection();
+                runtime.beginPhase(targetKey, 'saving');
                 try {
                     // The facade untracks the id only AFTER the store confirms the
                     // removal, so a failed DELETE keeps the conversation tracked and
@@ -422,23 +654,51 @@ export function createSessionsPlugin(options: ChatPluginOptions = {}): Dashboard
                     // the documented orphaning case.
                     forgetPreloadBindings(mode, sessionId);
                     if (!alive) return;
-                    if (!epoch.namespaceCurrent(guard)) return;
+                    if (!epoch.namespaceCurrent(guard)) {
+                        // The removal landed in the CAPTURED namespace while this
+                        // window moved to another one. Its key is not active here,
+                        // so dropping it cannot resurrect anything on screen.
+                        runtime.forgetKey(targetKey);
+                        return;
+                    }
                     cells.sessions.set((previous) => removeSummary(previous, sessionId));
-                    if (wasActive) {
+                    // B4: the removal is newer than any listing already in flight.
+                    noteRowMutation(mode, 'delete', sessionId);
+                    // B5: the surface reset follows the CURRENT active id, not the id
+                    // that was active when the DELETE started. Deleting an idle B and
+                    // then selecting B while the request is in flight leaves the
+                    // deleted record open unless this observes the newer choice; a
+                    // different conversation selected meanwhile keeps the surface
+                    // (the id check is what protects it, and the selection token is
+                    // no longer consulted — selecting B itself advances the epoch).
+                    if (cells.activeSessionId.get() === sessionId) {
                         // Deleting the OPEN chat returns to a fresh new-chat
                         // surface; the model selection survives either way
                         // (:3525-3535 and startNewChat, :3476-3496).
                         adoptRecord(cells, null, [], null);
                     }
-                    cells.error.set('');
+                    // R3: the record is GONE, so its keyed buffers (draft,
+                    // attachments and their object URLs, overlays, phases) must not
+                    // linger and be restored by a later visit to a resurrected id
+                    // (../runtime.ts:630 `forgetKey` drops aliases that target it,
+                    // so a stale captured surface key cannot recreate the old
+                    // entry either). Runs and in-flight saves were refused above,
+                    // so no live flow still owns this key. ORDER MATTERS: the call
+                    // is after the adoptRecord reset above, because a forget of the
+                    // key the core is currently projecting would be immediately
+                    // recreated empty by `applyRuntime`'s `snapshot()`.
+                    runtime.forgetKey(targetKey);
                 } catch (reason) {
                     if (alive && epoch.namespaceCurrent(guard)) {
                         const message = readableFailure(reason);
-                        cells.error.set(message);
-                        api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
+                        runtime.setError(targetKey, message);
+                        api.emit(CHAT_ERROR_EVENT, {
+                            message,
+                            key: targetKey
+                        } satisfies NoticeEvent);
                     }
                 } finally {
-                    releasePhase('saving', guard);
+                    releasePhase(targetKey, 'saving');
                 }
             };
 
@@ -462,9 +722,16 @@ export function createSessionsPlugin(options: ChatPluginOptions = {}): Dashboard
                     .find((candidate) => candidate.conversationId === sessionId)?.title;
                 if (persistedTitle === title) return;
                 const guard = epoch.capture();
+                const targetKey = runtime.keyFor(
+                    runtime.namespace(),
+                    runtime.sessionSurface(sessionId)
+                );
+                // A rename owns the TARGET record only: renaming idle B while A saves
+                // or streams is allowed.
+                if (runtime.isBusy(targetKey, 'saving')) return;
                 const mode: ChatMode = cells.mode.get() === 'offline' ? 'offline' : 'online';
                 const store = storeFor(mode);
-                activity.begin('saving');
+                runtime.beginPhase(targetKey, 'saving');
                 try {
                     // The rename rides the whole-history PUT: the history
                     // round-trips unchanged while the explicit title wins over the
@@ -480,18 +747,30 @@ export function createSessionsPlugin(options: ChatPluginOptions = {}): Dashboard
                     if (!alive) return;
                     if (!epoch.namespaceCurrent(guard)) return;
                     cells.sessions.set((previous) => mergeSummary(previous, summaryFromRecord(record)));
-                    if (isActive && epoch.surfaceCurrent(guard)) {
+                    // B4: the new title is newer than any listing already in flight.
+                    noteRowMutation(mode, 'rename', sessionId);
+                    // Apply the canonical record only while the same conversation is
+                    // still open; a selection made during the PUT wins.
+                    if (
+                        isActive &&
+                        cells.activeSessionId.get() === sessionId &&
+                        runtime.isActive(targetKey) &&
+                        epoch.namespaceCurrent(guard)
+                    ) {
                         adoptRecord(cells, record.conversationId, record.messages, record.usage);
                     }
-                    cells.error.set('');
+                    runtime.setError(targetKey, '');
                 } catch (reason) {
                     if (alive && epoch.namespaceCurrent(guard)) {
                         const message = readableFailure(reason);
-                        cells.error.set(message);
-                        api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
+                        runtime.setError(targetKey, message);
+                        api.emit(CHAT_ERROR_EVENT, {
+                            message,
+                            key: targetKey
+                        } satisfies NoticeEvent);
                     }
                 } finally {
-                    releasePhase('saving', guard);
+                    releasePhase(targetKey, 'saving');
                 }
             };
 
