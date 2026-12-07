@@ -587,7 +587,12 @@ describe('chat source — the send pipeline', () => {
             ['GET', '/v1/harness/sessions/conv-1'],
             ['GET', '/v1/harness/sessions/conv-1/threads?limit=100'],
             ['GET', '/v1/harness/sessions/conv-1/threads/thread-1/transcript/messages?limit=100'],
-            ['GET', '/v1/harness/sessions/conv-1/usage']
+            ['GET', '/v1/harness/sessions/conv-1/usage'],
+            // T2: the settle SELECTS the new conversation, and the preload plugin
+            // hydrates its stored source id for the badge (plugins/preload.ts). It
+            // is a GET of the session-plugin row, never a transcript read: the
+            // online send must not know the source's messages.
+            ['GET', '/v1/harness/sessions/conv-1/plugins/chat-preload']
         ]);
         expect(double!.callsFor('/v1/harness/tools')).toHaveLength(1);
         expect(readTrackedIds()).toEqual(['conv-1']);

@@ -24,6 +24,9 @@
  *   .msg__placeholder        the muted "Empty message — click to edit" hint inside
  *                            an empty, editable bubble (issue 0002)
  *   .msg__jump .msg__actions .msg__ghost   the strip's icon-button groups
+ *   .msg__preload            T3 System-block preload-source toggle (shared by the
+ *                            draft and persisted system headers; data-armed /
+ *                            data-preloaded drive its accent states)
  *   .msg__loading .msg__dot  the three-dot "no token yet" affordance
  *   .stream__empty           the empty-conversation card
  *   .is-floating             the measured sticky mode of .msg__controls
@@ -472,6 +475,32 @@
     color: var(--muted);
     cursor: not-allowed;
     opacity: 0.45;
+}
+
+/* T3 preload source toggle (components/PreloadControl.tsx). It rides the header's
+   right edge for both System-block shapes. A BINDING is marked by the accent glyph
+   AND the sidebar's text badge, never by colour alone; ARMED adds the bordered
+   accent chip so the toggle and the picker strip read as one mode. */
+.station .msg__ghost.msg__preload[data-preloaded='true'] {
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    color: var(--accent);
+}
+
+.station .msg__ghost.msg__preload[data-armed='true'] {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+/* The disabled explanation is the control's name/title; visually it is still the
+   muted ghost treatment. An armed control is never busy-disabled (Cancel must stay
+   reachable), so this rule only clears the accent for the null/unsupported/busy
+   arm states. */
+.station .msg__ghost.msg__preload:disabled {
+    border-color: transparent;
+    background: transparent;
+    color: var(--muted);
 }
 
 /* ——— Streaming affordances ————————————————————————————————————————— */

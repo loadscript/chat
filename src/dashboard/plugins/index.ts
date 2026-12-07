@@ -16,6 +16,7 @@ export { createThemePlugin } from './theme';
 // individual factories are exported for a variant dashboard that wants only part of it.
 export { chatPlugins, createChatPlugins } from './chat';
 export { createCorePlugin } from './core';
+export { createPreloadPlugin, preloadPlugin, createPreloadFeed, isUnsupportedPreloadFailure } from './preload';
 export { createSourcePlugin } from './source';
 export { createSessionsPlugin } from './sessions';
 export { createTranscriptPlugin } from './transcript';

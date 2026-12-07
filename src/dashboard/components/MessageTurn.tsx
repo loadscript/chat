@@ -89,6 +89,7 @@ import { useDashboardValue } from '../state-hooks';
 import { useWorkbench } from '../workbench';
 import { InlineEdit, caretOffsetFromPoint } from './InlineEdit';
 import { ChatAttachmentChips } from './ChatAttachmentChips';
+import { PreloadControl } from './PreloadControl';
 import { ChevronDownIcon, ChevronUpIcon, CheckIcon, CloseIcon, CopyIcon, ForkIcon, RefreshIcon, SwitchIcon } from '../../icons';
 import {
     decorateCodeBlocks,
@@ -501,6 +502,14 @@ export function MessageTurn({
                         </button>
                     ) : null}
                 </div>
+                {/* T3: the persisted System block gets the SAME preload toggle on
+                    the right of its header. Only the LEADING system turn is the
+                    conversation's System block (the draft row above is its other
+                    shape); later system rows are ordinary history and do not own
+                    this action. The header is always rendered, so an empty folded
+                    row keeps the control, and `toggleFromHeader` ignores button
+                    clicks so it can never fold as a side effect. */}
+                {role === 'system' && index === 0 ? <PreloadControl /> : null}
                 {/* Delete cross: hidden while the turn is COLLAPSED, exactly like the
                     copy/fork strip — "collapsed turns hide the bubble AND its
                     copy/delete controls" (oracle 1997-1999, 2020-2023) — and it never

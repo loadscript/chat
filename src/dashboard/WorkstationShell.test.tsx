@@ -110,8 +110,10 @@ describe('contract ids (the keystone downstream tasks write against)', () => {
         'chat.model.set', 'chat.agent.set', 'chat.agent.create', 'chat.agent.save', 'chat.agent.delete',
         'chat.tool.create', 'chat.tool.save', 'chat.tool.delete', 'chat.voice.start', 'chat.voice.stop',
         'chat.mode.set', 'chat.providerBase.set', 'chat.autoscroll.toggle', 'chat.composer.focus',
+        'chat.preload.arm', 'chat.preload.cancel', 'chat.preload.set', 'chat.preload.clear',
         // services
         'chat.conversations', 'chat.provider', 'chat.speech', 'chat.agentStore', 'chat.toolStore',
+        'chat.preloads',
         // events
         'chat.session.created', 'chat.session.selected', 'chat.error', 'chat.notice',
         'chat.stream.started', 'chat.stream.delta', 'chat.stream.completed', 'chat.stream.cancelled',
@@ -145,6 +147,7 @@ describe('createChatDashboard (composition)', () => {
             'layout',
             'theme',
             'chat.core',
+            'chat.preload',
             'chat.source',
             'chat.sessions',
             'chat.transcript',

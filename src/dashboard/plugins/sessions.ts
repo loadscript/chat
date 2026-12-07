@@ -72,6 +72,7 @@ import {
     summaryFromRecord
 } from './core';
 import { namespaceStore, readableFailure } from './source';
+import { forgetPreloadBindings } from '../preload';
 import { describeChatOptions, type ChatConfig, type ChatPluginOptions } from './options';
 
 /**
@@ -409,6 +410,17 @@ export function createSessionsPlugin(options: ChatPluginOptions = {}): Dashboard
                     // removal, so a failed DELETE keeps the conversation tracked and
                     // restorable (services/conversations.ts:185-192).
                     await store.remove(sessionId);
+                    // T2: a deleted conversation can neither keep a preload (target)
+                    // nor serve as one (source), so BOTH directions of THIS mode's
+                    // local binding document go with it. Cleanup runs before the
+                    // epoch check because the record is really gone in its captured
+                    // namespace even when this window has already moved on; the write
+                    // is best-effort by contract (../preload.ts
+                    // `forgetPreloadBindings`), so a full localStorage cannot fail a
+                    // delete that already landed. Online references held by ANOTHER
+                    // client are the server's to report — MISSING locally is exactly
+                    // the documented orphaning case.
+                    forgetPreloadBindings(mode, sessionId);
                     if (!alive) return;
                     if (!epoch.namespaceCurrent(guard)) return;
                     cells.sessions.set((previous) => removeSummary(previous, sessionId));

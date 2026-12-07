@@ -102,6 +102,14 @@ import {
     readyAttachmentPayload,
     releaseDraftAttachmentPreviews
 } from '../attachments';
+import {
+    PRELOAD_SELF_MESSAGE,
+    PRELOAD_SOURCE_MISSING_MESSAGE,
+    emptyPreloadBlock,
+    preloadBlockOf,
+    preloadSourceFor,
+    withChatPreload
+} from '../preload';
 import { describeChatOptions, type ChatConfig, type ChatPluginOptions } from './options';
 
 // A readable, actionable explanation for an unconfigured OFFLINE provider base,
@@ -580,6 +588,67 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                 }
             };
 
+            /**
+             * The target's bound source id, captured BEFORE the first await of a
+             * turn ('' = no binding). OFFLINE only; the online server owns its own
+             * copy and the browser must not read it.
+             */
+            const boundPreloadSource = (mode: ChatMode, targetId: string | null): string =>
+                mode === 'offline' && targetId !== null ? preloadSourceFor('offline', targetId) : '';
+
+            /**
+             * Resolve one ALREADY-CAPTURED source id with the PINNED store and build
+             * the block the next request prepends (T2).
+             *
+             * The caller only awaits this when a binding EXISTS, so a turn without a
+             * preload keeps the old synchronous path (the pending bubble appears in
+             * the same tick the command was dispatched) and an ONLINE turn never
+             * reads a source at all — the server resolves the stored `source_id`
+             * live, and sending the rows from here would double-inject.
+             *
+             * The source record is read through `store`, the namespace this flow is
+             * already pinned to (an offline->online switch mid-read cannot move the
+             * read's authority). A problem is RETURNED instead of thrown so the
+             * caller can abort before the destructive composer/live-row writes: the
+             * draft, the attachments and both transcripts stay exactly as they were
+             * and the provider is not called.
+             *
+             * ONE LEVEL: only `messages` of the resolved source are used. The
+             * source's own binding is never consulted, so A->B and B->A cannot
+             * recurse.
+             */
+            const resolvePreloadBlock = async (
+                targetId: string,
+                sourceId: string,
+                store: ConversationStore
+            ): Promise<{ block: readonly ChatMessage[]; problem: string }> => {
+                // SELF IS CHECKED AGAIN AT EXPANSION: `chat.preload.set` refuses it,
+                // but a hand-edited or corrupt binding document must never make a
+                // conversation prepend its own history.
+                if (sourceId === targetId) {
+                    return { block: emptyPreloadBlock(), problem: PRELOAD_SELF_MESSAGE };
+                }
+
+                try {
+                    const source = await store.read(sourceId);
+
+                    return { block: preloadBlockOf(source.messages), problem: '' };
+                } catch {
+                    // A deleted/unreadable source is NOT a silent no-op: the turn is
+                    // aborted with a specific sentence (see the callers), because
+                    // sending without the promised context would answer a different
+                    // question than the operator set up.
+                    return { block: emptyPreloadBlock(), problem: PRELOAD_SOURCE_MISSING_MESSAGE };
+                }
+            };
+
+            /** One refusal on the banner (cell + event) — the preload abort's voice. */
+            const reportFailure = (message: string): void => {
+                if (!alive) return;
+                cells.error.set(message);
+                api.emit(CHAT_ERROR_EVENT, { message } satisfies NoticeEvent);
+            };
+
             const send = async (): Promise<void> => {
                 if (!alive) return;
                 // S1: put the microphone down BEFORE the draft is read (the oracle does
@@ -683,7 +752,62 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                     cancelled: false
                 };
 
+                // Build the VISIBLE half synchronously, exactly as before: this is the
+                // last read of the composer/transcript cells before any await, so a
+                // navigation during the preload read below can never make this turn's
+                // history belong to another chat.
                 const { history, systemPrefix, baseMessages } = buildHistory(text, attachmentRecords);
+
+                // ——— T2: the hidden preload source (OFFLINE only) —————————————
+                // The binding is captured HERE, before the first await, and the
+                // source is read through the pinned store only when a binding exists.
+                // A missing/self reference aborts with a specific banner BEFORE the
+                // composer is cleared or a pending bubble exists: the draft and the
+                // attachments survive and the provider is never called. A turn with
+                // no binding keeps the original same-tick pending bubble.
+                const boundSourceId = boundPreloadSource(mode, startSessionId);
+                let preloadBlock: readonly ChatMessage[] = emptyPreloadBlock();
+                if (boundSourceId.length > 0 && startSessionId !== null) {
+                    const preloaded = await resolvePreloadBlock(
+                        startSessionId,
+                        boundSourceId,
+                        store
+                    );
+                    if (preloaded.problem !== '') {
+                        // Drop the request slot this attempt just took (nothing was
+                        // begun or published, so there is no buffer to release).
+                        if (inflight !== null && inflight.requestId === requestId) inflight = null;
+                        // F6 FAILURE TWIN: the read may fail after a SAME-MODE
+                        // navigation, where the namespace is unchanged. The banner
+                        // belongs to the surface that started the turn, so use the
+                        // surface guard (not the namespace guard) exactly like the
+                        // success path; the original target still sees the failure.
+                        if (alive && epoch.surfaceCurrent(guard)) reportFailure(preloaded.problem);
+                        return;
+                    }
+                    preloadBlock = preloaded.block;
+                    // F6 POST-AWAIT SURFACE GUARD: the source read is the only new
+                    // await before the composer/pending writes and the provider
+                    // call. If the operator navigated away or flipped the mode while
+                    // it ran, this turn is stale: abort WITHOUT touching the new
+                    // surface (no pending bubble, no composer clear, no provider
+                    // request) and release the request slot this attempt took.
+                    if (!alive || !epoch.surfaceCurrent(guard)) {
+                        if (inflight !== null && inflight.requestId === requestId) inflight = null;
+                        return;
+                    }
+                }
+                // The source block sits AFTER the target's own leading prompt
+                // material (the agent block or draft prompt is ONE authored unit —
+                // see `withChatPreload`) and BEFORE the target's visible history +
+                // this turn. It is deliberately NOT folded into
+                // `systemPrefix`/`baseMessages`: the persistence branches below
+                // must write only the target's own rows.
+                const outbound: ChatMessage[] = withChatPreload(
+                    history,
+                    preloadBlock,
+                    systemPrefix.length
+                );
 
                 activity.begin('sending');
                 cells.error.set('');
@@ -790,7 +914,7 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                     // ACCUMULATED text plus the final usage frame.
                     const result = await client.stream({
                         model: chosenModel,
-                        messages: history,
+                        messages: outbound,
                         // Online, the run belongs to a CONVERSATION rather than to
                         // this request: the transport needs the id it submits into
                         // (created just above on a first send). OFFLINE ignores it.
@@ -1104,6 +1228,42 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                     cancelled: false
                 };
 
+                // ——— T2: the hidden preload source (OFFLINE only) —————————————
+                // The regenerated row's context is the transcript BEFORE it; the
+                // source block is prepended to that same context (after the target's
+                // own leading system turns). The binding is captured before any await
+                // and the source is read through the pinned store only when one
+                // exists — a missing source aborts before the live row exists, so
+                // nothing is persisted, the target and every later row stay
+                // untouched, and the provider is not called.
+                const boundSourceId = boundPreloadSource(mode, startSessionId);
+                let preloadBlock: readonly ChatMessage[] = emptyPreloadBlock();
+                if (boundSourceId.length > 0) {
+                    const preloaded = await resolvePreloadBlock(
+                        startSessionId,
+                        boundSourceId,
+                        store
+                    );
+                    if (preloaded.problem !== '') {
+                        if (inflight !== null && inflight.requestId === requestId) inflight = null;
+                        // F6 FAILURE TWIN: the read may fail after a SAME-MODE
+                        // navigation, where the namespace is unchanged. The banner
+                        // belongs to the surface that started the turn, so use the
+                        // surface guard (not the namespace guard) exactly like the
+                        // success path; the original target still sees the failure.
+                        if (alive && epoch.surfaceCurrent(guard)) reportFailure(preloaded.problem);
+                        return;
+                    }
+                    preloadBlock = preloaded.block;
+                    // F6 POST-AWAIT SURFACE GUARD: same rule as the send. A source
+                    // read that outlived the surface must not mount a live row or
+                    // call the provider for the conversation the operator left.
+                    if (!alive || !epoch.surfaceCurrent(guard)) {
+                        if (inflight !== null && inflight.requestId === requestId) inflight = null;
+                        return;
+                    }
+                }
+
                 activity.begin('sending');
                 cells.error.set('');
                 // The target owns the live row: TranscriptStream swaps the persisted
@@ -1174,11 +1334,13 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                 try {
                     if (mode === 'offline') {
                         // EXACTLY the preceding transcript: no target row, no later
-                        // row, no rebuilt agent/system prefix. This mirrors the
-                        // online route's "entries before this one" rule locally.
+                        // row, no rebuilt agent/system prefix — plus the target's
+                        // hidden preload block, which the server-side route would
+                        // have resolved from the same stored binding. This mirrors
+                        // the online route's "entries before this one" rule locally.
                         const result = await client.stream({
                             model: chosenModel,
-                            messages: [...transcript.slice(0, index)],
+                            messages: withChatPreload(transcript.slice(0, index), preloadBlock),
                             ...(controller ? { signal: controller.signal } : {}),
                             onDelta
                         });

@@ -24,6 +24,11 @@
  *   .rail__actions .rail__ghost .rail__ghost--danger  the OVERLAID controls
  *   .rail__edit              the row's inline rename editor
  *   .rail__empty             empty-registry copy
+ *   .rail__pick .rail__pick-title .rail__pick-hint .rail__pick-actions
+ *                            T3 selection-mode strip: "Choose a conversation to
+ *                            preload" + Cancel / Remove controls, above the board
+ *   .rail__badge             T3 non-interactive "Preloaded" text + icon badge inside
+ *                            a source row's label
  *   .rail__scrim             mobile drawer dismiss target (a <button>), a SIBLING
  *                            of the rail so it covers the whole viewport
  *   .rail__settings .rail__row .rail__hint  the Settings tab's readouts
@@ -166,6 +171,58 @@
     font-size: 12px;
 }
 
+/* ——— T3 preload source picker ——————————————————————————————————————————
+ * The selection-mode strip ChatSidebar draws while `chat.preloads.armedTargetId`
+ * names a conversation. It is a SIBLING ABOVE `.rail__body` so the scrolling list
+ * cannot take the mode (and its Cancel/Remove controls) off-screen. The accent
+ * rail + heading pair mirrors the selected-row treatment, while the visible words
+ * carry the meaning without relying on colour.
+ */
+.station .rail__pick {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border: 1px solid var(--accent);
+    border-left: var(--rail) solid var(--accent);
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+
+.station .rail__pick-title {
+    color: var(--accent);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+}
+
+.station .rail__pick-hint {
+    color: var(--muted);
+    font-size: 11px;
+    overflow-wrap: anywhere;
+}
+
+.station .rail__pick-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+}
+
+/* Compact the shared .btn primitive inside the strip: the picker is a mode bar,
+   not a form footer, so its two actions keep the heading's one-line rhythm. */
+.station .rail__pick .btn {
+    min-height: 0;
+    padding: 4px 8px;
+    font-size: 11px;
+}
+
+.station .rail__pick .rail__pick-clear:hover:not(:disabled) {
+    border-color: var(--danger);
+    color: var(--danger);
+}
+
 /* ????????? Rows ??????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????? */
 
 .station .rail__list {
@@ -235,6 +292,28 @@
 .station .rail__meta {
     color: var(--muted);
     font-size: 11px;
+}
+
+/* T3 preload source badge: a NON-INTERACTIVE text + icon token inside the row
+   label. It is a <span> (no button, no nested interactive content), so the row's
+   select/actions sibling structure is unchanged. The text is the accessible
+   meaning; the book glyph is decorative (the icon package marks every SVG
+   aria-hidden) and colour is never the only signal. */
+.station .rail__badge {
+    display: inline-flex;
+    align-self: flex-start;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 7px 1px 5px;
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    line-height: 1.5;
+    text-transform: uppercase;
 }
 
 /* ????????? Overlaid row controls (siblings of the select control) ??????????????????????????????????????? */

@@ -41,6 +41,11 @@ import { createChatDashboard, type ChatDashboardOptions } from '../composition';
 import type { Dashboard } from '@rightless/dashboards';
 import type { StreamSocket } from '../../api/harness-stream';
 import type { ChatAttachment } from '../../api/conversation';
+import {
+    HARNESS_PRELOAD_PLUGIN_ID,
+    HARNESS_PRELOAD_SOURCE_SETTING
+} from '../../api/harness';
+import { PRELOAD_SOURCES_STORAGE_KEY } from '../preload';
 
 // ——— origins every test points the composition at ———————————————————————————————
 
@@ -91,6 +96,11 @@ export type SeedRecord = {
     createdAt: string;
     updatedAt: string;
     usage?: Record<string, number>;
+    /**
+     * The conversation's stored `chat-preload` / `source_id` (T2). The plugin row
+     * the double answers reports exactly this value; absent = no source.
+     */
+    preloadSource?: string;
 };
 
 /** One complete record, exactly as a plugin test has always described one. */
@@ -112,7 +122,10 @@ export const recordFixture = (
         messages,
         createdAt: overrides.createdAt ?? '2026-11-07T00:00:00.000Z',
         updatedAt: overrides.updatedAt ?? '2026-11-07T00:00:01.000Z',
-        ...(overrides.usage ? { usage: overrides.usage } : {})
+        ...(overrides.usage ? { usage: overrides.usage } : {}),
+        ...(overrides.preloadSource === undefined || overrides.preloadSource.length === 0
+            ? {}
+            : { preloadSource: overrides.preloadSource })
     };
 };
 
@@ -300,6 +313,12 @@ export type HarnessTransportOptions = {
     sessionsMessage?: string;
     /** Answer the identified READ of one id with this status/message. */
     readErrors?: Record<string, { status: number; message: string }>;
+    /**
+     * Hold an identified session READ open until the returned value settles. T2's
+     * source-existence probe (and the hydration validation) needs a read that is
+     * genuinely in flight across Cancel / a selection / a mode change.
+     */
+    readGate?: (read: { sessionId: string }) => unknown;
     /** Refuse `DELETE /sessions/{id}` for one id with this status/message. */
     deleteErrors?: Record<string, { status: number; message: string }>;
     /**
@@ -323,6 +342,27 @@ export type HarnessTransportOptions = {
      * pretending uuids are predictable.
      */
     createdIds?: readonly string[];
+    /**
+     * Answer the `chat-preload` session-plugin route at all. `false` models an OLDER
+     * server that does not ship the plugin: both the GET and the PATCH answer the
+     * contract's `Unknown plugin "chat-preload" ...` 404, which is the ONLY
+     * evidence the browser gets (the client flattens status codes).
+     */
+    preloadPlugin?: boolean;
+    /** Per-session stored `source_id` the plugin row reports (default: none). */
+    preloadSources?: Record<string, string>;
+    /** Refuse both preload routes for one session id (a real server error). */
+    preloadErrors?: Record<string, { status: number; message: string }>;
+    /**
+     * Hold the preload GET open until the returned value settles. The hydration-race
+     * tests need a read that is genuinely in flight across a selection change.
+     */
+    preloadReadGate?: (read: { sessionId: string }) => unknown;
+    /**
+     * Hold the preload PATCH open until the returned value settles (the write is
+     * already committed, exactly like the real server's durable-before-answer rule).
+     */
+    preloadWriteGate?: (write: { sessionId: string; sourceId: string | null }) => unknown;
 };
 
 export type HarnessTransport = {
@@ -355,6 +395,15 @@ export type HarnessTransport = {
     dropSession: (sessionId: string) => void;
     /** Force a turn's deltas + terminal row without a submit (a scripted case). */
     pushText: (sessionId: string, text: string) => void;
+    /** The stored `chat-preload` source for one session (null = none). */
+    preloadValueOf: (sessionId: string) => string | null;
+    /** Seed/clear one session's stored preload source without a round trip. */
+    setPreloadSource: (sessionId: string, sourceId: string | null) => void;
+    /**
+     * Set (or clear) the plugin-route refusal at RUNTIME. The retry tests need a
+     * failure that stops failing without reinstalling the whole double.
+     */
+    setPreloadError: (sessionId: string, error: { status: number; message: string } | null) => void;
 };
 
 type WireSession = {
@@ -389,6 +438,8 @@ type WireSession = {
     agent_models: Record<string, string>;
     instruction: string | null;
     tools: Array<{ name: string; description: string; tags: string[] }>;
+    /** The stored `chat-preload` / `source_id` (T2); absent = no source. */
+    preload_source?: string;
 };
 
 type PendingTurn = {
@@ -439,6 +490,37 @@ const threadRow = (session: WireSession) => ({
     has_transcript: session.messages.length > 0
 });
 
+/**
+ * The `chat-preload` session-plugin row (T2).
+ *
+ * The real plugin ships server-side; this double only has to answer the shape the
+ * browser reads (`values.source_id`) and the shape I read in the mirrors (`name`).
+ * `settings` carries the declared descriptor so a client that inspects it sees the
+ * same key the server validates, and `default: ''` is the reset target a
+ * `{ source_id: null }` patch restores.
+ */
+const preloadRow = (session: WireSession) => ({
+    name: HARNESS_PRELOAD_PLUGIN_ID,
+    title: 'Chat preload',
+    description:
+        "Injects another conversation's system prompt and complete visible history into this conversation's next model request as hidden context.",
+    // The server plugin is a HOST plugin (not a discovered built-in): see
+    // packages/underload/chat/src/server/chat-preload.ts CHAT_PRELOAD_METADATA.
+    builtin: false,
+    enabled: true,
+    settings: [
+        {
+            key: HARNESS_PRELOAD_SOURCE_SETTING,
+            label: 'Preload source conversation',
+            type: 'string',
+            // The declared default is the empty string: that is what the client's
+            // `{ source_id: null }` reset restores.
+            default: ''
+        }
+    ],
+    values: { [HARNESS_PRELOAD_SOURCE_SETTING]: session.preload_source ?? '' }
+});
+
 const pageOf = <T>(items: T[], extra: Record<string, unknown> = {}) => ({
     items,
     next_cursor: null,
@@ -483,8 +565,24 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
             messages: record.messages.map((message) => ({ ...message })),
             agent_models: { instruct: record.model },
             instruction: null,
-            tools: []
+            tools: [],
+            ...(record.preloadSource === undefined || record.preloadSource.length === 0
+                ? {}
+                : { preload_source: record.preloadSource })
         });
+    }
+
+    const declaredPreloads = options.preloadSources ?? {};
+    // A COPY the runtime setter can mutate (the caller's options object stays
+    // untouched, so a second test reusing it sees its own declared errors).
+    const preloadErrors: Record<string, { status: number; message: string }> = {
+        ...(options.preloadErrors ?? {})
+    };
+
+    for (const [sessionId, sourceId] of Object.entries(declaredPreloads)) {
+        const session = sessions.get(sessionId);
+
+        if (session !== undefined && sourceId.length > 0) session.preload_source = sourceId;
     }
 
     const turns: PendingTurn[] = [];
@@ -827,7 +925,7 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                         return jsonResponse(200, { session: { ...sessionRow(session), definition_revision: 0, agent_models: session.agent_models, endpoint: { base_url: 'http://provider.test/v1', model: session.model, has_api_key: true }, runtime_execution: 'inline', pending_action_count: 0, created_tool_count: 0, created_tool_limit: 24 } });
                     }
 
-                    return jsonResponse(200, {
+                    const answer = jsonResponse(200, {
                         session: {
                             ...sessionRow(session),
                             definition_revision: 0,
@@ -839,6 +937,14 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                             created_tool_limit: 24
                         }
                     });
+
+                    // A test may hold the identified read (T2's source-existence
+                    // probe) to observe Cancel/navigation while it is in flight.
+                    if (options.readGate === undefined) return answer;
+
+                    return Promise.resolve(options.readGate({ sessionId: session.id })).then(
+                        () => answer
+                    );
                 }
 
                 if (suffix === 'threads' && method === 'GET') {
@@ -1232,6 +1338,62 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                     return jsonResponse(200, { deleted: true, session_id: session.id, name });
                 }
 
+                // ——— the hidden preload source (T2) ————————————————————————————
+                // The ONE session-plugin route the dashboard reads/writes. An older
+                // server (`preloadPlugin: false`) answers the same 404 sentence the
+                // real `missing('plugin', ...)` helper emits; the client classifies
+                // that sentence as the explicit unsupported state.
+                if (suffix === `plugins/${HARNESS_PRELOAD_PLUGIN_ID}`) {
+                    if (options.preloadPlugin === false) {
+                        return errorResponse(
+                            404,
+                            `Unknown plugin "${HARNESS_PRELOAD_PLUGIN_ID}" in session "${session.id}".`
+                        );
+                    }
+
+                    const refused = preloadErrors[decoded];
+
+                    if (refused !== undefined) return errorResponse(refused.status, refused.message);
+
+                    if (method === 'GET') {
+                        const answer = jsonResponse(200, { plugin: preloadRow(session) });
+
+                        if (options.preloadReadGate === undefined) return answer;
+
+                        return Promise.resolve(
+                            options.preloadReadGate({ sessionId: session.id })
+                        ).then(() => answer);
+                    }
+
+                    if (method === 'PATCH') {
+                        const body = respond(init);
+                        const settings =
+                            typeof body.settings === 'object' && body.settings !== null
+                                ? (body.settings as Record<string, unknown>)
+                                : {};
+                        const value = settings[HARNESS_PRELOAD_SOURCE_SETTING];
+
+                        // The real server validates the key against the declared
+                        // schema; the double's job is to COMMIT what the client sent
+                        // (a string sets, an explicit null resets) and answer the
+                        // resulting row, so the test proves the exact body and the
+                        // mirror that follows.
+                        if (typeof value === 'string') session.preload_source = value;
+                        if (value === null) delete session.preload_source;
+
+                        const answer = jsonResponse(200, { plugin: preloadRow(session) });
+
+                        if (options.preloadWriteGate === undefined) return answer;
+
+                        return Promise.resolve(
+                            options.preloadWriteGate({
+                                sessionId: session.id,
+                                sourceId: session.preload_source ?? null
+                            })
+                        ).then(() => answer);
+                    }
+                }
+
                 return errorResponse(404, `No harness route for ${method} /${suffix}.`);
             }
         },
@@ -1357,7 +1519,10 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
                 messages: [...record.messages],
                 agent_models: { instruct: record.model },
                 instruction: null,
-                tools: []
+                tools: [],
+                ...(record.preloadSource === undefined || record.preloadSource.length === 0
+                    ? {}
+                    : { preload_source: record.preloadSource })
             });
         },
         dropSession: (sessionId: string) => {
@@ -1393,6 +1558,22 @@ export function installHarness(options: HarnessTransportOptions = {}): HarnessTr
 
             if (session === undefined) return;
             session.messages = [...session.messages, { role: 'assistant', content: text }];
+        },
+        preloadValueOf: (sessionId: string) => {
+            const session = find(sessionId);
+
+            return session?.preload_source ?? null;
+        },
+        setPreloadSource: (sessionId: string, sourceId: string | null) => {
+            const session = find(sessionId);
+
+            if (session === undefined) return;
+            if (sourceId === null || sourceId.length === 0) delete session.preload_source;
+            else session.preload_source = sourceId;
+        },
+        setPreloadError: (sessionId: string, error: { status: number; message: string } | null) => {
+            if (error === null) delete preloadErrors[sessionId];
+            else preloadErrors[sessionId] = error;
         }
     };
 
@@ -1438,6 +1619,8 @@ const ALL_KEYS = [
     AGENTS_STORAGE_KEY,
     TOOLS_STORAGE_KEY,
     OFFLINE_STORAGE_KEY,
+    // T2: the hidden preload bindings (both namespaces in one versioned document).
+    PRELOAD_SOURCES_STORAGE_KEY,
     // The online server URL lives in the HARNESS client's own setting, not the
     // assistant settings object; a test that seeds or edits it must not leak the
     // root into the next test.
@@ -1480,6 +1663,35 @@ export const seedAgents = (agents: readonly unknown[]): void => {
 /** Seed the client-side tool registry (src/agents persistence shape). */
 export const seedTools = (tools: readonly unknown[]): void => {
     window.localStorage.setItem(TOOLS_STORAGE_KEY, JSON.stringify([...tools]));
+};
+
+/**
+ * Seed the hidden preload binding document (T2) exactly as the plugin persists it.
+ * Both maps are replaced (absent = empty), so a test describes the whole document.
+ */
+export const seedPreloadBindings = (bindings: {
+    online?: Record<string, string>;
+    offline?: Record<string, string>;
+}): void => {
+    window.localStorage.setItem(
+        PRELOAD_SOURCES_STORAGE_KEY,
+        JSON.stringify({
+            version: 1,
+            online: bindings.online ?? {},
+            offline: bindings.offline ?? {}
+        })
+    );
+};
+
+/** The persisted preload document as a test reads it (null when nothing is stored). */
+export const readPreloadBindings = (): {
+    version: number;
+    online: Record<string, string>;
+    offline: Record<string, string>;
+} | null => {
+    const raw = window.localStorage.getItem(PRELOAD_SOURCES_STORAGE_KEY);
+
+    return raw === null ? null : JSON.parse(raw);
 };
 
 // ——— dashboard construction ———————————————————————————————————————————————————————

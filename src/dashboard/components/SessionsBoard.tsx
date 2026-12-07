@@ -21,7 +21,7 @@ import type {
     MouseEvent as ReactMouseEvent,
     ReactNode
 } from 'react';
-import { CloseIcon, EditIcon } from '../../icons';
+import { BookIcon, CloseIcon, EditIcon } from '../../icons';
 import { InlineEdit } from './InlineEdit';
 
 /** One registry row as the board renders it (ids are opaque to this component). */
@@ -34,6 +34,14 @@ export type BoardEntry = {
     selected?: boolean;
     /** Row is inert (a save/delete is in flight) — its controls are disabled. */
     disabled?: boolean;
+    /**
+     * T3: this conversation is the current target's preload SOURCE. The flag only
+     * adds a non-interactive text + icon badge inside the row label; it never
+     * changes the select/delete sibling structure or makes the badge itself a
+     * control. The caller resolves it from `chat.preloads`; the title is never
+     * stored with the binding.
+     */
+    preloaded?: boolean;
 };
 
 export type SessionsBoardProps = {
@@ -122,10 +130,22 @@ export function SessionsBoard({
                         const renaming = renamingId === entry.id;
                         const selected = entry.selected === true;
                         const disabled = entry.disabled === true;
-                        // The two title lines every row shape shares (title + meta).
+                        // The two title lines every row shape shares (title + meta),
+                        // plus T3's READ-ONLY preload badge. The badge is a <span>
+                        // inside this label fragment: it adds no button, so the row's
+                        // select/actions SIBLING contract is untouched.
                         const label = (
                             <>
                                 <span className="rail__title">{entry.title}</span>
+                                {entry.preloaded ? (
+                                    <span
+                                        className="rail__badge"
+                                        data-testid={`session-preload-badge-${entry.id}`}
+                                    >
+                                        <BookIcon size={12} />
+                                        <span className="rail__badge-text">Preloaded</span>
+                                    </span>
+                                ) : null}
                                 {entry.meta ? <span className="rail__meta">{entry.meta}</span> : null}
                             </>
                         );
@@ -135,6 +155,7 @@ export function SessionsBoard({
                                 key={entry.id}
                                 className="rail__entry"
                                 data-selected={selected ? 'true' : 'false'}
+                                data-preloaded={entry.preloaded ? 'true' : 'false'}
                                 data-testid={entryTestId(entry)}
                             >
                                 {/* Sibling slot 1 — the select control. It fills the row

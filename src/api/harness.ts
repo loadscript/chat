@@ -51,6 +51,10 @@ import {
     // The frozen definition read: the ONLY row that states the session's entry agent
     // (see `entryAgentId` below for why the roster cannot answer it).
     getSessionDefinition,
+    // T2: one session's OWN plugin settings row — the online home of the hidden
+    // preload source id (`chat-preload` / `source_id`). See the wrappers at the end
+    // of the session-roster section.
+    getSessionPlugin,
     getSessionUsage,
     getTurnDisplay,
     listAgents,
@@ -68,6 +72,9 @@ import {
     apiUrl,
     updateSession,
     updateSessionAgent,
+    // T2: the session-scoped plugin settings write (write-anytime, durable before
+    // the answer) — the online half of the hidden preload source.
+    updateSessionPluginSettings,
     updateSessionTool
 } from '@loadscript/harness';
 import type { Page } from '@loadscript/harness';
@@ -537,6 +544,18 @@ export const listHarnessConversations = async (ids?: readonly string[]): Promise
     return scoped.map(summaryFromSession);
 };
 
+/**
+ * One session RESOURCE (identity + metadata), WITHOUT the transcript assembly.
+ *
+ * T2 uses this as the preload SET's "does this conversation exist" probe. Online
+ * the source's history is a SERVER concern (the server resolves it live on every
+ * turn), so downloading its transcript here would be a client-side snapshot nobody
+ * reads — exactly the double-injection shape this feature must avoid. Offline the
+ * local store's `read` is already just the record, so the caller keeps one branch.
+ */
+export const readHarnessSession = (sessionId: string): Promise<HarnessSessionResource> =>
+    getSession(sessionId);
+
 /** One canonical record: session + own-thread transcript + usage fold. */
 export const readHarnessConversation = async (sessionId: string): Promise<ConversationRecord> => {
     const session = await getSession(sessionId);
@@ -840,6 +859,90 @@ export const addHarnessSessionAgent = (
         name,
         ...(model === undefined || model.length === 0 ? {} : { model })
     });
+
+// ---------------------------------------------------------------------------
+// The hidden preload source (T2): one session-plugin setting
+// ---------------------------------------------------------------------------
+//
+// WHERE THE ONLINE VALUE LIVES: not in the transcript and not in a bespoke route.
+// The `chat-preload` server plugin (packages/underload/chat server side) declares
+// exactly one setting, `source_id`, and the session-scoped plugin settings route
+// reads/writes it:
+//
+//     GET   /v1/harness/sessions/{id}/plugins/chat-preload
+//     PATCH /v1/harness/sessions/{id}/plugins/chat-preload  { settings: { source_id } }
+//
+// The settings write is WRITE-ANYTIME (no idle window) and durable before the
+// answer, so a set can land while a reply streams without a 409. The SERVER
+// resolves the stored id live on every turn and injects the hidden prefix; the
+// browser never sends the injected rows and never reads the source's transcript
+// for an online send (that would be the double-injection defect).
+//
+// NO WIRE TYPES ARE DECLARED HERE. `getSessionPlugin`/`updateSessionPluginSettings`
+// already answer the generated `PluginSummary`; the row type is derived from the
+// function signature below, exactly like every other projection in this file.
+// `values` is `{ [key: string]: unknown }` on the contract, so the reader
+// narrows the ONE key it owns instead of casting the whole row.
+
+/** The server plugin id that owns the hidden preload source (contract name). */
+export const HARNESS_PRELOAD_PLUGIN_ID = 'chat-preload';
+
+/** The plugin's ONE setting: the id of the conversation used as the source. */
+export const HARNESS_PRELOAD_SOURCE_SETTING = 'source_id';
+
+/** The row shape the session-plugin route answers (derived, never re-declared). */
+type HarnessSessionPluginRow = Awaited<ReturnType<typeof getSessionPlugin>>;
+
+/**
+ * The session's stored preload source id ('' = none).
+ *
+ * A non-string value is treated as "none": the setting is declared as a string,
+ * but an older/hand-written stored document must not make the badge print
+ * `[object Object]`. The value is TRIMMED because an id is an identity; a
+ * whitespace-only stored id means "no source" (the same rule `entryAgentId`
+ * applies to a stated entry).
+ *
+ * Throws the harness contract's own sentence when the server does not ship the
+ * plugin (404 `Unknown plugin "chat-preload" ...`), which the caller classifies
+ * as the explicit unsupported state — see plugins/preload.ts.
+ */
+export const readHarnessPreloadSource = async (sessionId: string): Promise<string> => {
+    const row: HarnessSessionPluginRow = await getSessionPlugin(
+        sessionId,
+        HARNESS_PRELOAD_PLUGIN_ID
+    );
+    const value = row.values[HARNESS_PRELOAD_SOURCE_SETTING];
+
+    return typeof value === 'string' ? value.trim() : '';
+};
+
+/**
+ * Store `sourceId` as the session's preload source.
+ *
+ * `sourceId` is sent verbatim (the caller already trimmed and validated it); the
+ * server validates that the key is one the plugin declares and normalizes the
+ * type. A rejection (unknown session/plugin, a refused value) propagates as the
+ * contract's `Error` so the caller can classify or surface it.
+ */
+export const writeHarnessPreloadSource = async (sessionId: string, sourceId: string): Promise<void> => {
+    await updateSessionPluginSettings(sessionId, HARNESS_PRELOAD_PLUGIN_ID, {
+        [HARNESS_PRELOAD_SOURCE_SETTING]: sourceId
+    });
+};
+
+/**
+ * Reset the session's preload source to the plugin's declared default.
+ *
+ * `{ source_id: null }` is the contract's "clear this override" form (an omitted
+ * key would be "no change"), and it is deliberately NOT a read-then-write: a
+ * clear must work even when the stored source no longer exists.
+ */
+export const clearHarnessPreloadSource = async (sessionId: string): Promise<void> => {
+    await updateSessionPluginSettings(sessionId, HARNESS_PRELOAD_PLUGIN_ID, {
+        [HARNESS_PRELOAD_SOURCE_SETTING]: null
+    });
+};
+
 
 // ---------------------------------------------------------------------------
 // Tools: the read-only catalogue plus this conversation's coded tools

@@ -16,13 +16,18 @@ import {
     configureHarnessApiRoot,
     createHarnessConversation,
     createHarnessConversationThread,
+    clearHarnessPreloadSource,
     entryAgentId,
     harnessApiRoot,
     harnessApiRootSetting,
+    HARNESS_PRELOAD_PLUGIN_ID,
+    HARNESS_PRELOAD_SOURCE_SETTING,
     listHarnessConversations,
     messagesFromTranscript,
     projectHarnessTranscript,
     readHarnessConversation,
+    readHarnessPreloadSource,
+    readHarnessSession,
     readHarnessSystemPrompt,
     readHarnessTranscript,
     readHarnessTranscriptEntries,
@@ -35,6 +40,7 @@ import {
     textOfTurnDisplay,
     transcriptFromMessages,
     usageFromHarness,
+    writeHarnessPreloadSource,
     writeHarnessTranscript,
     type HarnessTranscriptMessage
 } from './harness';
@@ -1183,6 +1189,87 @@ describe('the conversation reads and writes', () => {
 
         expect(await entryAgentId('sess-blank-entry')).toBe('instruct');
         expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([`GET ${ROOT}/sessions/sess-blank-entry/definition`]);
+    });
+});
+
+describe('the hidden preload source wrappers (T2)', () => {
+    const PLUGIN = `${ROOT}/sessions/sess-1/plugins/chat-preload`;
+
+    it('exposes the server plugin id and setting key the feature is wired to', () => {
+        expect(HARNESS_PRELOAD_PLUGIN_ID).toBe('chat-preload');
+        expect(HARNESS_PRELOAD_SOURCE_SETTING).toBe('source_id');
+    });
+
+    it('reads source_id from the session plugin row, trimmed, non-string as none', async () => {
+        installFetch([
+            {
+                match: (url: string, method: string) => method === 'GET' && url === PLUGIN,
+                reply: () => jsonResponse(200, { plugin: { values: { source_id: '  sess-2  ' } } })
+            }
+        ]);
+
+        expect(await readHarnessPreloadSource('sess-1')).toBe('sess-2');
+        expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([`GET ${PLUGIN}`]);
+
+        calls.length = 0;
+        installFetch([
+            {
+                match: (url: string, method: string) => method === 'GET' && url === PLUGIN,
+                reply: () => jsonResponse(200, { plugin: { values: { source_id: 42 } } })
+            }
+        ]);
+
+        expect(await readHarnessPreloadSource('sess-1')).toBe('');
+    });
+
+    it('writes and resets the exact settings body', async () => {
+        installFetch([
+            {
+                match: (url: string, method: string) => method === 'PATCH' && url === PLUGIN,
+                reply: () => jsonResponse(200, { plugin: { values: {} } })
+            }
+        ]);
+
+        await writeHarnessPreloadSource('sess-1', 'sess-2');
+        await clearHarnessPreloadSource('sess-1');
+
+        expect(calls.map((call) => [call.method, call.url, call.body])).toEqual([
+            ['PATCH', PLUGIN, { settings: { source_id: 'sess-2' } }],
+            // `null` is the contract's "clear this override" form; an omitted key
+            // would mean "no change" and leave the old source in force.
+            ['PATCH', PLUGIN, { settings: { source_id: null } }]
+        ]);
+    });
+
+    it('propagates the server sentence for an older deployment (unknown plugin)', async () => {
+        installFetch([
+            {
+                match: (url: string, method: string) => method === 'GET' && url === PLUGIN,
+                reply: () =>
+                    jsonResponse(404, {
+                        error: { message: 'Unknown plugin "chat-preload" in session "sess-1".' }
+                    })
+            }
+        ]);
+
+        await expect(readHarnessPreloadSource('sess-1')).rejects.toThrow(
+            'Unknown plugin "chat-preload" in session "sess-1".'
+        );
+    });
+
+    it('probes a session for existence without reading its transcript', async () => {
+        installFetch([
+            {
+                match: (url: string, method: string) =>
+                    method === 'GET' && url === `${ROOT}/sessions/sess-source`,
+                reply: () => jsonResponse(200, { session: { ...SESSION, id: 'sess-source' } })
+            }
+        ]);
+
+        expect((await readHarnessSession('sess-source')).id).toBe('sess-source');
+        expect(calls.map((call) => `${call.method} ${call.url}`)).toEqual([
+            `GET ${ROOT}/sessions/sess-source`
+        ]);
     });
 });
 

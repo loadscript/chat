@@ -20,6 +20,7 @@
 //   workstation.
 import type { DashboardPlugin } from '@rightless/dashboards';
 import { createCorePlugin, corePlugin } from './core';
+import { createPreloadPlugin, preloadPlugin } from './preload';
 import { createSessionsPlugin, sessionsPlugin } from './sessions';
 import { createSourcePlugin, sourcePlugin } from './source';
 import { createTranscriptPlugin, transcriptPlugin } from './transcript';
@@ -36,24 +37,31 @@ export function createChatPlugins(options: ChatPluginOptions = {}): DashboardPlu
         // 1. state graph: every `chat.*` cell, the cells service, the epoch guard
         //    and the derived `chat.turns` writer.
         createCorePlugin(options),
-        // 2. transport: `chat.conversations` (mode-routing) + `chat.provider`,
+        // 2. the hidden preload source: `chat.preloads`, the arm/cancel/set/clear
+        //    commands and the online/offline binding hydration. Declared BEFORE the
+        //    transport so the graph reads core -> preload -> source; the source
+        //    plugin does not require it (its offline injection reads the binding
+        //    document through ../preload), which keeps standalone source tests legal.
+        createPreloadPlugin(options),
+        // 3. transport: `chat.conversations` (mode-routing) + `chat.provider`,
         //    the send/cancel pipeline, the model catalog and the R14 poller.
         //    Declared BEFORE the session flows because sessions/transcript/system
         //    pin a namespace store imported from this module.
         createSourcePlugin(options),
-        // 3. conversation lifecycle: create / select / delete / rename.
+        // 4. conversation lifecycle: create / select / delete / rename.
         createSessionsPlugin(options),
-        // 4. message and turn commands: copy / fork / role / delete / update,
+        // 5. message and turn commands: copy / fork / role / delete / update,
         //    collapse, autoscroll and the composer focus handoff.
         createTranscriptPlugin(options),
-        // 5. the system prompt: draft, save, cancel.
+        // 6. the system prompt: draft, save, cancel.
         createSystemPromptPlugin(options)
     ];
 }
 
-// The default-configured set, in the same order (core first, then the four flows).
+// The default-configured set, in the same order (core first, then the flows).
 export const chatPlugins: readonly DashboardPlugin[] = [
     corePlugin,
+    preloadPlugin,
     sourcePlugin,
     sessionsPlugin,
     transcriptPlugin,
@@ -62,11 +70,13 @@ export const chatPlugins: readonly DashboardPlugin[] = [
 
 export {
     corePlugin,
+    preloadPlugin,
     sourcePlugin,
     sessionsPlugin,
     transcriptPlugin,
     systemPromptPlugin,
     createCorePlugin,
+    createPreloadPlugin,
     createSourcePlugin,
     createSessionsPlugin,
     createTranscriptPlugin,

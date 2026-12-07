@@ -54,6 +54,7 @@ import { ChatAttachmentChips } from './ChatAttachmentChips';
 import { MessageTurn, useStickyStrip } from './MessageTurn';
 import { StreamingTurn } from './StreamingTurn';
 import { InlineEdit } from './InlineEdit';
+import { PreloadControl } from './PreloadControl';
 import { useModelLabels } from './ModelPicker';
 import { CheckIcon, CopyIcon, PlusIcon } from '../../icons';
 import { useCopyFeedback } from './useCopyFeedback';
@@ -356,6 +357,13 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
                                 </button>
                             ) : null}
                         </div>
+                        {/* T3: the preload-source toggle sits on the RIGHT of the
+                            header, outside the body/copy gate above. An empty or
+                            folded draft still paints it (R1), and the header's
+                            `closest('button')` guard keeps its click from folding
+                            the row. One shared control with the persisted system
+                            row so both shapes read the same `chat.preloads` feed. */}
+                        <PreloadControl />
                     </div>
 
                     {/* Keyed view/edit remount: abandoning the edit reverts the DOM,

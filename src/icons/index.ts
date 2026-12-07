@@ -36,3 +36,7 @@ export { ForkIcon } from '@rightless/icons';
 export { RefreshIcon } from '@rightless/icons';
 // The bar's configuration control (dashboard/components/SettingsDialog.tsx).
 export { SettingsIcon } from '@rightless/icons';
+// T3 preload source: the System block's "use another conversation as a preset"
+// control (dashboard/components/PreloadControl.tsx) and the sidebar row's
+// non-interactive "Preloaded" badge (dashboard/components/SessionsBoard.tsx).
+export { BookIcon } from '@rightless/icons';

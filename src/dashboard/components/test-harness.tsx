@@ -94,6 +94,13 @@ export type HarnessSeed = {
      * blocked/failed clipboard write (R3).
      */
     copyResult?: boolean;
+    /**
+     * T3 — the hidden preload feed seeded as `chat.preloads` (a state-shaped
+     * service, see contract.ts). Omitted fields take production's empty-surface
+     * defaults: no bindings, no armed target, and support 'supported' offline /
+     * 'unknown' online (the online label is only earned by a server read).
+     */
+    preload?: Partial<ids.ChatPreloadState>;
 };
 
 /** What `createHarness` hands back: the instance plus the recorded dispatches. */
@@ -181,6 +188,14 @@ const COMMAND_RETURNS: Record<string, unknown> = {
     [ids.CHAT_MESSAGE_DELETE_COMMAND]: undefined,
     [ids.CHAT_MESSAGE_UPDATE_COMMAND]: undefined,
     [ids.CHAT_MESSAGE_ADD_COMMAND]: Promise.resolve(),
+    // T3 — the hidden preload commands. The handlers below mirror the real
+    // plugin's visible effects (arm disarms on set/clear, a successful set writes
+    // the binding), so a view test asserts the picker/badge the operator sees
+    // rather than only the dispatch.
+    [ids.CHAT_PRELOAD_ARM_COMMAND]: true,
+    [ids.CHAT_PRELOAD_CANCEL_COMMAND]: undefined,
+    [ids.CHAT_PRELOAD_SET_COMMAND]: Promise.resolve(true),
+    [ids.CHAT_PRELOAD_CLEAR_COMMAND]: Promise.resolve(true),
     [ids.CHAT_TURN_TOGGLE_COMMAND]: undefined,
     [ids.CHAT_SYSTEM_BEGIN_COMMAND]: undefined,
     [ids.CHAT_SYSTEM_SAVE_COMMAND]: Promise.resolve(true),
@@ -270,7 +285,7 @@ export function createHarness(seed: HarnessSeed = {}): Harness {
             );
             api.state<readonly ChatMessage[]>(ids.CHAT_TRANSCRIPT_STATE, values.transcript);
             api.state<readonly ids.ChatTurn[]>(ids.CHAT_TURNS_STATE, values.turns);
-            api.state<ids.ChatStatus>(ids.CHAT_STATUS_STATE, values.status);
+            const statusCell = api.state<ids.ChatStatus>(ids.CHAT_STATUS_STATE, values.status);
             api.state<string>(ids.CHAT_ERROR_STATE, values.error);
             // Handle kept for the two commands whose contract is "publish the value
             // into the cell the views read back". A constant stub would let a test
@@ -359,6 +374,32 @@ export function createHarness(seed: HarnessSeed = {}): Harness {
                 values.notices
             );
             api.service<ids.ChatNoticeFeed>(ids.CHAT_NOTICES_SERVICE, noticesCell);
+
+            // T3: the preload feed. Same dual registration as the notice feed — the
+            // state registry gives a test `write()`/`read()` while the service
+            // registry is what the views resolve. Production registers only the
+            // service; the handle shape is byte-identical (`DashboardState`).
+            // The F1/F2 applying pair is seeded explicitly (a view test describes the
+            // phase it renders). A seed that names an applying target without a phase
+            // is treated as the non-abortable APPLYING state, which is the realistic
+            // default for a durable write; otherwise the mutation is idle.
+            const seededApplyingTargetId = seed.preload?.applyingTargetId ?? null;
+            const preloadSeed: ids.ChatPreloadState = {
+                bindings: seed.preload?.bindings ?? {},
+                armedTargetId: seed.preload?.armedTargetId ?? null,
+                support:
+                    seed.preload?.support ?? (values.mode === 'offline' ? 'supported' : 'unknown'),
+                hydratingTargetId: seed.preload?.hydratingTargetId ?? null,
+                applyingTargetId: seededApplyingTargetId,
+                applyingPhase:
+                    seed.preload?.applyingPhase ??
+                    (seededApplyingTargetId === null ? 'idle' : 'applying')
+            };
+            const preloadCell = api.state<ids.ChatPreloadState>(
+                ids.CHAT_PRELOAD_SERVICE,
+                preloadSeed
+            );
+            api.service<ids.ChatPreloadFeed>(ids.CHAT_PRELOAD_SERVICE, preloadCell);
 
             // The speech facade, so a voice control rendered against this harness
             // resolves `chat.speech` instead of `unknown-service`. jsdom exposes no
@@ -518,6 +559,127 @@ export function createHarness(seed: HarnessSeed = {}): Harness {
                             activeToolCell.set(null);
                         }
                         return undefined;
+                    }
+                    // T3 — the preload picker loop. These mirror plugins/preload.ts's
+                    // OBSERVABLE effects: arm targets the open conversation (and is
+                    // refused on the null surface / unsupported online server), set
+                    // refuses self/stale targets and disarms on success, clear
+                    // removes the target's binding and disarms. A view test can then
+                    // assert BOTH the dispatch and the picker/badge the user sees.
+                    if (commandId === ids.CHAT_PRELOAD_ARM_COMMAND) {
+                        const current = preloadCell.get();
+                        const targetId = activeSessionCell.get();
+                        if (
+                            targetId === null ||
+                            current.support === 'unsupported' ||
+                            current.applyingTargetId !== null
+                        ) {
+                            return false;
+                        }
+                        preloadCell.set(
+                            Object.freeze({
+                                ...current,
+                                armedTargetId: targetId
+                            })
+                        );
+                        return true;
+                    }
+                    if (commandId === ids.CHAT_PRELOAD_CANCEL_COMMAND) {
+                        const current = preloadCell.get();
+                        // F1/F2: a durable write cannot be canceled; a still-reading
+                        // attempt aborts and drops its applying phase.
+                        if (
+                            current.applyingTargetId !== null &&
+                            current.applyingPhase === 'applying'
+                        ) {
+                            return undefined;
+                        }
+                        if (
+                            current.armedTargetId !== null ||
+                            current.applyingTargetId !== null
+                        ) {
+                            preloadCell.set(
+                                Object.freeze({
+                                    ...current,
+                                    armedTargetId: null,
+                                    applyingTargetId: null,
+                                    applyingPhase: 'idle'
+                                })
+                            );
+                        }
+                        return undefined;
+                    }
+                    if (commandId === ids.CHAT_PRELOAD_SET_COMMAND) {
+                        const { targetId, sourceId } = input as ids.ChatPreloadSetInput;
+                        const current = preloadCell.get();
+                        if (
+                            targetId === '' ||
+                            sourceId === '' ||
+                            sourceId === targetId ||
+                            activeSessionCell.get() !== targetId ||
+                            current.support === 'unsupported' ||
+                            current.applyingTargetId !== null ||
+                            statusCell.get() === 'sending' ||
+                            statusCell.get() === 'streaming'
+                        ) {
+                            return Promise.resolve(false);
+                        }
+                        // REALISTIC PENDING TRANSITION: the durable write is shown as
+                        // applying before it settles, exactly like the plugin (whose
+                        // PATCH is not abortable). The commit lands one microtask
+                        // later; a view test that seeds the phase can hold it.
+                        preloadCell.set(
+                            Object.freeze({
+                                ...current,
+                                applyingTargetId: targetId,
+                                applyingPhase: 'applying'
+                            })
+                        );
+                        return Promise.resolve(true).then(() => {
+                            const latest = preloadCell.get();
+                            if (latest.applyingTargetId !== targetId) return false;
+                            preloadCell.set(
+                                Object.freeze({
+                                    ...latest,
+                                    bindings: Object.freeze({
+                                        ...latest.bindings,
+                                        [targetId]: Object.freeze({ sourceId })
+                                    }),
+                                    armedTargetId: null,
+                                    applyingTargetId: null,
+                                    applyingPhase: 'idle'
+                                })
+                            );
+                            return true;
+                        });
+                    }
+                    if (commandId === ids.CHAT_PRELOAD_CLEAR_COMMAND) {
+                        const { targetId } = input as ids.ChatPreloadClearInput;
+                        const current = preloadCell.get();
+                        if (current.applyingTargetId !== null) return Promise.resolve(false);
+                        preloadCell.set(
+                            Object.freeze({
+                                ...current,
+                                applyingTargetId: targetId,
+                                applyingPhase: 'applying'
+                            })
+                        );
+                        return Promise.resolve(true).then(() => {
+                            const latest = preloadCell.get();
+                            if (latest.applyingTargetId !== targetId) return false;
+                            const bindings = { ...latest.bindings };
+                            delete bindings[targetId];
+                            preloadCell.set(
+                                Object.freeze({
+                                    ...latest,
+                                    bindings: Object.freeze(bindings),
+                                    armedTargetId: null,
+                                    applyingTargetId: null,
+                                    applyingPhase: 'idle'
+                                })
+                            );
+                            return true;
+                        });
                     }
                     // T2: the copy command answers a truthful boolean; the component
                     // tick tests need to seed a failed copy without stubbing the

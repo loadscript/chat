@@ -25,10 +25,15 @@
 //
 // The list chrome is shared with the registries the board still serves, so it stays
 // one presentational board (./SessionsBoard) rather than a copy per registry.
+import { useEffect } from 'react';
 import type { DashboardState } from '@rightless/dashboards';
 import {
     CHAT_ACTIVE_SESSION_STATE,
     CHAT_DRAWER_OPEN_STATE,
+    CHAT_PRELOAD_CANCEL_COMMAND,
+    CHAT_PRELOAD_CLEAR_COMMAND,
+    CHAT_PRELOAD_SERVICE,
+    CHAT_PRELOAD_SET_COMMAND,
     CHAT_SESSION_CREATE_COMMAND,
     CHAT_SESSION_CLEAR_COMMAND,
     CHAT_SESSION_DELETE_COMMAND,
@@ -36,10 +41,15 @@ import {
     CHAT_SESSION_SELECT_COMMAND,
     CHAT_SESSIONS_STATE,
     CHAT_STATUS_STATE,
+    type ChatPreloadClearInput,
+    type ChatPreloadFeed,
+    type ChatPreloadSetInput,
+    type ChatPreloadState,
     type ChatSession,
     type ChatStatus
 } from '../contract';
-import { useDashboardValue } from '../state-hooks';
+import { PRELOAD_APPLYING_MESSAGE } from '../preload';
+import { useDashboardService, useDashboardState, useDashboardValue } from '../state-hooks';
 import { useWorkbench } from '../workbench';
 import { SessionsBoard, type BoardEntry } from './SessionsBoard';
 // The viewport seam is owned by the chat core (src/dashboard/viewport.ts): it
@@ -79,6 +89,12 @@ export function ChatSidebar() {
     const activeSessionId = useDashboardValue<string | null>(CHAT_ACTIVE_SESSION_STATE);
     const drawerOpen = useDashboardValue<boolean>(CHAT_DRAWER_OPEN_STATE);
     const status = useDashboardValue<ChatStatus>(CHAT_STATUS_STATE);
+    // T3: the hidden preload feed is a SERVICE whose value is state-shaped, so it
+    // is subscribed exactly like a cell (NoticeStrip's pattern). The feed is the one
+    // truth shared with the System block's PreloadControl: arming there opens this
+    // picker, and a committed set/clear here closes it again.
+    const preloadFeed = useDashboardService<ChatPreloadFeed>(CHAT_PRELOAD_SERVICE);
+    const preload = useDashboardState<ChatPreloadState>(preloadFeed);
 
     // ——— derived ——————————————————————————————————————————————————————————
     const viewport = useViewport();
@@ -87,13 +103,52 @@ export function ChatSidebar() {
     // but provider waiting/streaming must NOT grey the rail
     // (oracle 4305-4308: only `deleting()` disables the "x").
     const busy = status === 'saving';
+    // A non-null armed target means the sidebar is a SOURCE PICKER for that
+    // conversation: row clicks dispatch `chat.preload.set` instead of navigation.
+    const armedTargetId = preload.armedTargetId;
+    const picking = armedTargetId !== null;
+    // The picker is armed on the OPEN conversation (the plugin disarms whenever the
+    // active surface changes), so the strip's binding and the sidebar badge both
+    // resolve from the same target map. Titles always come from the live session
+    // list — a title is never persisted in the binding document.
+    const armedBinding = armedTargetId !== null ? preload.bindings[armedTargetId] : undefined;
+    const pickerSourceId = armedBinding?.sourceId;
+    const pickerSource =
+        pickerSourceId === undefined
+            ? undefined
+            : sessions.find((session) => session.conversationId === pickerSourceId);
+    // The row badge marks the source of the CURRENTLY OPEN target (R2's minimum).
+    const preloadedSourceId =
+        activeSessionId !== null ? preload.bindings[activeSessionId]?.sourceId : undefined;
+    // F1/F2 applying state. `applying` means the durable server write is in flight
+    // and CANNOT be aborted: rows, Remove and Cancel are disabled and the strip says
+    // so. `mutating` also covers the pre-write READ phase (the pick has been made,
+    // no write exists yet): rows/Remove are disabled, but Cancel stays ENABLED and
+    // aborts the attempt.
+    const applyingPhase =
+        armedTargetId !== null && preload.applyingTargetId === armedTargetId
+            ? preload.applyingPhase
+            : 'idle';
+    const applying = applyingPhase === 'applying';
+    const mutating = applyingPhase !== 'idle';
+    const pickerHint = applying
+        ? PRELOAD_APPLYING_MESSAGE
+        : pickerSourceId === undefined
+          ? 'Pick a conversation row. The open conversation cannot be its own source.'
+          : pickerSource === undefined
+            ? 'The current source is no longer in this list. Remove it or pick another row.'
+            : `Current source: ${pickerSource.title}. Pick another row to change it.`;
 
     const sessionEntries: BoardEntry[] = sessions.map((session) => ({
         id: session.conversationId,
         title: session.title,
         meta: sessionMeta(session),
         selected: session.conversationId === activeSessionId,
-        disabled: busy
+        // The armed TARGET is not a valid source. Native disabling is the primary
+        // guard; `selectSession` below repeats the check so a programmatic click
+        // (or a stale harness surface) can never dispatch a self binding.
+        disabled: busy || mutating || (picking && session.conversationId === armedTargetId),
+        preloaded: session.conversationId === preloadedSourceId
     }));
 
     // ——— mutations ————————————————————————————————————————————————————————
@@ -102,11 +157,42 @@ export function ChatSidebar() {
         writeCell(instance.state<boolean>(CHAT_DRAWER_OPEN_STATE), false);
     };
 
+    // Cancel only disarms the picker; an existing binding survives (Remove is the
+    // separate, explicit clear).
+    const cancelPreloadPick = () => instance.execute<void>(CHAT_PRELOAD_CANCEL_COMMAND);
+
+    // Clear the ARMED target's binding. The contract's clear never reads the
+    // source, so this also works after the source conversation was deleted.
+    const clearPreloadBinding = () => {
+        if (armedTargetId === null) return;
+        void instance.execute<ChatPreloadClearInput, Promise<boolean>>(CHAT_PRELOAD_CLEAR_COMMAND, {
+            targetId: armedTargetId
+        });
+    };
+
     // Clicking the OPEN row again deselects it through `chat.session.clear` (the
     // client-only reset that leaves the record in the sidebar). Any other row is a
     // plain select. Double-click-to-rename and the row's Enter/F2 handlers ride the
     // same button (SessionsBoard.tsx:163-188).
     const selectSession = (sessionId: string) => {
+        // T3 PICKER RULE: while armed, a row click is the SOURCE of the target's
+        // preload. It must never select the row, clear the target, or touch either
+        // transcript; `chat.preload.set` is the only dispatch. The target itself is
+        // guarded here as well as disabled in the row.
+        if (armedTargetId !== null) {
+            if (sessionId === armedTargetId) return;
+            void instance.execute<ChatPreloadSetInput, Promise<boolean>>(CHAT_PRELOAD_SET_COMMAND, {
+                targetId: armedTargetId,
+                sourceId: sessionId
+            }).then((applied) => {
+                // Close the phone drawer only on a SUCCESSFUL pick, matching the
+                // ordinary row interaction; a refused set keeps the picker open so
+                // the operator can choose again.
+                if (applied) closeDrawer();
+            });
+            return;
+        }
+
         if (sessionId === activeSessionId) {
             instance.execute<void>(CHAT_SESSION_CLEAR_COMMAND);
         } else {
@@ -117,6 +203,17 @@ export function ChatSidebar() {
         // state after a deselect) is what the tap lands on.
         closeDrawer();
     };
+
+    // T3 MOBILE ENTRY: arming from the System block must reveal the left list that
+    // the picker needs. The rail is off-canvas below the 900px seam, so without this
+    // the operator would arm a mode whose strip and source rows are hidden. The
+    // effect deliberately depends on the ARM TRANSITION (picking/mobile), not on
+    // `drawerOpen`: dismissing the drawer while still armed leaves it dismissed
+    // instead of snapping it back open on every render.
+    useEffect(() => {
+        if (!picking || !mobile) return;
+        writeCell(instance.state<boolean>(CHAT_DRAWER_OPEN_STATE), true);
+    }, [picking, mobile, instance]);
 
     return (
         /* THE MOBILE SHAPE (this column owns the sidebar region): the owner is a
@@ -169,6 +266,61 @@ export function ChatSidebar() {
                 data-mobile={mobile}
                 data-testid="sidebar"
             >
+                {/* T3 SELECTION-MODE STRIP. It is a sibling ABOVE the scrolling
+                    board, so a long conversation list can never scroll the mode
+                    away, and it reads the SAME feed as the System block's button —
+                    no local copy of the armed flag exists to drift. A region, not
+                    a status: it contains real controls (Cancel / Remove). */}
+                {picking ? (
+                    <div
+                        className="rail__pick"
+                        role="region"
+                        aria-label="Choose a preload source"
+                        data-applying={applying ? 'true' : 'false'}
+                        data-mutating={mutating ? 'true' : 'false'}
+                        data-testid="preload-picker"
+                    >
+                        <span className="rail__pick-title">Choose a conversation to preload</span>
+                        <span className="rail__pick-hint">{pickerHint}</span>
+                        <span className="rail__pick-actions">
+                            {pickerSourceId !== undefined ? (
+                                <button
+                                    type="button"
+                                    className="btn btn--ghost rail__pick-clear"
+                                    disabled={mutating}
+                                    aria-label="Remove preload"
+                                    title={
+                                        applying
+                                            ? PRELOAD_APPLYING_MESSAGE
+                                            : mutating
+                                              ? 'Wait for the current preload change to finish.'
+                                              : 'Remove preload'
+                                    }
+                                    data-testid="preload-picker-clear"
+                                    onClick={clearPreloadBinding}
+                                >
+                                    Remove preload
+                                </button>
+                            ) : null}
+                            <button
+                                type="button"
+                                className="btn btn--ghost"
+                                disabled={applying}
+                                aria-label={
+                                    applying ? PRELOAD_APPLYING_MESSAGE : 'Cancel choosing a preload source'
+                                }
+                                title={
+                                    applying ? PRELOAD_APPLYING_MESSAGE : 'Cancel choosing a preload source'
+                                }
+                                data-testid="preload-picker-cancel"
+                                onClick={cancelPreloadPick}
+                            >
+                                Cancel
+                            </button>
+                        </span>
+                    </div>
+                ) : null}
+
                 {/* NO HEAD LINE. The column used to open with a "Rail" caption — a label
                     naming the layout slot, not the content — above the board's own
                     "Conversations" heading; the caption and its `.rail__bar` row are gone
@@ -190,7 +342,16 @@ export function ChatSidebar() {
                         entryTestId={(entry) => `session-entry-${entry.id}`}
                         deleteTestId={(entry) => `session-delete-${entry.id}`}
                         renameTestId={(entry) => `session-rename-${entry.id}`}
-                        selectLabel={(entry) => `Open ${entry.title}`}
+                        selectLabel={(entry) => {
+                            if (picking) {
+                                return entry.id === armedTargetId
+                                    ? 'The open conversation cannot be its own preload source'
+                                    : `Use ${entry.title} as the preload source`;
+                            }
+                            return entry.preloaded
+                                ? `Open ${entry.title} (preloaded)`
+                                : `Open ${entry.title}`;
+                        }}
                         headingAction={
                             <button
                                 type="button"
@@ -206,9 +367,19 @@ export function ChatSidebar() {
                             </button>
                         }
                         onSelect={selectSession}
-                        onDelete={(sessionId) => instance.execute<string>(CHAT_SESSION_DELETE_COMMAND, sessionId)}
-                        onRename={(sessionId, title) =>
-                            instance.execute(CHAT_SESSION_RENAME_COMMAND, { sessionId, title })
+                        // Picking removes the row actions so a rename/delete cannot be
+                        // triggered by a double click or a mis-aimed cross.
+                        onDelete={
+                            picking
+                                ? undefined
+                                : (sessionId) =>
+                                      instance.execute<string>(CHAT_SESSION_DELETE_COMMAND, sessionId)
+                        }
+                        onRename={
+                            picking
+                                ? undefined
+                                : (sessionId, title) =>
+                                      instance.execute(CHAT_SESSION_RENAME_COMMAND, { sessionId, title })
                         }
                     />
                 </div>

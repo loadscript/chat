@@ -13,6 +13,7 @@ import { render, screen } from '@testing-library/react';
 import type { ComponentType } from 'react';
 import { describe, expect, it } from 'vitest';
 import {
+    BookIcon,
     CheckIcon,
     ChevronDownIcon,
     ChevronRightIcon,
@@ -61,7 +62,10 @@ const family: ReadonlyArray<readonly [string, ComponentType<{ size?: number }>, 
     // The bar's configuration glyph (header settings button): gear ring + hub, the
     // shared Lucide "settings" geometry from the icon package's registry.
     ['settings', SettingsIcon, `<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" ${S}></path><circle cx="12" cy="12" r="3" ${S}></circle>`],
-    ['fork', ForkIcon, `<circle cx="6" cy="5" r="3" ${S}></circle><circle cx="18" cy="5" r="3" ${S}></circle><circle cx="18" cy="19" r="3" ${S}></circle><path d="M6 8v3a5 5 0 0 0 5 5h4" ${S}></path><path d="M18 8v8" ${S}></path>`]
+    ['fork', ForkIcon, `<circle cx="6" cy="5" r="3" ${S}></circle><circle cx="18" cy="5" r="3" ${S}></circle><circle cx="18" cy="19" r="3" ${S}></circle><path d="M6 8v3a5 5 0 0 0 5 5h4" ${S}></path><path d="M18 8v8" ${S}></path>`],
+    // T3 preload source: the book glyph shared by the System block's toggle and
+    // the sidebar's "Preloaded" badge.
+    ['book', BookIcon, `<path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" ${S}></path><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" ${S}></path>`]
 ];
 
 describe('icons', () => {

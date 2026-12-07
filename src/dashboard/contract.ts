@@ -351,6 +351,20 @@ export type MessageRoleInput = { index: number; role: ChatRole };
 export type MessageUpdateInput = { index: number; content: string };
 
 /**
+ * `chat.preload.set` input: bind ONE source conversation to ONE target
+ * conversation. `targetId` must be the OPEN conversation (a stale id is refused),
+ * and `sourceId` must name a conversation that exists in the ACTIVE transport
+ * namespace and is not the target itself.
+ */
+export type ChatPreloadSetInput = { targetId: string; sourceId: string };
+
+/**
+ * `chat.preload.clear` input: drop whatever source `targetId` is bound to. The
+ * source is never read, so a clear still works after the source was deleted.
+ */
+export type ChatPreloadClearInput = { targetId: string };
+
+/**
  * One attachment in the COMPOSER draft (`chat.attachments`). Additive R4 type:
  * it carries the seven wire fields plus the two UI-only members the composer
  * needs while a file is being read or previewed.
@@ -586,6 +600,26 @@ export const CHAT_ACTIVITY_SERVICE = 'chat.cells.activity';
  * `error-banner`, ChatStage.tsx:320-324).
  */
 export const CHAT_NOTICES_SERVICE = 'chat.notices';
+/**
+ * ChatPreloadFeed — the hidden per-conversation preload bindings, published by
+ * `chat.preload` (plugins/preload.ts). Added by T2:
+ *
+ *   - a conversation's "System block" control arms the target and the sidebar
+ *     picks ANOTHER conversation as its source;
+ *   - the source's LEADING system prompt plus its included, nonblank visible
+ *     history are injected as a hidden prefix into the target's next OFFLINE
+ *     request (online the server resolves the stored source id live);
+ *   - neither transcript is modified, the source's own binding is never
+ *     expanded (one level), and the target can never name itself.
+ *
+ * A SERVICE rather than a state cell for the same reason as `chat.notices`: every
+ * `chat.*` STATE id belongs to the chat core. The handle is state-shaped
+ * (`ChatPreloadFeed`), so a view binds to it with `useDashboardState` unchanged.
+ * `plugins/source.ts` does NOT depend on this service for its offline injection:
+ * the binding lives in local storage (`chat-assistant:preload-sources`) and a
+ * pure helper reads it, so a standalone source-plugin composition still works.
+ */
+export const CHAT_PRELOAD_SERVICE = 'chat.preloads';
 
 // ——— Command ids ———————————————————————————————————————————————————————————————
 // Signature convention (documented per command so handler and caller agree):
@@ -751,6 +785,48 @@ export const CHAT_COMPOSER_FOCUS_COMMAND = 'chat.composer.focus';
  */
 export const CHAT_NOTICE_DISMISS_COMMAND = 'chat.notice.dismiss';
 
+// ——— Preload source (T2) ————————————————————————————————————————————————————
+// Signatures (handler/caller contract):
+//
+//   chat.preload.arm     void               -> boolean        true = armed for the
+//                                        open conversation. No-ops (false) on the
+//                                        null surface; refuses while another
+//                                        preload mutation runs, and refuses while
+//                                        the ONLINE plugin is known unsupported
+//                                        (the error banner carries the reason).
+//   chat.preload.cancel  void               -> void           disarms; the binding
+//                                        is untouched (that is what clear is for).
+//                                        While a set/clear is still READING its
+//                                        source it also ABORTS that attempt (no
+//                                        durable write starts). While the durable
+//                                        server write is APPLYING it is a no-op:
+//                                        the control shows the applying state
+//                                        instead of pretending to cancel it.
+//   chat.preload.set     ChatPreloadSetInput -> Promise<boolean>
+//                                        true = the binding is authoritative in the
+//                                        active namespace. Refuses (false + banner)
+//                                        a self binding, an empty source, a source
+//                                        that does not exist in the ACTIVE
+//                                        namespace, a target that is no longer
+//                                        open (or a mode that moved mid-read), a
+//                                        reply still in flight, and another preload
+//                                        mutation still running. ONLINE it writes
+//                                        `source_id` through the session plugin
+//                                        route BEFORE publishing state, and never
+//                                        navigates; OFFLINE it persists locally.
+//   chat.preload.clear   ChatPreloadClearInput -> Promise<boolean>
+//                                        true = the binding is gone. Works even
+//                                        when the source was deleted (it never
+//                                        reads the source); ONLINE the reset PATCH
+//                                        is `{ source_id: null }`.
+//
+// Neither mutation changes `chat.activeSessionId`, the transcript, the draft or
+// the attachments.
+export const CHAT_PRELOAD_ARM_COMMAND = 'chat.preload.arm';
+export const CHAT_PRELOAD_CANCEL_COMMAND = 'chat.preload.cancel';
+export const CHAT_PRELOAD_SET_COMMAND = 'chat.preload.set';
+export const CHAT_PRELOAD_CLEAR_COMMAND = 'chat.preload.clear';
+
 export const UI_THEME_SET_COMMAND = 'ui.theme.set';
 export const UI_THEME_TOGGLE_COMMAND = 'ui.theme.toggle';
 export const UI_DENSITY_SET_COMMAND = 'ui.density.set';
@@ -803,6 +879,89 @@ export type ChatNotice = {
 };
 /** Observable feed of the strip's rows (immutable writes, SameValueZero no-ops). */
 export type ChatNoticeFeed = DashboardState<readonly ChatNotice[]>;
+
+/**
+ * One hidden preload binding as the UI reads it: the id of the conversation whose
+ * leading system prompt and visible history are injected into the target's NEXT
+ * model request. Nothing is ever appended to either transcript.
+ */
+export type ChatPreloadBinding = { sourceId: string };
+
+/**
+ * Availability of the ONLINE `chat-preload` server plugin.
+ *
+ *   'unknown'     — not established yet (an online hydration is in flight, or the
+ *                   surface has never been selected online). Arming is allowed;
+ *                   the first set reports the truth.
+ *   'supported'   — the server answered a session-plugin read/write, so the id is
+ *                   stored server-side and resolved live at send time.
+ *   'unsupported' — the server does not ship the plugin (older deployment). The
+ *                   UI should disable the control and explain; `chat.preload.set`
+ *                   refuses with a clear message instead of a raw 404 sentence.
+ * Offline mode is always 'supported' (the binding is local storage).
+ */
+export type ChatPreloadSupport = 'unknown' | 'supported' | 'unsupported';
+
+/**
+ * Phase of the ONE in-flight preload set/clear (`ChatPreloadState.applyingPhase`).
+ *
+ *   'idle'     — nothing is running; `chat.preload.cancel` is always available.
+ *   'reading'  — the source is being resolved/validated. NO durable write has
+ *                started, so `chat.preload.cancel` ABORTS the attempt and leaves
+ *                the previous binding untouched.
+ *   'applying' — a session-plugin PATCH is in flight and CANNOT be aborted. The
+ *                controls show a non-cancellable applying state, sending and
+ *                competing mutations are paused (the 'saving' activity phase), and
+ *                the completed write reconciles the state truthfully instead of
+ *                pretending it was canceled.
+ */
+export type ChatPreloadApplyPhase = 'idle' | 'reading' | 'applying';
+
+/**
+ * Every value the `chat.preload` plugin publishes (`CHAT_PRELOAD_SERVICE`).
+ *
+ * A SERVICE whose value is a state-shaped handle (`ChatPreloadFeed`), never a
+ * `chat.*` state cell: every cell id belongs to the chat core (plugins/core.ts),
+ * so a sibling plugin cannot claim one. Views subscribe to the service exactly
+ * like a cell (`useDashboardState`).
+ *
+ * `bindings` is the ACTIVE transport's map (offline = the durable local document,
+ * online = the IN-MEMORY server-authoritative map; localStorage is only its
+ * best-effort cache). It is a RECORD keyed by TARGET conversation id: the target
+ * uses the source it names, one level deep. The source's own bindings are never
+ * merged into the injection.
+ */
+export type ChatPreloadState = {
+    bindings: Readonly<Record<string, ChatPreloadBinding>>;
+    /**
+     * The target whose "choose a preload source" gesture is armed, null = none.
+     * Arming is client-only state: it selects the sidebar picker's target and is
+     * disarmed by `chat.preload.cancel`, by a set/clear, and IMMEDIATELY (published,
+     * not deferred) by a conversation or mode change. Cancel does NOT clear a
+     * binding.
+     */
+    armedTargetId: string | null;
+    support: ChatPreloadSupport;
+    /**
+     * The online target whose server-side source id is being read right now, null
+     * = no hydration in flight. The sidebar may use it for a quiet skeleton; a
+     * stale hydration never overwrites a newer selection (see plugins/preload.ts).
+     */
+    hydratingTargetId: string | null;
+    /**
+     * The target whose set/clear is in flight ON THIS SURFACE, null = no mutation
+     * published here. A durable PATCH that outlives a conversation/mode move keeps
+     * running scoped to its original namespace (and keeps the 'saving' slot), but
+     * it is deliberately not painted as the new surface's state.
+     */
+    applyingTargetId: string | null;
+    /** Phase of that mutation; 'idle' exactly when `applyingTargetId` is null. */
+    applyingPhase: ChatPreloadApplyPhase;
+};
+/** Observable feed of the preload bindings (one published snapshot per change). */
+export type ChatPreloadFeed = DashboardState<ChatPreloadState>;
+
+
 export type StreamStartedEvent = { sessionId: string; requestId: string };
 export type StreamDeltaEvent = { sessionId: string; requestId: string; text: string };
 export type StreamCompletedEvent = { sessionId: string; requestId: string; text: string };
@@ -847,11 +1006,17 @@ export type TranscriptUpdatedEvent = { sessionId: string; turnCount: number };
 export const PLUGIN_IDS = {
     layout: 'layout',
     theme: 'theme',
-    // T3 (chat core) plugin ids. Registration order == this declaration order,
-    // and `requires` is the only reordering mechanism, so the graph stays:
-    // layout -> theme -> chat.core -> chat.sessions -> chat.source ->
-    // chat.transcript -> chat.system-prompt -> add-ons.
+    // T3 (chat core) plugin ids. `requires` is the only reordering mechanism, so
+    // the graph is: layout -> theme -> chat.core -> chat.preload -> chat.source ->
+    // chat.sessions -> chat.transcript -> chat.system-prompt -> add-ons. (Before
+    // T2 the source/sessions order in this comment was reversed relative to
+    // plugins/chat.ts; the array there is the authority.)
     chatCore: 'chat.core',
+    // T2: the hidden preload source. Declared between the core and the transport so
+    // the graph reads `chat.core -> chat.preload -> chat.source`; the source
+    // plugin does NOT require it (its offline injection reads local storage
+    // through a pure helper), which keeps a standalone source composition legal.
+    chatPreload: 'chat.preload',
     chatSessions: 'chat.sessions',
     chatSource: 'chat.source',
     chatTranscript: 'chat.transcript',

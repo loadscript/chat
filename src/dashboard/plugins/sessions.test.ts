@@ -425,7 +425,11 @@ describe('chat sessions — select', () => {
             ['GET', `${TEST_HARNESS_ROOT}/sessions/conv-1/threads?limit=100`],
             ['GET', `${TEST_HARNESS_ROOT}/sessions/conv-1/agents`],
             ['GET', `${TEST_HARNESS_ROOT}/sessions/conv-1/threads/thread-1/transcript/messages?limit=100`],
-            ['GET', `${TEST_HARNESS_ROOT}/sessions/conv-1/usage`]
+            ['GET', `${TEST_HARNESS_ROOT}/sessions/conv-1/usage`],
+            // T2: selecting a conversation hydrates its stored preload source id
+            // (the badge), so the preload plugin reads the session-plugin row after
+            // the surface is adopted. It is a settings read, not a transcript read.
+            ['GET', `${TEST_HARNESS_ROOT}/sessions/conv-1/plugins/chat-preload`]
         ]);
     });
 
