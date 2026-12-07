@@ -16,7 +16,7 @@
 // a clickable caption, the explicit `aria-label` keeps the control's accessible name
 // stable for tests and screen readers that read the label element's whole text.
 import type { ReactNode } from 'react';
-import type { ChangeEvent } from 'react';
+import type { ChangeEvent, KeyboardEvent } from 'react';
 
 /** One option of a native `<select>`, in render order. */
 export type SettingsChoice = { value: string; label: string };
@@ -86,6 +86,9 @@ export type SettingsInputProps = {
     placeholder: string;
     ariaLabel: string;
     testId: string;
+    /** Optional commit hook: the online server URL persists on blur (and Enter). */
+    onBlur?: () => void;
+    onKeyDown?: (event: KeyboardEvent<HTMLInputElement>) => void;
 };
 
 /**
@@ -99,7 +102,9 @@ export function SettingsInput({
     onChange,
     placeholder,
     ariaLabel,
-    testId
+    testId,
+    onBlur,
+    onKeyDown
 }: SettingsInputProps) {
     return (
         <input
@@ -112,6 +117,8 @@ export function SettingsInput({
             value={value}
             placeholder={placeholder}
             aria-label={ariaLabel}
+            onBlur={onBlur}
+            onKeyDown={onKeyDown}
             onChange={(event: ChangeEvent<HTMLInputElement>) => onChange(event.target.value)}
         />
     );

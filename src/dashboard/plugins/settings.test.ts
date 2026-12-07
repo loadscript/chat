@@ -17,12 +17,15 @@
 import { dashboard } from '@rightless/dashboards';
 import type { Dashboard, DashboardPlugin } from '@rightless/dashboards';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { harnessApiRootSetting } from '../../api/harness';
 import { upsertLocalConversation } from '../../api/offline';
 import {
     CHAT_ACTIVITY_SERVICE,
     CHAT_CELLS_SERVICE,
     CHAT_EPOCH_SERVICE,
     CHAT_ERROR_STATE,
+    CHAT_HARNESS_BASE_SET_COMMAND,
+    CHAT_HARNESS_BASE_STATE,
     CHAT_MODE_SET_COMMAND,
     CHAT_MODE_STATE,
     CHAT_MESSAGE_CANCEL_COMMAND,
@@ -55,7 +58,7 @@ import {
     type FetchDouble,
 } from './harness';
 import { createCorePlugin } from './core';
-import { createSettingsPlugin, SETTINGS_PERSIST_FAILED } from './settings';
+import { createSettingsPlugin, SERVER_URL_SAVED_NOTICE, SETTINGS_PERSIST_FAILED } from './settings';
 
 // ——— shared fixtures ——————————————————————————————————————————————————————————
 
@@ -308,6 +311,82 @@ describe('chat.providerBase.set — the command contract', () => {
         expect(write).toHaveBeenCalledTimes(2);
         expect(instance.state<string>(CHAT_ERROR_STATE).get()).toBe('');
         write.mockRestore();
+    });
+});
+
+describe('chat.harnessBase.set — the command contract', () => {
+    let instance: Dashboard | null = null;
+    let cancelCalls: unknown[] = [];
+
+    beforeEach(() => {
+        resetStorage();
+        cancelCalls = [];
+    });
+
+    afterEach(() => {
+        instance?.dispose();
+        instance = null;
+        vi.restoreAllMocks();
+    });
+
+    it('persists a complete root, updates the cell, and announces the reload', () => {
+        instance = composeUnit(cancelCalls);
+        const events = recordEvents(instance, [CHAT_NOTICE_EVENT]);
+
+        const saved = instance.execute<string>(
+            CHAT_HARNESS_BASE_SET_COMMAND,
+            'http://chat.lan:5181/v1/harness/'
+        );
+
+        // The harness client's own normalization strips the trailing slash.
+        expect(saved).toBe('http://chat.lan:5181/v1/harness');
+        expect(harnessApiRootSetting()).toBe('http://chat.lan:5181/v1/harness');
+        expect(instance.state<string>(CHAT_HARNESS_BASE_STATE).get()).toBe(
+            'http://chat.lan:5181/v1/harness'
+        );
+        expect(payloadsOf(events, CHAT_NOTICE_EVENT)).toEqual([
+            { message: SERVER_URL_SAVED_NOTICE } satisfies NoticeEvent
+        ]);
+    });
+
+    it('clears the saved root and announces the reload to the compiled default', () => {
+        instance = composeUnit(cancelCalls);
+        instance.execute<string>(CHAT_HARNESS_BASE_SET_COMMAND, 'http://chat.lan:5181/v1/harness');
+        const events = recordEvents(instance, [CHAT_NOTICE_EVENT]);
+
+        const saved = instance.execute<string>(CHAT_HARNESS_BASE_SET_COMMAND, '');
+
+        expect(saved).toBe('');
+        expect(harnessApiRootSetting()).toBe('');
+        expect(instance.state<string>(CHAT_HARNESS_BASE_STATE).get()).toBe('');
+        expect(payloadsOf(events, CHAT_NOTICE_EVENT)).toEqual([
+            { message: SERVER_URL_SAVED_NOTICE } satisfies NoticeEvent
+        ]);
+    });
+
+    it('reports an invalid root without changing the stored value or the cell', () => {
+        instance = composeUnit(cancelCalls);
+        const events = recordEvents(instance, [CHAT_NOTICE_EVENT]);
+        const before = instance.state<string>(CHAT_HARNESS_BASE_STATE).get();
+
+        instance.execute<string>(CHAT_HARNESS_BASE_SET_COMMAND, 'ftp://chat.lan/v1/harness');
+
+        expect(instance.state<string>(CHAT_HARNESS_BASE_STATE).get()).toBe(before);
+        expect(harnessApiRootSetting()).toBe('');
+        expect(instance.state<string>(CHAT_ERROR_STATE).get()).toContain('http(s)');
+        // The failure is the error path, not the reload notice.
+        expect(payloadsOf(events, CHAT_NOTICE_EVENT)).toEqual([]);
+    });
+
+    it('is a no-op for the value already shown', () => {
+        instance = composeUnit(cancelCalls);
+        const events = recordEvents(instance, [CHAT_NOTICE_EVENT]);
+        const before = instance.state<string>(CHAT_HARNESS_BASE_STATE).get();
+
+        instance.execute<string>(CHAT_HARNESS_BASE_SET_COMMAND, before);
+
+        expect(harnessApiRootSetting()).toBe('');
+        expect(payloadsOf(events, CHAT_NOTICE_EVENT)).toEqual([]);
     });
 });
 

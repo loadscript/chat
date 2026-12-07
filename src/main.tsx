@@ -1,4 +1,9 @@
 // React entry point for the @loadscript/chat application.
+//
+// ORDER MATTERS: the seed module runs before `./App` is evaluated. The harness
+// client resolves its API root at module load, so a Pages deployment must have
+// the chat server's default in localStorage before that import is followed.
+import './api/seed-static-api-root';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 // The vendored workstation skin: one stylesheet entry (styles/index.css) that

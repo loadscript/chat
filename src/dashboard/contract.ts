@@ -57,8 +57,8 @@
 //   settings-dialog | -backdrop | -close | -title  the configuration popup's parts
 //                                                  (components/SettingsDialog.tsx —
 //                                                  it is the package's ONLY place
-//                                                  where `chat.mode` and
-//                                                  `chat.providerBase` are edited)
+//                                                  where `chat.mode`, `chat.harnessBase`
+//                                                  and `chat.providerBase` are edited)
 // The bar's chip row is the STATUS_SLOT contributions and renders only when a plugin
 // contributes one; the build identity moved out of a chip and into the title.
 //
@@ -250,6 +250,8 @@ export type SidebarTab = 'chat' | 'agent' | 'tool' | 'settings';
 export type ChatCells = {
     mode: DashboardState<ChatMode>;
     providerBase: DashboardState<string>;
+    /** string — the ONLINE harness API root this page dials. */
+    harnessBase: DashboardState<string>;
     sessions: DashboardState<readonly ChatSession[]>;
     activeSessionId: DashboardState<string | null>;
     transcript: DashboardState<ChatTranscript>;
@@ -407,6 +409,12 @@ export type ChatPendingTurn = {
 export const CHAT_MODE_STATE = 'chat.mode';
 /** string — offline provider base (settings), '' = the deployment default. */
 export const CHAT_PROVIDER_BASE_STATE = 'chat.providerBase';
+/**
+ * string — the ONLINE harness API root (the chat server), persisted through the
+ * harness client's own setting. The value the page is *currently* dialing until a
+ * reload applies a saved edit; '' = no override, so the compiled default applies.
+ */
+export const CHAT_HARNESS_BASE_STATE = 'chat.harnessBase';
 /** readonly ChatSession[] — the sidebar history list. */
 export const CHAT_SESSIONS_STATE = 'chat.sessions';
 /** string — the open session id, null = the new-chat surface. */
@@ -631,6 +639,8 @@ export const CHAT_NOTICES_SERVICE = 'chat.notices';
 //   chat.voice.stop          void              -> void
 //   chat.mode.set            ChatMode          -> void
 //   chat.providerBase.set    string            -> void
+//   chat.harnessBase.set     string            -> string            normalized saved root
+//                                                 ('' = cleared; takes effect on reload)
 //   chat.notice.dismiss      number|void       -> number            rows left in the strip
 // Added by T5 (voice): the two voice handlers are ASYNC at the seam —
 // chat.voice.start hands back a Promise<void> (the Web Speech pre-check resolves
@@ -727,6 +737,7 @@ export const CHAT_VOICE_STOP_COMMAND = 'chat.voice.stop';
 
 export const CHAT_MODE_SET_COMMAND = 'chat.mode.set';
 export const CHAT_PROVIDER_BASE_SET_COMMAND = 'chat.providerBase.set';
+export const CHAT_HARNESS_BASE_SET_COMMAND = 'chat.harnessBase.set';
 export const CHAT_AUTOSCROLL_TOGGLE_COMMAND = 'chat.autoscroll.toggle';
 export const CHAT_COMPOSER_FOCUS_COMMAND = 'chat.composer.focus';
 /**

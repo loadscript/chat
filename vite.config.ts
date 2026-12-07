@@ -1,12 +1,15 @@
 // Vite configuration for @loadscript/chat.
 //
-// WHAT CHANGED IN THE HARNESS REBUILD (R2): the UI no longer dials absolute LAN
-// origins. It talks SAME ORIGIN to `/v1/harness`, because the companion server
-// (`@underload/chat`) answers the REST mount, the `harness.v1` WebSocket and the
-// built UI from ONE listener. The absolute-URL strategy of the previous revision
-// existed for GitHub Pages, where the static host serves no API at all; Pages is
-// gone (see MISSING-FEATURES.md in @underload/chat), so the proxy below is the
-// only routing the browser ever needs to know about.
+// TWO DEPLOYMENT SHAPES, ONE BUNDLE. In development, and when the chat server
+// serves the built UI itself, the page and the API share an origin and the
+// relative `/v1/harness` root just works (the proxy below is the dev arm). On a
+// STATIC host (GitHub Pages and the like) there is no API on the page's origin:
+// the bundle must dial the chat server's own listener, which the generic
+// `@loadscript/harness` Pages chain does not know (it targets the gateway's
+// port-5000 mount). `src/api/seed-static-api-root.ts` therefore seeds the LAN
+// chat root BEFORE the harness client resolves its root; the settings surface
+// can override it at runtime. An explicit `VITE_HARNESS_API` still wins because
+// the seeding step never overwrites a compiled root.
 import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';

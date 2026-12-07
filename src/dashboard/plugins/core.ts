@@ -40,6 +40,7 @@
 import { arrayEach } from '@presource/core';
 import type { DashboardPlugin, DashboardState } from '@rightless/dashboards';
 import { readStoredAgents, type AgentDefinition, type ToolDefinition } from '../../agents';
+import { harnessApiRoot, harnessApiRootSetting } from '../../api/harness';
 import { loadAssistantSettings, saveAssistantSettings } from '../../api/offline';
 import { isExcludedChatMessage } from '../../api/conversation';
 import type { ConversationRecord, ConversationSummary } from '../../api/conversation';
@@ -62,6 +63,7 @@ import {
     CHAT_EPOCH_SERVICE,
     CHAT_EDITING_SYSTEM_STATE,
     CHAT_ERROR_STATE,
+    CHAT_HARNESS_BASE_STATE,
     CHAT_LISTENING_STATE,
     CHAT_MODEL_STATE,
     CHAT_MODELS_STATE,
@@ -383,6 +385,13 @@ export function createCorePlugin(options: ChatPluginOptions = {}): DashboardPlug
                 CHAT_PROVIDER_BASE_STATE,
                 settings.providerBase
             );
+            // The ONLINE server root the settings surface edits. The persisted
+            // override wins; with none, the effective root is shown (the compiled
+            // LAN default in production, the page origin in dev).
+            const harnessBase: DashboardState<string> = api.state<string>(
+                CHAT_HARNESS_BASE_STATE,
+                harnessApiRootSetting() || harnessApiRoot()
+            );
             const sessions: DashboardState<readonly ChatSession[]> = api.state<
                 readonly ChatSession[]
             >(CHAT_SESSIONS_STATE, Object.freeze([]));
@@ -506,6 +515,7 @@ export function createCorePlugin(options: ChatPluginOptions = {}): DashboardPlug
             const cells: ChatCells = Object.freeze({
                 mode,
                 providerBase,
+                harnessBase,
                 sessions,
                 activeSessionId,
                 transcript,

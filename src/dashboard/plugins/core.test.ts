@@ -24,6 +24,7 @@ import {
     CHAT_EDITING_SYSTEM_STATE,
     CHAT_EPOCH_SERVICE,
     CHAT_ERROR_STATE,
+    CHAT_HARNESS_BASE_STATE,
     CHAT_LISTENING_STATE,
     CHAT_MODELS_STATE,
     CHAT_MODE_STATE,
@@ -73,6 +74,7 @@ import {
 const CHAT_STATE_IDS = [
     CHAT_MODE_STATE,
     CHAT_PROVIDER_BASE_STATE,
+    CHAT_HARNESS_BASE_STATE,
     CHAT_SESSIONS_STATE,
     CHAT_ACTIVE_SESSION_STATE,
     CHAT_TRANSCRIPT_STATE,
@@ -130,13 +132,13 @@ describe('chat core — every contract cell, registered exactly once', () => {
         vi.unstubAllGlobals();
     });
 
-    it('registers all 30 chat.* state cells', () => {
+    it('registers all 31 chat.* state cells', () => {
         instance = createTestChat();
         // Every contract cell resolves to a live cell: a missing one throws
         // `unknown-state` inside this map rather than passing silently.
         const snapshots = CHAT_STATE_IDS.map((id) => [id, instance?.state(id).get()]);
         expect(snapshots.map(([id]) => id)).toEqual([...CHAT_STATE_IDS]);
-        expect(CHAT_STATE_IDS).toHaveLength(30);
+        expect(CHAT_STATE_IDS).toHaveLength(31);
     });
 
     it('rejects a second claim of any chat cell with duplicate-state', () => {

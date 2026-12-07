@@ -26,6 +26,7 @@ import { render } from '@testing-library/react';
 import type { RenderResult } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import type { ChatMessage, ConversationSummary } from '../../api';
+import { DEFAULT_HARNESS_API_ROOT } from '../../api/defaults';
 import { createAgentDefinition, type AgentDefinition, type ToolDefinition } from '../../agents';
 import * as ids from '../contract';
 import type { ProviderLabelService } from './ModelPicker';
@@ -72,6 +73,8 @@ export type HarnessSeed = {
     /** T5 — the persisted-configuration cells the settings surface edits. */
     mode?: ids.ChatMode;
     providerBase?: string;
+    /** The online harness API root shown in Settings (see plugins/core.ts). */
+    harnessBase?: string;
     /** T5 — the skin cells StationSettings reads (they match the shell's defaults). */
     theme?: ids.DashboardTheme;
     density?: ids.DashboardDensity;
@@ -148,6 +151,7 @@ const DEFAULTS = {
     // preference, which is exactly what jsdom is).
     mode: 'online' as ids.ChatMode,
     providerBase: '',
+    harnessBase: DEFAULT_HARNESS_API_ROOT,
     theme: 'ink' as ids.DashboardTheme,
     density: 'comfortable' as ids.DashboardDensity,
     motion: 'full' as ids.DashboardMotion,
@@ -200,6 +204,7 @@ const COMMAND_RETURNS: Record<string, unknown> = {
     // T5 — the settings + skin commands, with the outputs the contract documents.
     [ids.CHAT_MODE_SET_COMMAND]: undefined,
     [ids.CHAT_PROVIDER_BASE_SET_COMMAND]: undefined,
+    [ids.CHAT_HARNESS_BASE_SET_COMMAND]: DEFAULT_HARNESS_API_ROOT,
     [ids.CHAT_NOTICE_DISMISS_COMMAND]: 0,
     [ids.UI_THEME_SET_COMMAND]: 'ink' as ids.DashboardTheme,
     [ids.UI_DENSITY_SET_COMMAND]: 'comfortable' as ids.DashboardDensity,
@@ -331,6 +336,10 @@ export function createHarness(seed: HarnessSeed = {}): Harness {
                 ids.CHAT_PROVIDER_BASE_STATE,
                 values.providerBase
             );
+            const harnessBaseCell = api.state<string>(
+                ids.CHAT_HARNESS_BASE_STATE,
+                values.harnessBase
+            );
             const themeCell = api.state<ids.DashboardTheme>(ids.UI_THEME_STATE, values.theme);
             const densityCell = api.state<ids.DashboardDensity>(
                 ids.UI_DENSITY_STATE,
@@ -380,6 +389,7 @@ export function createHarness(seed: HarnessSeed = {}): Harness {
             const publishes = new Map<string, DashboardState<unknown>>([
                 [ids.CHAT_MODE_SET_COMMAND, modeCell as unknown as DashboardState<unknown>],
                 [ids.CHAT_PROVIDER_BASE_SET_COMMAND, providerBaseCell as unknown as DashboardState<unknown>],
+                [ids.CHAT_HARNESS_BASE_SET_COMMAND, harnessBaseCell as unknown as DashboardState<unknown>],
                 [ids.UI_THEME_SET_COMMAND, themeCell as unknown as DashboardState<unknown>],
                 [ids.UI_DENSITY_SET_COMMAND, densityCell as unknown as DashboardState<unknown>],
                 [ids.UI_MOTION_SET_COMMAND, motionCell as unknown as DashboardState<unknown>]

@@ -42,6 +42,24 @@ export const Embedded = () => (
 `ChatAssistantApp` imports the workstation skin as a side effect, so an embed
 gets the styled station without a separate stylesheet import.
 
+## Online server
+
+Online mode dials the chat server's harness API root. On a GitHub Pages
+deployment the app seeds the LAN chat mount in
+[`src/api/defaults.ts`](src/api/defaults.ts)
+(`http://192.168.50.109:5181/v1/harness`) before the harness client resolves
+its root, instead of the generic `@loadscript/harness` Pages chain, which
+targets the service gateway on port 5000 — a different harness deployment.
+Same-origin deployments (the chat server serving `dist/`) and the Vite dev
+server keep their relative `/v1/harness` root.
+
+The Settings dialog's **Server URL** field overrides the compiled default. The
+value is stored in this browser (the harness client's own `api-root` setting) and
+outranks the default on the next load; a change takes effect after a reload
+because the harness client resolves one root per page and builds every REST and
+WebSocket URL from it. Set `VITE_HARNESS_API` at build time to change the
+compiled default for a different host.
+
 ## Development
 
 ```bash

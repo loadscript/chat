@@ -36,6 +36,7 @@
 // (and the gap arithmetic in it) part of the tested path instead of a mock that
 // resolves a promise.
 import { vi } from 'vitest';
+import { API_ROOT_STORAGE_KEY } from '@loadscript/harness';
 import { createChatDashboard, type ChatDashboardOptions } from '../composition';
 import type { Dashboard } from '@rightless/dashboards';
 import type { StreamSocket } from '../../api/harness-stream';
@@ -1436,7 +1437,11 @@ const ALL_KEYS = [
     TRACKED_STORAGE_KEY,
     AGENTS_STORAGE_KEY,
     TOOLS_STORAGE_KEY,
-    OFFLINE_STORAGE_KEY
+    OFFLINE_STORAGE_KEY,
+    // The online server URL lives in the HARNESS client's own setting, not the
+    // assistant settings object; a test that seeds or edits it must not leak the
+    // root into the next test.
+    API_ROOT_STORAGE_KEY
 ];
 
 /** Clear every persisted key, so a test never inherits another's settings. */

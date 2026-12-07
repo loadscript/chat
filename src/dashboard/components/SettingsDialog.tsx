@@ -6,7 +6,7 @@
 // region whose width the operator does not control and which the phone shell turns
 // into an off-canvas drawer. The dialog is host-independent: it floats over whatever
 // column is open, on desktop and on a phone, and it is the ONLY place configuration
-// is edited, so the mode/base controls can never be duplicated across surfaces.
+// is edited, so the mode/server/base controls can never be duplicated across surfaces.
 //
 // TWO EXPORTS, ONE FILE: `SettingsDialog` is the accessible chrome (backdrop, panel,
 // labelled title, close control) with NO opinion about its content and NO state of

@@ -3,10 +3,12 @@
 // WHAT THIS FILE PINNED BEFORE T3 and what changed: the theme / spacing / motion
 // groups, the palette swatch list and the two long notes (mode scope + blank-base
 // guidance) are GONE from the product, so their assertions are gone with them — this
-// file now pins a surface of exactly two controls and no prose. The half that did NOT
+// file now pins the mode selector plus the mode-specific field (the online server URL
+// or the offline provider base) and no prose. The half that did NOT
 // change is the part that matters most: every mutation goes through a command
-// (`chat.mode.set`, `chat.providerBase.set`) and never through a cell write, the mode
-// value is coerced the way the oracle's `switchMode` coerces it, and the provider base
+// (`chat.mode.set`, `chat.harnessBase.set`, `chat.providerBase.set`) and never
+// through a cell write, the mode value is coerced the way the oracle's
+// `switchMode` coerces it, and the provider base
 // keeps the RAW typed value in the cell (fluid typing, oracle 3360-3362) while the
 // command owns normalization and persistence.
 //
@@ -15,12 +17,19 @@
 // the control is driven by STATE rather than by its own DOM value.
 import { act, cleanup, fireEvent, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
+import { DEFAULT_HARNESS_API_ROOT } from '../../api/defaults';
 import {
+    CHAT_HARNESS_BASE_SET_COMMAND,
+    CHAT_HARNESS_BASE_STATE,
     CHAT_MODE_STATE,
     CHAT_PROVIDER_BASE_STATE,
     type ChatMode
 } from '../contract';
-import { StationSettings } from './StationSettings';
+import {
+    SERVER_URL_LABEL,
+    SERVER_URL_PLACEHOLDER,
+    StationSettings
+} from './StationSettings';
 import { renderWithHarness, type HarnessSeed } from './test-harness';
 
 afterEach(() => {
@@ -148,14 +157,83 @@ describe('the offline provider base', () => {
     });
 });
 
-describe('the two controls are the whole surface (R2)', () => {
-    it('renders nothing but the mode field while online', () => {
+describe('the online server URL', () => {
+    it('is absent while offline, so a field the local store never dials is not offered', () => {
+        renderWithHarness(<StationSettings />, OFFLINE_BLANK);
+
+        expect(screen.queryByTestId('harness-base-field')).toBeNull();
+        expect(screen.queryByTestId('harness-base-input')).toBeNull();
+    });
+
+    it('shows the compiled LAN default, names the field, and adds no prose', () => {
+        const view = renderWithHarness(<StationSettings />, ONLINE);
+        const field = screen.getByTestId('harness-base-field');
+        const input = screen.getByTestId('harness-base-input') as HTMLInputElement;
+
+        expect(within(field).getByText(SERVER_URL_LABEL).textContent).toBe(SERVER_URL_LABEL);
+        expect(input.value).toBe(DEFAULT_HARNESS_API_ROOT);
+        expect(input.placeholder).toBe(SERVER_URL_PLACEHOLDER);
+        expect(input.getAttribute('aria-label')).toBe('Online server URL');
+        expect(view.read<string>(CHAT_HARNESS_BASE_STATE)).toBe(DEFAULT_HARNESS_API_ROOT);
+        expect(view.callsOf(CHAT_HARNESS_BASE_SET_COMMAND)).toEqual([]);
+    });
+
+    it('keeps a typed draft local and dispatches it once on blur', () => {
+        const view = renderWithHarness(<StationSettings />, ONLINE);
+        const input = screen.getByTestId('harness-base-input') as HTMLInputElement;
+
+        fireEvent.change(input, { target: { value: 'http://chat.lan:5181/v1/harness' } });
+
+        // The harness client validates a COMPLETE root, so a half-typed value is not
+        // persisted per keystroke.
+        expect(input.value).toBe('http://chat.lan:5181/v1/harness');
+        expect(view.callsOf(CHAT_HARNESS_BASE_SET_COMMAND)).toEqual([]);
+
+        fireEvent.blur(input);
+
+        expect(view.callsOf(CHAT_HARNESS_BASE_SET_COMMAND)).toEqual([
+            'http://chat.lan:5181/v1/harness'
+        ]);
+        expect(view.read<string>(CHAT_HARNESS_BASE_STATE)).toBe(
+            'http://chat.lan:5181/v1/harness'
+        );
+    });
+
+    it('commits on Enter and does not repeat the write on the following blur', () => {
+        const view = renderWithHarness(<StationSettings />, ONLINE);
+        const input = screen.getByTestId('harness-base-input');
+
+        fireEvent.change(input, { target: { value: 'http://enter.lan:5181/v1/harness' } });
+        fireEvent.keyDown(input, { key: 'Enter' });
+        fireEvent.blur(input);
+
+        expect(view.callsOf(CHAT_HARNESS_BASE_SET_COMMAND)).toEqual([
+            'http://enter.lan:5181/v1/harness'
+        ]);
+    });
+
+    it('re-reads a saved URL configured outside the surface', () => {
+        const view = renderWithHarness(<StationSettings />, ONLINE);
+
+        act(() =>
+            view.write<string>(CHAT_HARNESS_BASE_STATE, 'http://saved.lan:5181/v1/harness')
+        );
+
+        expect((screen.getByTestId('harness-base-input') as HTMLInputElement).value).toBe(
+            'http://saved.lan:5181/v1/harness'
+        );
+        expect(view.callsOf(CHAT_HARNESS_BASE_SET_COMMAND)).toEqual([]);
+    });
+});
+
+describe('the mode and its mode-specific field are the whole surface (R2)', () => {
+    it('renders the mode and online server fields while online', () => {
         const view = renderWithHarness(<StationSettings />, ONLINE);
         const workspace = screen.getByTestId('settings-workspace');
 
         expect(
             Array.from(workspace.children).map((child) => child.getAttribute('data-testid'))
-        ).toEqual(['mode-field']);
+        ).toEqual(['mode-field', 'harness-base-field']);
         // No command has run for a surface that has not been touched.
         expect([...view.calls.keys()]).toEqual([]);
     });

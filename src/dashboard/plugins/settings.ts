@@ -1,8 +1,9 @@
-// SETTINGS plugin: the two configuration commands the settings surface drives.
+// SETTINGS plugin: the three configuration commands the settings surface drives.
 //
-// WHAT THIS PLUGIN IS (and why it is so small): the online/offline switch and the
-// single offline provider base are the whole assistant configuration
-// (api/offline.ts `AssistantSettings`). The CELLS already exist — the chat core
+// WHAT THIS PLUGIN IS (and why it is so small): the online/offline switch, the
+// online harness server URL, and the single offline provider base are the whole
+// assistant configuration (api/offline.ts `AssistantSettings` for the mode/base
+// pair; the harness client's own setting for the online root). The CELLS already exist — the chat core
 // registers `chat.mode` / `chat.providerBase`, seeds both from localStorage
 // (plugins/core.ts:360-367) and owns everything that FOLLOWS a write through its
 // own cell subscriptions:
@@ -29,11 +30,13 @@
 //
 // NO REACT, NO JSX, NO DOM. Every persisted byte goes through api/offline.ts.
 import type { DashboardPlugin } from '@rightless/dashboards';
+import { configureHarnessApiRoot, harnessApiRoot } from '../../api/harness';
 import { loadAssistantSettings, saveAssistantSettings } from '../../api/offline';
 import {
     CHAT_ACTIVITY_SERVICE,
     CHAT_CELLS_SERVICE,
     CHAT_ERROR_EVENT,
+    CHAT_HARNESS_BASE_SET_COMMAND,
     CHAT_MESSAGE_CANCEL_COMMAND,
     CHAT_MODE_SET_COMMAND,
     CHAT_NOTICE_EVENT,
@@ -49,6 +52,9 @@ import {
 // <select> describe the same vocabulary (the `ChatMode` union is the compile-time
 // half). Same discipline as plugins/theme.ts:28-30.
 const MODES: readonly ChatMode[] = Object.freeze(['online', 'offline']);
+
+/** A thrown value -> the sentence the settings surfaces print. */
+const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /**
  * Storage is best-effort HERE and loud about the failure: `saveAssistantSettings`
@@ -71,6 +77,13 @@ export const modeNotice = (mode: ChatMode): string | null =>
     mode === 'offline'
         ? 'Offline mode: conversations are stored in this browser and the provider base URL below answers for inference.'
         : null;
+
+/**
+ * The online server URL is resolved ONCE per page load by the harness client,
+ * so a saved edit cannot re-point the open station. Say so plainly instead of
+ * pretending the next request already dials the new host.
+ */
+export const SERVER_URL_SAVED_NOTICE = 'Server URL saved. Reload the page to connect to that server.';
 
 /**
  * Persist one settings snapshot in the canonical single-base form
@@ -224,8 +237,49 @@ export function createSettingsPlugin(): DashboardPlugin {
                 if (!persistedNow) reportPersistence();
             });
 
+            // ——— `chat.harnessBase.set` ————————————————————————————————————————————
+            // The ONLINE server URL. It is persisted through the harness client's own
+            // setting (`underload-harness-app:api-root`), which outranks the compiled
+            // default on the next load; the current page cannot be re-pointed because
+            // every request URL and the socket URL were built from the root resolved at
+            // module load. A successful save therefore announces the reload it needs.
+            api.command<string, string>(CHAT_HARNESS_BASE_SET_COMMAND, (raw) => {
+                const next = typeof raw === 'string' ? raw.trim() : '';
+                const current = cells.harnessBase.get();
+                // Unchanged value: no storage write and no notice.
+                if (next === current) return current;
+
+                let saved: string;
+
+                try {
+                    // Validation, normalization and persistence are the harness client's
+                    // own rules (a loopback/relative root stays relative, a trailing slash
+                    // is stripped, a scheme other than http(s) is refused).
+                    saved = configureHarnessApiRoot(next).saved;
+                } catch (error) {
+                    const message = messageOf(error);
+                    cells.error.set(message);
+                    const notice: NoticeEvent = { message };
+                    api.emit(CHAT_ERROR_EVENT, notice);
+
+                    return current;
+                }
+
+                cells.harnessBase.set(saved);
+
+                // The effective root is the module-load value. A save that differs from
+                // it (including clearing an override back to the default) only takes
+                // effect after a reload.
+                if (saved !== harnessApiRoot()) {
+                    const notice: NoticeEvent = { message: SERVER_URL_SAVED_NOTICE };
+                    api.emit(CHAT_NOTICE_EVENT, notice);
+                }
+
+                return saved;
+            });
+
             // Nothing is subscribed and no timer runs here: every consequence of these
-            // two writes is a cell subscription owned by the core/sessions/source
+            // three writes is a cell subscription owned by the core/sessions/source
             // plugins, and those drop themselves on teardown.
         }
     };

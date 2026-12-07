@@ -54,6 +54,7 @@ export type {
     ConversationStatus,
     ConversationSummary
 } from './api/conversation';
+export { DEFAULT_HARNESS_API_ROOT } from './api/defaults';
 export {
     HARNESS_CHAT_PRESET,
     harnessApiRoot,

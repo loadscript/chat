@@ -1,5 +1,6 @@
-// StationSettings — the configuration surface, now exactly TWO controls: the
-// online/offline mode switch, and (while offline) the provider base URL.
+// StationSettings — the configuration surface: the online/offline mode switch,
+// the online server URL while online, and the offline provider base URL while
+// offline.
 //
 // WHAT THIS SURFACE USED TO CARRY, and what happened to it (T3): the theme, spacing
 // and motion groups and the live palette list are gone, together with the long mode /
@@ -35,7 +36,16 @@
 // WHY THE PROVIDER FIELD IS OFFLINE-ONLY (oracle 4847): in online mode the provider
 // base is deployment configuration (../composition.ts's `providerUrl`), not operator
 // configuration — rendering it while online would offer a field the transport ignores.
+//
+// WHY THE SERVER URL FIELD IS ONLINE-ONLY: it is the harness API ROOT the online
+// transport dials. Offline mode never calls it (local storage + the configured
+// provider base), so the field belongs to the mode it configures, mirroring the
+// provider field's rule.
+import { useEffect, useRef, useState } from 'react';
+import { DEFAULT_HARNESS_API_ROOT } from '../../api/defaults';
 import {
+    CHAT_HARNESS_BASE_SET_COMMAND,
+    CHAT_HARNESS_BASE_STATE,
     CHAT_MODE_SET_COMMAND,
     CHAT_MODE_STATE,
     CHAT_PROVIDER_BASE_SET_COMMAND,
@@ -72,12 +82,48 @@ export const PROVIDER_BASE_LABEL = 'Provider base URL';
 /** A real LAN base, so the placeholder doubles as the shape of a valid value. */
 export const PROVIDER_BASE_PLACEHOLDER = 'http://192.168.50.109:8800/providers/private/v1';
 
+/**
+ * The ONLINE server field. The compiled default is the chat server's LAN mount
+ * (`api/defaults.ts`), not the generic harness chain on port 5000; the saved
+ * override always wins on the next load.
+ */
+export const SERVER_URL_LABEL = 'Server URL';
+export const SERVER_URL_PLACEHOLDER = DEFAULT_HARNESS_API_ROOT;
+
 export function StationSettings() {
     const instance = useWorkbench();
     const mode = useDashboardValue<ChatMode>(CHAT_MODE_STATE);
     const providerBase = useDashboardValue<string>(CHAT_PROVIDER_BASE_STATE);
+    const harnessBase = useDashboardValue<string>(CHAT_HARNESS_BASE_STATE);
 
     const offline = mode === 'offline';
+
+    // The server URL is committed on blur/Enter, not on every keystroke: the
+    // harness client validates a COMPLETE root and persists it, so a half-typed
+    // URL must stay a local draft. The ref is the commit guard — Enter can fire
+    // before the following blur, and the second event must not repeat the write.
+    const [serverDraft, setServerDraft] = useState<string | null>(null);
+    const serverDraftRef = useRef<string | null>(null);
+    const serverValue = serverDraft ?? harnessBase;
+
+    // A mode switch unmounts the online field; drop any stale draft with it.
+    useEffect(() => {
+        serverDraftRef.current = null;
+        setServerDraft(null);
+    }, [mode]);
+
+    const changeServer = (value: string) => {
+        serverDraftRef.current = value;
+        setServerDraft(value);
+    };
+
+    const commitServer = () => {
+        const value = serverDraftRef.current;
+        if (value === null) return;
+        serverDraftRef.current = null;
+        setServerDraft(null);
+        instance.execute<string>(CHAT_HARNESS_BASE_SET_COMMAND, value);
+    };
 
     return (
         <SettingsWorkspace>
@@ -98,12 +144,17 @@ export function StationSettings() {
                 />
             </SettingsField>
 
-            {/* The offline-only configuration: ONE base URL, because the standard
-                OpenAI-compatible routes derive beneath it (api/offline.ts:50-68). The
-                RAW value goes into the cell (fluid typing, oracle 3360-3362);
-                `chat.providerBase.set` normalizes what it persists and refreshes the
-                catalog for the new base. */}
+            {/* The online-only configuration: the harness API ROOT (the chat
+                server). The field shows the persisted override when there is one,
+                and the effective compiled root otherwise. A save is persisted by the
+                command and takes effect on the next load, because the harness client
+                resolves every REST/socket URL from one root at module load. */}
             {offline ? (
+                /* The offline-only configuration: ONE base URL, because the standard
+                   OpenAI-compatible routes derive beneath it (api/offline.ts:50-68).
+                   The RAW value goes into the cell (fluid typing, oracle 3360-3362);
+                   `chat.providerBase.set` normalizes what it persists and refreshes the
+                   catalog for the new base. */
                 <SettingsField label={PROVIDER_BASE_LABEL} testId="provider-base-field">
                     <SettingsInput
                         testId="provider-base-input"
@@ -115,7 +166,24 @@ export function StationSettings() {
                         }
                     />
                 </SettingsField>
-            ) : null}
+            ) : (
+                <SettingsField label={SERVER_URL_LABEL} testId="harness-base-field">
+                    <SettingsInput
+                        testId="harness-base-input"
+                        ariaLabel="Online server URL"
+                        placeholder={SERVER_URL_PLACEHOLDER}
+                        value={serverValue}
+                        onChange={changeServer}
+                        onBlur={commitServer}
+                        onKeyDown={(event) => {
+                            if (event.key === 'Enter') {
+                                event.preventDefault();
+                                commitServer();
+                            }
+                        }}
+                    />
+                </SettingsField>
+            )}
         </SettingsWorkspace>
     );
 }
