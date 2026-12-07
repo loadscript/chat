@@ -28,11 +28,12 @@
  * darker counterparts tuned for the light code well, and the dark values are the
  * ones the harness sheet ships.
  *
- * T2 CODE-COPY CONTROL: the button lives OUTSIDE the scrolling `<pre>` (the block
- * is `overflow:auto`), floats at the well's top-right, is keyboard reachable, and
- * swaps its copy glyph for a check via `data-copied='true'` while the shared
- * 1000 ms hold runs. The glyphs are `aria-hidden`; the button's accessible name
- * carries the state ("Copy code" / "Copied").
+ * T2 CODE-COPY CONTROL: the button lives OUTSIDE the vertically scrolling `<pre>`
+ * (the block is `overflow-x:hidden; overflow-y:auto`), floats at the well's
+ * top-right, is keyboard reachable, and swaps its copy glyph for a check via
+ * `data-copied='true'` while the shared 1000 ms hold runs. The glyphs are
+ * `aria-hidden`; the button's accessible name carries the state ("Copy code" /
+ * "Copied").
  *
  * EVERYTHING IS UNDER `.station`, like the rest of the skin, so embedding this
  * stylesheet inside a host page restyles nothing outside the station.
@@ -359,7 +360,7 @@
 /* ——— Fenced blocks ————————————————————————————————————————————————————— */
 
 /* The T2 shell. It is the positioned ancestor for the floating copy control and
-   carries the block's outer margin, because the `<pre>` itself now scrolls. */
+   carries the block's outer margin, because the `<pre>` itself scrolls vertically. */
 .station .msg__markdown .msg__code {
     position: relative;
     margin: 0 0 12px;
@@ -369,15 +370,17 @@
     margin-bottom: 0;
 }
 
-/* Fenced block. `max-height` + `overflow` is what keeps a 400-line paste from
-   turning one turn into a page; the language caption is generated content, so the
-   label never enters a text selection or a copy. The right padding leaves the
-   floating copy button its own corner without covering source text. */
+/* Fenced block. `max-height` + `overflow-y` is what keeps a 400-line paste from
+   turning one turn into a page, while `overflow-x: hidden` forbids the sideways
+   scrollbar a long line would otherwise open. The language caption is generated
+   content, so the label never enters a text selection or a copy. The right padding
+   leaves the floating copy button its own corner without covering source text. */
 .station .msg__markdown .code-block {
     max-height: 420px;
     margin: 0;
     padding: 10px 46px 10px 12px;
-    overflow: auto;
+    overflow-x: hidden;
+    overflow-y: auto;
     border: 1px solid var(--line);
     border-top: 2px solid var(--md-code-edge);
     border-radius: var(--radius-sm);
@@ -423,13 +426,17 @@
     background: none;
     color: inherit;
     font-size: inherit;
-    /* A fence is source text: it wraps nowhere, and the block above scrolls. */
-    white-space: pre;
+    /* A fence wraps: `pre-wrap` preserves the source's newlines and indentation,
+       and `anywhere`/`break-word` break a pathological unbroken token, so the
+       block never grows a horizontal scrollbar. */
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
     tab-size: 4;
 }
 
-/* Language caption. It stays sticky to the block's left edge while the source
-   scrolls horizontally, and is capped short of the copy button. */
+/* Language caption. It is anchored to the block's left edge and capped short of
+   the copy button. */
 .station .msg__markdown .code-block[data-language]::before {
     content: attr(data-language);
     position: sticky;
