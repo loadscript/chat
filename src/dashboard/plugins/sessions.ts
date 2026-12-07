@@ -379,9 +379,9 @@ export function createSessionsPlugin(options: ChatPluginOptions = {}): Dashboard
              * "clear again" must stay harmless. While the open conversation is being
              * SAVED or a REPLY is in flight the command is REFUSED: the record still
              * owns the surface, and silently abandoning a stream would strand the
-             * generation behind a null surface. The stage's "Back to overview" button
-             * mirrors both refusals by disabling itself; the command is the real
-             * authority.
+             * generation behind a null surface. The sidebar's already-selected row
+             * is the gesture that dispatches this command; the command is the real
+             * authority on both refusals.
              */
             const clearSession = (): void => {
                 if (!alive) return;

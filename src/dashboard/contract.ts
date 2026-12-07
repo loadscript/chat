@@ -672,8 +672,9 @@ export const CHAT_SESSION_RENAME_COMMAND = 'chat.session.rename';
  * `chat.session.selected` is emitted (its payload is `{ sessionId: string }`); every
  * surface reads the cells, which are authoritative. It is a NO-OP on the null surface
  * (re-adopting would wipe that surface's prompt draft) and REFUSED while a save or a
- * reply is in flight (the open record still owns the surface); the stage's "Back to
- * overview" control mirrors both refusals by disabling itself.
+ * reply is in flight (the open record still owns the surface); the sidebar's
+ * already-selected row dispatches it, and the command is the real authority on
+ * both refusals.
  */
 export const CHAT_SESSION_CLEAR_COMMAND = 'chat.session.clear';
 

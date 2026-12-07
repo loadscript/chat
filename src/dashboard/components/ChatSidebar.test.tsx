@@ -104,38 +104,38 @@ describe('the chat registry', () => {
         const view = renderWithHarness(<ChatSidebar />, SEED);
         fireEvent.click(screen.getByTestId('session-entry-conv-2').querySelector('.rail__item') as Element);
         expect(view.callsOf('chat.session.select')).toEqual(['conv-2']);
-        // Every row is a plain open: the sidebar never executes the clear, which
-        // belongs to the stage's explicit "Back to overview" control (issue 0003).
+        // A non-current row is a plain select: the clear is reserved for the
+        // already-open row.
         expect(view.callsOf('chat.session.clear')).toEqual([]);
     });
 
-    it('re-selects the OPEN row through chat.session.select, never chat.session.clear', () => {
+    it('deselects the OPEN row through chat.session.clear, never chat.session.select', () => {
         const view = renderWithHarness(<ChatSidebar />, SEED);
-        // The selected-row toggle was proposed in issue 0003 but rejected on review
-        // (F1): clicking the row that is already current must keep re-reading the
-        // record, so double-click-to-rename and Enter/F2 keep one meaning. The
-        // overview return is the stage's labeled control instead.
+        // Clicking the row that is already current returns to the null surface: the
+        // client-only clear keeps the record in the list and leaves the selection
+        // empty. Any other row stays a plain select.
         const open = screen.getByTestId('session-entry-conv-1').querySelector('.rail__item') as Element;
         fireEvent.click(open);
-        expect(view.callsOf('chat.session.select')).toEqual(['conv-1']);
-        expect(view.callsOf('chat.session.clear')).toEqual([]);
-        // The row keeps the same accessible name and the selected marker.
+        expect(view.callsOf('chat.session.clear')).toEqual([undefined]);
+        expect(view.callsOf('chat.session.select')).toEqual([]);
+        // The row keeps the same accessible name but is no longer current.
         const after = screen.getByTestId('session-entry-conv-1').querySelector('.rail__item') as Element;
         expect(after.tagName).toBe('BUTTON');
-        expect(after.getAttribute('aria-current')).toBe('true');
+        expect(after.getAttribute('aria-current')).toBeNull();
         expect(after.getAttribute('aria-label')).toBe('Open Release notes');
     });
 
-    it('keeps double-click-to-rename on the OPEN row and never clears it', () => {
+    it('keeps double-click-to-rename on the OPEN row', () => {
         const view = renderWithHarness(<ChatSidebar />, SEED);
         const open = screen.getByTestId('session-entry-conv-1').querySelector('.rail__item') as Element;
-        // Two plain clicks are two opens (the old behavior)...
+        // Two plain clicks toggle the row closed and open again (the new click
+        // meaning)...
         fireEvent.click(open);
         fireEvent.click(open);
-        // ...and the double-click gesture opens the row's inline editor instead.
+        // ...and the double-click gesture still opens the row's inline editor.
         fireEvent.doubleClick(open);
-        expect(view.callsOf('chat.session.select')).toEqual(['conv-1', 'conv-1']);
-        expect(view.callsOf('chat.session.clear')).toEqual([]);
+        expect(view.callsOf('chat.session.clear')).toEqual([undefined]);
+        expect(view.callsOf('chat.session.select')).toEqual(['conv-1']);
         const editor = screen.getByTestId('rename-entry-conv-1');
         expect(editor.getAttribute('contenteditable')).toBe('true');
         expect(editor.textContent).toBe('Release notes');
@@ -193,9 +193,15 @@ describe('the chat registry', () => {
         );
     });
 
-    it('creates a chat through chat.session.create', () => {
+    it('creates a chat through chat.session.create from the heading control', () => {
         const view = renderWithHarness(<ChatSidebar />, SEED);
-        fireEvent.click(screen.getByTestId('new-chat-button'));
+        const button = screen.getByTestId('new-chat-button');
+        // The control lives at the top right of the board heading now, not in a
+        // footer under the list.
+        expect(button.closest('.rail__heading')).not.toBeNull();
+        expect(button.closest('.rail__heading-tail')).not.toBeNull();
+        expect(document.querySelector('.rail__footer')).toBeNull();
+        fireEvent.click(button);
         expect(view.callsOf('chat.session.create')).toEqual([undefined]);
     });
 
@@ -329,13 +335,19 @@ describe('the mobile drawer', () => {
         }
     });
 
-    it('dismisses itself when the tap picked a conversation or started a chat', () => {
+    it('dismisses itself when the tap picked, closed or started a conversation', () => {
         const restore = stubViewport('mobile');
         try {
             const view = renderWithHarness(<ChatSidebar />, { ...SEED, drawerOpen: true });
             fireEvent.click(screen.getByTestId('session-entry-conv-2').querySelector('.rail__item') as Element);
             expect(view.read<boolean>(CHAT_DRAWER_OPEN_STATE)).toBe(false);
             expect(view.callsOf('chat.session.select')).toEqual(['conv-2']);
+
+            // Tapping the already-open row closes the selection and the drawer too.
+            act(() => view.write<boolean>(CHAT_DRAWER_OPEN_STATE, true));
+            fireEvent.click(screen.getByTestId('session-entry-conv-1').querySelector('.rail__item') as Element);
+            expect(view.read<boolean>(CHAT_DRAWER_OPEN_STATE)).toBe(false);
+            expect(view.callsOf('chat.session.clear')).toEqual([undefined]);
 
             act(() => view.write<boolean>(CHAT_DRAWER_OPEN_STATE, true));
             fireEvent.click(screen.getByTestId('new-chat-button'));

@@ -16,7 +16,11 @@
 // Styles come from styles/sessions.css (class vocabulary `.rail*`); nothing here
 // writes an inline style object.
 import { useState } from 'react';
-import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from 'react';
+import type {
+    KeyboardEvent as ReactKeyboardEvent,
+    MouseEvent as ReactMouseEvent,
+    ReactNode
+} from 'react';
 import { CloseIcon, EditIcon } from '../../icons';
 import { InlineEdit } from './InlineEdit';
 
@@ -37,6 +41,8 @@ export type SessionsBoardProps = {
     heading: string;
     /** Count chip beside the heading; defaults to `entries.length`. */
     count?: number;
+    /** Optional trailing control in the heading (the rail's "New chat"). */
+    headingAction?: ReactNode;
     entries: readonly BoardEntry[];
     /** Copy shown when the registry is empty (the oracle's "No chats yet."). */
     emptyLabel: string;
@@ -75,6 +81,7 @@ export type SessionsBoardProps = {
 export function SessionsBoard({
     heading,
     count,
+    headingAction,
     entries,
     emptyLabel,
     listTestId,
@@ -97,7 +104,10 @@ export function SessionsBoard({
         <>
             <div className="rail__heading">
                 <span className="rail__heading-text">{heading}</span>
-                <span className="rail__count">{headingCount}</span>
+                <span className="rail__heading-tail">
+                    <span className="rail__count">{headingCount}</span>
+                    {headingAction}
+                </span>
             </div>
 
             {entries.length === 0 ? (

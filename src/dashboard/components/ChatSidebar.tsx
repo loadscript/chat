@@ -30,6 +30,7 @@ import {
     CHAT_ACTIVE_SESSION_STATE,
     CHAT_DRAWER_OPEN_STATE,
     CHAT_SESSION_CREATE_COMMAND,
+    CHAT_SESSION_CLEAR_COMMAND,
     CHAT_SESSION_DELETE_COMMAND,
     CHAT_SESSION_RENAME_COMMAND,
     CHAT_SESSION_SELECT_COMMAND,
@@ -101,17 +102,19 @@ export function ChatSidebar() {
         writeCell(instance.state<boolean>(CHAT_DRAWER_OPEN_STATE), false);
     };
 
-    // Every row is a plain OPEN, including the row that is already current: the
-    // selected-row click must keep re-reading the record (old behavior), because
-    // double-click-to-rename and the row's Enter/F2 handlers ride the same button
-    // (SessionsBoard.tsx:163-188). Returning to the overview is the STAGE's explicit
-    // "Back to overview" control (ChatStage.tsx), not a hidden row toggle — issue
-    // 0003's resolution after the independent review (F1).
+    // Clicking the OPEN row again deselects it through `chat.session.clear` (the
+    // client-only reset that leaves the record in the sidebar). Any other row is a
+    // plain select. Double-click-to-rename and the row's Enter/F2 handlers ride the
+    // same button (SessionsBoard.tsx:163-188).
     const selectSession = (sessionId: string) => {
-        instance.execute<string>(CHAT_SESSION_SELECT_COMMAND, sessionId);
+        if (sessionId === activeSessionId) {
+            instance.execute<void>(CHAT_SESSION_CLEAR_COMMAND);
+        } else {
+            instance.execute<string>(CHAT_SESSION_SELECT_COMMAND, sessionId);
+        }
         // Selecting a conversation on a phone dismisses the drawer (oracle
-        // 3325: selectChat closes `sidebarOpen`), so the transcript is what the
-        // tap lands on.
+        // 3325: selectChat closes `sidebarOpen`), so the transcript (or the empty
+        // state after a deselect) is what the tap lands on.
         closeDrawer();
     };
 
@@ -172,9 +175,10 @@ export function ChatSidebar() {
                     (sessions.css dropped both rules with it), so the panel starts at that
                     heading.
                     One registry, so no tab strip: the body below is the conversations
-                    board plus its footer control. `role="region"` replaces the
-                    `tabpanel` role the dropped strip used to make meaningful, and it is
-                    what still names the panel now that no caption element is left. */}
+                    board with its "New chat" control in the heading. `role="region"`
+                    replaces the `tabpanel` role the dropped strip used to make
+                    meaningful, and it is what still names the panel now that no
+                    caption element is left. */}
                 <div className="rail__body" role="region" aria-label="Conversations">
                     <SessionsBoard
                         heading={COPY.conversations}
@@ -187,26 +191,26 @@ export function ChatSidebar() {
                         deleteTestId={(entry) => `session-delete-${entry.id}`}
                         renameTestId={(entry) => `session-rename-${entry.id}`}
                         selectLabel={(entry) => `Open ${entry.title}`}
+                        headingAction={
+                            <button
+                                type="button"
+                                className="btn btn--accent rail__new"
+                                aria-label={COPY.newChat}
+                                data-testid="new-chat-button"
+                                onClick={() => {
+                                    instance.execute<void, string>(CHAT_SESSION_CREATE_COMMAND);
+                                    closeDrawer();
+                                }}
+                            >
+                                {COPY.newChat}
+                            </button>
+                        }
                         onSelect={selectSession}
                         onDelete={(sessionId) => instance.execute<string>(CHAT_SESSION_DELETE_COMMAND, sessionId)}
                         onRename={(sessionId, title) =>
                             instance.execute(CHAT_SESSION_RENAME_COMMAND, { sessionId, title })
                         }
                     />
-                    <div className="rail__footer">
-                        <button
-                            type="button"
-                            className="btn btn--accent"
-                            aria-label={COPY.newChat}
-                            data-testid="new-chat-button"
-                            onClick={() => {
-                                instance.execute<void, string>(CHAT_SESSION_CREATE_COMMAND);
-                                closeDrawer();
-                            }}
-                        >
-                            {COPY.newChat}
-                        </button>
-                    </div>
                 </div>
             </div>
         </>

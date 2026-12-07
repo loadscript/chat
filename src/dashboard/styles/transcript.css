@@ -69,18 +69,6 @@
     overflow-wrap: anywhere;
 }
 
-/* The stage's optional header row (issue 0003): hosts the explicit "Back to
-   overview" control while a conversation is open. Right-aligned because it is a
-   navigation escape, not a title; the flex row keeps the button on its own line
-   above the transcript without touching the log's scroll geometry. */
-.station .stage__head {
-    display: flex;
-    flex: 0 0 auto;
-    align-items: center;
-    justify-content: flex-end;
-    padding: 0 2px;
-}
-
 /* ——— The scroll container ————————————————————————————————————————————— */
 
 .station .stream__list {

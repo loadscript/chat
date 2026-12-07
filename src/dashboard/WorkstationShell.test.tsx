@@ -432,18 +432,18 @@ describe('ChatAssistantApp', () => {
     });
 });
 
-// ——— issue 0003: the rendered overview return, across all three regions ————————
+// ——— issue 0003: deselecting across all three regions ————————————————————————
 //
-// The stage's `Back to overview` control is only a dispatch; what the operator sees
-// is every region repainting from the cells. The component harness now publishes the
-// command's observable result (the selection cell becomes null — test-harness.tsx),
-// so the three REAL region owners can be mounted together and the whole navigation
-// asserted in one rendered tree. This is the closest faithful integration available:
-// the assembled shell renders slot contributions, which the harness deliberately
-// does not register, so the trio is composed directly instead of through
-// WorkstationShell. Everything below runs against the same cells the real shell's
-// surfaces read.
-describe('returning to the overview (issue 0003, rendered state)', () => {
+// Clicking the already-open sidebar row dispatches `chat.session.clear`; what the
+// operator sees is every region repainting from the cells. The component harness
+// publishes the command's observable result (the selection cell becomes null —
+// test-harness.tsx), so the three REAL region owners can be mounted together and
+// the whole navigation asserted in one rendered tree. This is the closest faithful
+// integration available: the assembled shell renders slot contributions, which the
+// harness deliberately does not register, so the trio is composed directly instead
+// of through WorkstationShell. Everything below runs against the same cells the real
+// shell's surfaces read.
+describe('deselecting the open conversation (issue 0003, rendered state)', () => {
     it('clears the open conversation and repaints sidebar, inspector and stage', () => {
         const harness = createHarness({
             sessions: [makeSession('conv-1', 'Release notes')],
@@ -464,16 +464,15 @@ describe('returning to the overview (issue 0003, rendered state)', () => {
         const openRow = () =>
             screen.getByTestId('session-entry-conv-1').querySelector('.rail__item') as Element;
 
-        // BEFORE: the sidebar marks the open row, the inspector names it, the stage
-        // offers the add-turn control, and the escape hatch is visible.
+        // BEFORE: the sidebar marks the open row, the inspector names it, and the
+        // stage offers the add-turn control.
         expect(openRow().getAttribute('aria-current')).toBe('true');
         expect(screen.getByTestId('inspector-row-session').querySelector('dd')?.textContent).toBe(
             'Release notes'
         );
         expect(screen.getByTestId('add-message')).not.toBeNull();
-        expect(screen.getByTestId('back-to-overview')).not.toBeNull();
 
-        fireEvent.click(screen.getByTestId('back-to-overview'));
+        fireEvent.click(openRow());
 
         // The command fired once and its navigation result landed in the cell.
         expect(harness.callsOf(CHAT_SESSION_CLEAR_COMMAND)).toEqual([undefined]);
@@ -491,10 +490,9 @@ describe('returning to the overview (issue 0003, rendered state)', () => {
             'No conversation'
         );
 
-        // STAGE: the empty state is visible, the add-turn `+` is withheld on the null
-        // surface, and the return control itself is gone.
+        // STAGE: the empty state is visible, and the add-turn `+` is withheld on the
+        // null surface.
         expect(screen.getByTestId('empty-chat-state')).not.toBeNull();
         expect(screen.queryByTestId('add-message')).toBeNull();
-        expect(screen.queryByTestId('back-to-overview')).toBeNull();
     });
 });
