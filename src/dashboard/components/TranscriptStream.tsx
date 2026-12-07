@@ -22,7 +22,7 @@
 //
 // NO MARKDOWN: every body is one text node; the streaming text is the provider's
 // accumulated snapshot rendered the same way.
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MouseEvent, RefObject } from 'react';
 import type { ChatTurn } from '../contract';
 import {
@@ -72,6 +72,12 @@ const NO_COLLAPSED_TURNS: readonly number[] = [];
  * constant for it (only the streaming `-2` is exported), hence the local value.
  */
 const SYSTEM_PROMPT_DRAFT_TURN = -1;
+
+/**
+ * How long a successful system-prompt save keeps the system turn's green pulse
+ * (see `saveSystemDraft`). Exported so the component test can pin the timeout.
+ */
+export const SYSTEM_SAVE_FLASH_MS = 900;
 
 export type TranscriptStreamProps = {
     /** The stage's ref to the `[data-testid="transcript"]` scroll container. */
@@ -180,14 +186,17 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
     // One `+` at the end of the list appends a blank turn; the ROLE alternates
     // from the last conversational row (`nextChatRole`), so no second button is
     // needed. It exists only on an open, idle conversation: while a save owns
-    // the record, while a reply is in flight, while any inline editor is open,
-    // or on the new-chat surface there is no coherent row to append.
+    // the record, while a reply is in flight, while the system-prompt draft
+    // editor is open, or on the new-chat surface there is no coherent row to
+    // append. An open MESSAGE editor does NOT hide it: the freshly appended row
+    // is editable immediately, and the operator must be able to append another
+    // row without closing that editor first.
     const addRole = nextChatRole(turns.map((turn) => turn.message));
     const addVisible =
         activeSessionId !== null &&
         status === 'idle' &&
         !inFlight &&
-        !anyEditing &&
+        !editingSystem &&
         regeneratingIndex === null;
     const addMessage = () => {
         void instance.execute<void, Promise<void>>(CHAT_MESSAGE_ADD_COMMAND);
@@ -201,6 +210,11 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
     // rendering turn 0 as the system row.
     const draftRef = useRef<HTMLLIElement | null>(null);
     const draftControlsRef = useRef<HTMLDivElement | null>(null);
+    // One-shot green pulse after a successful system-prompt save. The plugin
+    // returns TRUE only when the prompt was persisted for this surface, so a
+    // failed/refused save never flashes.
+    const [systemSavedFlash, setSystemSavedFlash] = useState(false);
+    const systemFlashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
     // `draftCollapsed` is part of the revision because folding removes the strip
     // from the flow: the gate must re-measure when the row unfolds.
     const draftFloating = useStickyStrip(
@@ -231,13 +245,37 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
     const controlsShown =
         regeneratingIndex === null && (showControls ?? status !== 'saving');
 
+    // The pulse outlives the command's settle by `SYSTEM_SAVE_FLASH_MS`; an
+    // unmount clears it so no timer touches a dead component.
+    useEffect(
+        () => () => {
+            if (systemFlashTimer.current !== null) {
+                clearTimeout(systemFlashTimer.current);
+                systemFlashTimer.current = null;
+            }
+        },
+        []
+    );
+    const flashSystemSaved = useCallback(() => {
+        if (systemFlashTimer.current !== null) clearTimeout(systemFlashTimer.current);
+        setSystemSavedFlash(true);
+        systemFlashTimer.current = setTimeout(() => {
+            systemFlashTimer.current = null;
+            setSystemSavedFlash(false);
+        }, SYSTEM_SAVE_FLASH_MS);
+    }, []);
+
     const saveSystemDraft = (text: string) => {
         // `chat.system.save` takes void, so the committed DOM text is published to
         // its cell first: contract.ts registers `chat.systemDraft` as state but
         // publishes no system-draft setter command (same gap as the sidebar tab /
         // drawer cells — see the ChatSidebar header note).
         instance.state<string>(CHAT_SYSTEM_DRAFT_STATE).set(text);
-        void instance.execute<void, Promise<void>>(CHAT_SYSTEM_SAVE_COMMAND);
+        // The command's boolean says the save LANDED. Only that truthful result
+        // starts the green pulse — a refused/failed save never flashes.
+        void instance.execute<void, Promise<boolean>>(CHAT_SYSTEM_SAVE_COMMAND).then((saved) => {
+            if (saved) flashSystemSaved();
+        });
     };
 
     // The draft row's own editor opens through `chat.system.begin` (the system-prompt
@@ -250,6 +288,7 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
         <ol
             className="stream__list"
             ref={listRef}
+            data-saved={systemSavedFlash ? 'true' : 'false'}
             data-testid="transcript"
             aria-label="Transcript"
             role="log"
@@ -512,9 +551,8 @@ export function TranscriptStream({ listRef, onJumpTurnEdge, showControls }: Tran
                 conversation alternates to (`nextChatRole`), persists it, and the
                 domain plugin focuses its inline editor. Hidden whenever the record
                 is being rewritten, a reply is in flight, an editor is open, or no
-                conversation is selected. The margin-top:auto on `.stream__add`
-                docks a short transcript's control at the bottom of the free stage
-                area, exactly like the agent editor's end-of-list "+". */}
+                conversation is selected. It follows the last turn directly; it is
+                not docked to the bottom of a short transcript. */}
             {addVisible ? (
                 <li className="stream__add">
                     <button

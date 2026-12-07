@@ -30,7 +30,6 @@ import {
     CHAT_ERROR_STATE,
     CHAT_MODEL_STATE,
     CHAT_MODE_STATE,
-    CHAT_NOTICE_EVENT,
     CHAT_SESSIONS_STATE,
     CHAT_SESSION_CREATED_EVENT,
     CHAT_SESSION_SELECT_COMMAND,
@@ -46,7 +45,6 @@ import {
     type ChatMode,
     type ChatSession,
     type ChatTranscript,
-    type NoticeEvent,
     type SessionCreatedEvent,
     type TranscriptUpdatedEvent
 } from '../contract';
@@ -268,11 +266,11 @@ describe('chat.system — save on an open conversation', () => {
         const events = recordEvents(chat, [
             CHAT_SESSION_CREATED_EVENT,
             CHAT_TRANSCRIPT_UPDATED_EVENT,
-            CHAT_NOTICE_EVENT,
             CHAT_ERROR_EVENT
         ]);
 
-        await chat.execute<void, Promise<void>>(CHAT_SYSTEM_SAVE_COMMAND);
+        const saved = await chat.execute<void, Promise<boolean>>(CHAT_SYSTEM_SAVE_COMMAND);
+        expect(saved).toBe(true);
 
         // ONLINE the prompt is an agent instruction, not a message: the write is the
         // frozen-definition read that names the ENTRY agent, then the PATCH that
@@ -297,9 +295,6 @@ describe('chat.system — save on an open conversation', () => {
         expect(chat.state<string>(CHAT_STATUS_STATE).get()).toBe('idle');
         expect(payloadsOf(events, CHAT_SESSION_CREATED_EVENT)).toEqual([]);
         expect(payloadsOf(events, CHAT_TRANSCRIPT_UPDATED_EVENT)).toEqual([]);
-        expect(payloadsOf(events, CHAT_NOTICE_EVENT)).toEqual([
-            { message: 'System prompt saved.' } satisfies NoticeEvent
-        ]);
         expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([]);
         // The sidebar row is the session projection, and an instruction change moves
         // neither its title nor its turn count.
@@ -320,11 +315,11 @@ describe('chat.system — save on an open conversation', () => {
         const events = recordEvents(chat, [
             CHAT_SESSION_CREATED_EVENT,
             CHAT_TRANSCRIPT_UPDATED_EVENT,
-            CHAT_NOTICE_EVENT,
             CHAT_ERROR_EVENT
         ]);
 
-        await chat.execute<void, Promise<void>>(CHAT_SYSTEM_SAVE_COMMAND);
+        const saved = await chat.execute<void, Promise<boolean>>(CHAT_SYSTEM_SAVE_COMMAND);
+        expect(saved).toBe(true);
 
         // the leading block must land at index 0: an append would attach it at the END.
         // Offline writes go through the browser's own map, so the evidence is the map and
@@ -344,9 +339,6 @@ describe('chat.system — save on an open conversation', () => {
         expect(chat.state<string>(CHAT_STATUS_STATE).get()).toBe('idle');
         expect(payloadsOf(events, CHAT_TRANSCRIPT_UPDATED_EVENT)).toEqual([
             { sessionId: 'conv-1', turnCount: 3 } satisfies TranscriptUpdatedEvent
-        ]);
-        expect(payloadsOf(events, CHAT_NOTICE_EVENT)).toEqual([
-            { message: 'System prompt saved.' } satisfies NoticeEvent
         ]);
         expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([]);
         // The row follows the write, and its count is the STORE's, not a guess. The
@@ -368,7 +360,7 @@ describe('chat.system — save on an open conversation', () => {
         cells.systemDraft.set('Answer briefly');
         chat.execute<void, void>(CHAT_SYSTEM_BEGIN_COMMAND);
         double!.reset();
-        const events = recordEvents(chat, [CHAT_ERROR_EVENT, CHAT_NOTICE_EVENT]);
+        const events = recordEvents(chat, [CHAT_ERROR_EVENT]);
 
         await chat.execute<void, Promise<void>>(CHAT_SYSTEM_SAVE_COMMAND);
 
@@ -383,7 +375,6 @@ describe('chat.system — save on an open conversation', () => {
         expect(instructionWrites()).toHaveLength(1);
         expect(chat.state<string>(CHAT_ERROR_STATE).get()).toBe('Storage is down');
         expect(payloadsOf(events, CHAT_ERROR_EVENT)).toEqual([{ message: 'Storage is down' }]);
-        expect(payloadsOf(events, CHAT_NOTICE_EVENT)).toEqual([]);
         expect(chat.state<readonly ChatSession[]>(CHAT_SESSIONS_STATE).get()).toEqual([
             summaryFixture(RECORD_WITHOUT_PROMPT)
         ]);
@@ -510,11 +501,11 @@ describe('chat.system — save on the new-chat surface', () => {
         fetchDouble.reset();
         const events = recordEvents(chat, [
             CHAT_SESSION_CREATED_EVENT,
-            CHAT_TRANSCRIPT_UPDATED_EVENT,
-            CHAT_NOTICE_EVENT
+            CHAT_TRANSCRIPT_UPDATED_EVENT
         ]);
 
-        await chat.execute<void, Promise<void>>(CHAT_SYSTEM_SAVE_COMMAND);
+        const saved = await chat.execute<void, Promise<boolean>>(CHAT_SYSTEM_SAVE_COMMAND);
+        expect(saved).toBe(true);
 
         // Leaving the page before the first user send must not lose the edit (:3243-3258).
         // Online that is TWO calls: the preset session POST that names the model, then the
@@ -567,9 +558,6 @@ describe('chat.system — save on the new-chat surface', () => {
         // Nothing entered the transcript, so no transcript event: the surface adopted an
         // empty record and the prompt stayed in the bubble.
         expect(payloadsOf(events, CHAT_TRANSCRIPT_UPDATED_EVENT)).toEqual([]);
-        expect(payloadsOf(events, CHAT_NOTICE_EVENT)).toEqual([
-            { message: 'System prompt saved.' }
-        ]);
         expect(chat.state<string>(CHAT_MODEL_STATE).get()).toBe('zeta/turbo');
         await vi.waitFor(() => expect(chat.state<string>(CHAT_STATUS_STATE).get()).toBe('idle'));
     });

@@ -2,8 +2,8 @@
 //
 // WHAT IT SHOWS and what it never shows: rows come from the `chat.notices` feed that
 // `chat.notices` (plugins/notices.ts) fills from `chat.notice` events — "Forked 4
-// messages into a new conversation.", "System prompt saved.", the mode-switch
-// consequence from `chat.mode.set`. FAILURES are not part of this surface: the last
+// messages into a new conversation." and the mode-switch consequence from
+// `chat.mode.set`. FAILURES are not part of this surface: the last
 // error lives in `chat.error` and the stage renders it as
 // `[data-testid="error-banner"]` (ChatStage.tsx:320-324), so the two strips stay
 // disjoint and one message never appears twice.

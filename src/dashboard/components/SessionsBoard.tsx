@@ -41,7 +41,10 @@ export type SessionsBoardProps = {
     heading: string;
     /** Count chip beside the heading; defaults to `entries.length`. */
     count?: number;
-    /** Optional trailing control in the heading (the rail's "New chat"). */
+    /**
+     * Optional trailing control in the heading (the rail's "New chat"). It takes
+     * the count chip's place, so the heading never paints two separate controls.
+     */
     headingAction?: ReactNode;
     entries: readonly BoardEntry[];
     /** Copy shown when the registry is empty (the oracle's "No chats yet."). */
@@ -105,8 +108,7 @@ export function SessionsBoard({
             <div className="rail__heading">
                 <span className="rail__heading-text">{heading}</span>
                 <span className="rail__heading-tail">
-                    <span className="rail__count">{headingCount}</span>
-                    {headingAction}
+                    {headingAction ?? <span className="rail__count">{headingCount}</span>}
                 </span>
             </div>
 

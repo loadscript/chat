@@ -17,7 +17,8 @@
  *   .rail__body              the tab panel, the rail's own scroll area
  *   .rail__heading .rail__heading-text .rail__heading-tail .rail__count
  *                            list heading + count chip + trailing controls
- *   .rail__new               the heading's "New chat" control
+ *   .rail__new               the heading's "New chat" control; it REPLACES the
+ *                            count chip, so the heading carries one control only
  *   .rail__list .rail__entry the row list + one positioned row (session-entry-*)
  *   .rail__item--static      read-only row (the Tool tab has no select command id)
  *   .rail__actions .rail__ghost .rail__ghost--danger  the OVERLAID controls

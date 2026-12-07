@@ -11,8 +11,8 @@
 //
 // ORDER (NoticeStrip first, then ChatStage): a consequence row reads best ABOVE
 // the log it describes — the strip reports "Forked 4 messages into a new
-// conversation." / "System prompt saved." / the mode-switch consequence, all of
-// which explain what just happened to the transcript below. The actionable
+// conversation." / the mode-switch consequence, all of which explain what just
+// happened to the transcript below. The actionable
 // failure stays where it was: `chat.error` renders INSIDE ChatStage, between the
 // log and the composer (ChatStage.tsx:317-324), so a retry can be typed without
 // the banner covering the transcript. The two strips are disjoint by contract —

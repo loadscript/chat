@@ -624,7 +624,10 @@ export const CHAT_NOTICES_SERVICE = 'chat.notices';
 //                                                 excluded from model context until typed)
 //   chat.turn.toggle         number            -> void                collapse expand
 //   chat.system.begin        void              -> void
-//   chat.system.save         void              -> Promise<void>
+//   chat.system.save         void              -> Promise<boolean>    true = persisted
+//                                                 for the surface that committed it;
+//                                                 the view pulses the system turn green
+//                                                 on true (no notice row)
 //   chat.system.cancel       void              -> void
 //   chat.draft.set           string            -> void
 //   chat.model.set           string            -> void

@@ -24,7 +24,7 @@ import {
     type ChatTurn
 } from '../contract';
 import { COPY_FEEDBACK_MS } from '../copy';
-import { TranscriptStream } from './TranscriptStream';
+import { TranscriptStream, SYSTEM_SAVE_FLASH_MS } from './TranscriptStream';
 import { makeTurn, renderWithHarness } from './test-harness';
 
 afterEach(() => {
@@ -284,6 +284,32 @@ describe('system prompt draft collapse (issue 0001)', () => {
         expect(screen.getByTestId('system-prompt-preview').textContent).toBe(
             'Typed while editing.'
         );
+    });
+});
+
+describe('system prompt save feedback', () => {
+    it('pulses the system turn green after a successful save and clears the flag', async () => {
+        vi.useFakeTimers();
+        renderWithHarness(<TranscriptStream />, {
+            ...providerSeed,
+            systemDraft: 'Be terse.',
+            editingSystem: true
+        });
+        const editor = screen.getByTestId('system-prompt-value');
+        const list = screen.getByTestId('transcript');
+
+        editor.textContent = 'Persisted prompt';
+        fireEvent.blur(editor);
+        // The save command resolves true (test-harness), which starts the pulse.
+        await act(async () => {
+            await Promise.resolve();
+        });
+        expect(list.getAttribute('data-saved')).toBe('true');
+
+        act(() => {
+            vi.advanceTimersByTime(SYSTEM_SAVE_FLASH_MS);
+        });
+        expect(list.getAttribute('data-saved')).toBe('false');
     });
 });
 
@@ -697,7 +723,7 @@ describe('the add-turn control', () => {
         expect(screen.queryByTestId('add-message')).toBeNull();
     });
 
-    it('is absent while saving, sending/streaming or editing', () => {
+    it('is absent while saving or sending/streaming, but stays while a row editor is open', () => {
         const turns = [makeTurn(0, 'user', 'question')];
         const saving = renderWithHarness(<TranscriptStream />, {
             ...active,
@@ -730,7 +756,27 @@ describe('the add-turn control', () => {
             turns,
             editingIndex: 0
         });
-        expect(editing.queryByTestId('add-message')).toBeNull();
+        // The open editor belongs to the row the previous `+` just appended; it
+        // must not hide the control that appends the next one.
+        expect(editing.getByTestId('add-message')).not.toBeNull();
+    });
+
+    it('can be clicked repeatedly while an added row is still being edited', () => {
+        const view = renderWithHarness(<TranscriptStream />, {
+            ...active,
+            turns: [makeTurn(0, 'user', 'question')],
+            editingIndex: 0
+        });
+
+        fireEvent.click(screen.getByTestId('add-message'));
+        fireEvent.click(screen.getByTestId('add-message'));
+        fireEvent.click(screen.getByTestId('add-message'));
+
+        expect(view.callsOf(CHAT_MESSAGE_ADD_COMMAND)).toEqual([
+            undefined,
+            undefined,
+            undefined
+        ]);
     });
 
     it('appears again when the surface returns to idle', () => {

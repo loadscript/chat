@@ -196,10 +196,12 @@ describe('the chat registry', () => {
     it('creates a chat through chat.session.create from the heading control', () => {
         const view = renderWithHarness(<ChatSidebar />, SEED);
         const button = screen.getByTestId('new-chat-button');
-        // The control lives at the top right of the board heading now, not in a
-        // footer under the list.
+        // The control lives at the top right of the board heading now, in the count
+        // chip's place: one control, not a count plus a separate button.
         expect(button.closest('.rail__heading')).not.toBeNull();
         expect(button.closest('.rail__heading-tail')).not.toBeNull();
+        expect(document.querySelector('.rail__count')).toBeNull();
+        expect(button.closest('.rail__heading-tail')?.querySelectorAll('button, .rail__count')).toHaveLength(1);
         expect(document.querySelector('.rail__footer')).toBeNull();
         fireEvent.click(button);
         expect(view.callsOf('chat.session.create')).toEqual([undefined]);

@@ -34,7 +34,6 @@ import {
     CHAT_CELLS_SERVICE,
     CHAT_EPOCH_SERVICE,
     CHAT_ERROR_EVENT,
-    CHAT_NOTICE_EVENT,
     CHAT_SESSION_CREATED_EVENT,
     CHAT_SYSTEM_BEGIN_COMMAND,
     CHAT_SYSTEM_CANCEL_COMMAND,
@@ -84,25 +83,29 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
              * next so a failed persist keeps it, and only then does the persist
              * branch run. A blank commit clears the draft and issues NO request
              * (the storage layer rejects an empty system message).
+             *
+             * Resolves true ONLY when the prompt was persisted for the surface
+             * that committed it. The view uses that truthful result to pulse the
+             * system turn green instead of raising a "saved" notice window.
              */
-            const saveSystemPrompt = async (): Promise<void> => {
-                if (!alive) return;
+            const saveSystemPrompt = async (): Promise<boolean> => {
+                if (!alive) return false;
                 const text = cells.systemDraft.get().trim();
                 const sessionId = cells.activeSessionId.get();
                 cells.editingSystem.set(false);
                 cells.systemDraft.set(text);
-                if (!text) return;
+                if (!text) return false;
                 // A live regeneration owns the transcript: offline this save is a
                 // whole-history PUT, so committing it now would be silently reverted
                 // by the regeneration's completion write (the same lost-update race
                 // the transcript commands guard against). The draft text stays for a
                 // retry once the regeneration settles.
-                if (isRegenerating(cells)) return;
+                if (isRegenerating(cells)) return false;
                 // The prompt PUT/create owns the conversation until it settles: a
                 // second edit or a send must not race it and overwrite the history
                 // the prompt is being prepended to (:3230, and the matching
                 // `savingSystemPrompt()` guard in the send pipeline).
-                if (activity.isBusy('saving')) return;
+                if (activity.isBusy('saving')) return false;
 
                 // EPOCH GUARD: the persist belongs to the namespace at COMMIT time.
                 // A switch during the save moves the surface to the other namespace;
@@ -126,6 +129,7 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
                 //   - a busy conversation answers 409, and the rejection below
                 //     surfaces the harness's own sentence in the banner rather than
                 //     queueing an edit the run would ignore.
+                let saved = false;
                 if (mode === 'online') {
                     try {
                         let conversationId = sessionId;
@@ -143,8 +147,8 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
                             );
 
                             conversationId = created.conversationId;
-                            if (!alive) return;
-                            if (!epoch.namespaceCurrent(guard)) return;
+                            if (!alive) return false;
+                            if (!epoch.namespaceCurrent(guard)) return false;
                             cells.sessions.set((previous) =>
                                 mergeSummary(previous, summaryFromRecord(created))
                             );
@@ -162,17 +166,16 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
                             cells.activeSessionId.set(created.conversationId);
                         } else {
                             await store.setSystemPrompt?.(conversationId, text);
-                            if (!alive) return;
-                            if (!epoch.namespaceCurrent(guard)) return;
+                            if (!alive) return false;
+                            if (!epoch.namespaceCurrent(guard)) return false;
                         }
 
                         // The committed text stays visible as the draft bubble (see
                         // the note above), the editor closes, and only the failure
-                        // banner clears.
+                        // banner clears. No notice row: the view pulses the system
+                        // turn green from this command's truthful result instead.
                         cells.error.set('');
-                        const notice: NoticeEvent = { message: 'System prompt saved.' };
-
-                        api.emit(CHAT_NOTICE_EVENT, notice);
+                        saved = true;
                     } catch (reason) {
                         if (alive && epoch.namespaceCurrent(guard)) {
                             const message = readableFailure(reason);
@@ -186,7 +189,7 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
                         if (alive && epoch.namespaceCurrent(guard)) activity.end('saving');
                     }
 
-                    return;
+                    return saved;
                 }
 
                 try {
@@ -213,8 +216,8 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
                                 : { systemPrompt: text }
                         );
                     }
-                    if (!alive) return;
-                    if (!epoch.namespaceCurrent(guard)) return;
+                    if (!alive) return false;
+                    if (!epoch.namespaceCurrent(guard)) return false;
 
                     const frozen: readonly ChatMessage[] = Object.freeze([...record.messages]);
                     const summary = summaryFromRecord(record);
@@ -226,6 +229,7 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
                     const sameSurface =
                         cells.activeSessionId.get() === sessionId &&
                         cells.systemDraft.get() === text;
+                    saved = sameSurface;
                     if (sameSurface) {
                         // Same surface: adopt the canonical record, and the draft is
                         // now persisted, so it and its editor clear — the system turn
@@ -260,8 +264,6 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
                         turnCount: frozen.length
                     };
                     api.emit(CHAT_TRANSCRIPT_UPDATED_EVENT, updated);
-                    const notice: NoticeEvent = { message: 'System prompt saved.' };
-                    api.emit(CHAT_NOTICE_EVENT, notice);
                 } catch (reason) {
                     // A switch during the persist: the new namespace's banner must
                     // not receive the stale failure. Otherwise keep the typed prompt
@@ -280,6 +282,8 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
                     // leave `chat.status` at 'idle' during a live save.
                     if (alive && epoch.namespaceCurrent(guard)) activity.end('saving');
                 }
+
+                return saved;
             };
 
             api.command<void, void>(CHAT_SYSTEM_BEGIN_COMMAND, () => {
@@ -290,7 +294,7 @@ export function createSystemPromptPlugin(options: ChatPluginOptions = {}): Dashb
                 cells.editingSystem.set(true);
             });
 
-            api.command<void, Promise<void>>(CHAT_SYSTEM_SAVE_COMMAND, () => saveSystemPrompt());
+            api.command<void, Promise<boolean>>(CHAT_SYSTEM_SAVE_COMMAND, () => saveSystemPrompt());
 
             api.command<void, void>(CHAT_SYSTEM_CANCEL_COMMAND, () => {
                 // Abandon the EDITOR only. The saved draft text is untouched — the
