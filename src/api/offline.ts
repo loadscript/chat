@@ -228,8 +228,8 @@ export const upsertLocalConversation = (record: ConversationRecord): Conversatio
 const LOCAL_DEFAULT_MODEL = '';
 
 // Title rule mirrored from the server handler (chat-assistant.ts):
-// first LINE (trimmed) of the first user turn, capped at 80 chars
-// (77 + "..."), "New conversation" when no user turn contributes a title.
+// first LINE (trimmed) of the first user turn, with NO length cap,
+// "New conversation" when no user turn contributes a title.
 // BLANK user placeholders (an added-but-untyped turn) are skipped: persisting
 // one must never rename the conversation.
 const localTitleFromMessages = (messages: ChatMessage[]): string => {
@@ -237,8 +237,7 @@ const localTitleFromMessages = (messages: ChatMessage[]): string => {
         (message) => message.role === 'user' && message.content.trim().length > 0
     );
     const firstLine = (firstUser?.content.trim().split('\n', 1)[0] ?? '').trim();
-    const title = firstLine || 'New conversation';
-    return title.length > 80 ? `${title.slice(0, 77)}...` : title;
+    return firstLine || 'New conversation';
 };
 
 // Message role whitelist (the server accepts exactly these three roles).

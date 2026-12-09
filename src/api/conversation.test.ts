@@ -11,7 +11,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
     CONVERSATION_POLL_INTERVAL_MS,
-    CONVERSATION_TITLE_MAX_CHARS,
     DEFAULT_CONVERSATION_TITLE,
     TRACKED_CONVERSATIONS_KEY,
     TRACKED_CONVERSATION_NAMESPACES_KEY,
@@ -40,13 +39,12 @@ describe('the title rule (identical to the pre-rebuild server)', () => {
         ).toBe('First line');
     });
 
-    it('trims and caps at 80 characters, with an ellipsis', () => {
+    it('trims and keeps the full first line, with no length cap', () => {
         const long = 'x'.repeat(200);
         const title = deriveConversationTitle([{ role: 'user', content: long }]);
 
-        expect(title.length).toBe(CONVERSATION_TITLE_MAX_CHARS);
-        expect(title).toBe(`${'x'.repeat(77)}...`);
-        expect(title.length).toBeLessThanOrEqual(200);
+        expect(title.length).toBe(200);
+        expect(title).toBe(long);
     });
 
     it('falls back to the default title when no user turn contributes one', () => {

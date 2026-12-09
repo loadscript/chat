@@ -362,7 +362,7 @@ describe('dropped PDF documents become filename chips', () => {
 });
 
 describe('limits, removal and synchronization', () => {
-    it('rejects the batch at the harness count limit before inserting a marker', () => {
+    it('accepts a batch beyond the old harness count limit', () => {
         const full = [1, 2, 3, 4].map((index) => makeAttachment(`[Image ${index}]`));
         const view = renderWithHarness(<ComposerDeck />, {
             ...SEED,
@@ -376,14 +376,11 @@ describe('limits, removal and synchronization', () => {
             getData: () => ''
         });
 
-        expect(view.read<readonly unknown[]>(CHAT_ATTACHMENTS_STATE)).toHaveLength(4);
-        expect(view.read<string>(CHAT_DRAFT_STATE)).toBe('Already full ');
-        expect(screen.getByTestId('composer-attachment-error').textContent).toBe(
-            'At most 4 files can be attached to one message (4 already attached).'
-        );
+        expect(view.read<readonly unknown[]>(CHAT_ATTACHMENTS_STATE)).toHaveLength(5);
+        expect(screen.queryByTestId('composer-attachment-error')).toBeNull();
     });
 
-    it('rejects a per-file oversize before adding a marker', () => {
+    it('accepts a per-file oversize (no upload byte cap)', () => {
         const view = renderWithHarness(<ComposerDeck />, { ...SEED, draft: 'Too big ' });
         const oversized = new File([new Uint8Array([1])], 'huge.png', { type: 'image/png' });
         Object.defineProperty(oversized, 'size', { configurable: true, value: 4 * 1024 * 1024 + 1 });
@@ -394,11 +391,8 @@ describe('limits, removal and synchronization', () => {
             getData: () => ''
         });
 
-        expect(view.read<readonly unknown[]>(CHAT_ATTACHMENTS_STATE)).toEqual([]);
-        expect(view.read<string>(CHAT_DRAFT_STATE)).toBe('Too big ');
-        expect(screen.getByTestId('composer-attachment-error').textContent).toBe(
-            '"huge.png" is 4 MiB, above the 4 MiB per-file limit.'
-        );
+        expect(view.read<readonly unknown[]>(CHAT_ATTACHMENTS_STATE)).toHaveLength(1);
+        expect(screen.queryByTestId('composer-attachment-error')).toBeNull();
     });
 
     it('removes the chip, its first marker and revokes its preview URL', async () => {

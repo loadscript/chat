@@ -527,8 +527,8 @@ export const CONVERSATION_POLL_INTERVAL_MS = 2000;
 // ---------------------------------------------------------------------------
 //
 // The rule BOTH the old gateway server and the offline store use: the first
-// LINE (trimmed) of the first user turn, capped at 80 characters (77 + "..."),
-// and "New conversation" when nothing contributes a title.
+// LINE (trimmed) of the first user turn, with NO length cap, and
+// "New conversation" when nothing contributes a title.
 //
 // It lives here because ONLINE mode now needs it too: a harness session's title
 // is supplied at creation (`POST /sessions {title}`) — the server never derives
@@ -538,7 +538,6 @@ export const CONVERSATION_POLL_INTERVAL_MS = 2000;
 // copy (api/offline.ts `localTitleFromMessages`) so its behavior stays
 // byte-identical to the pre-rebuild build (R3).
 export const DEFAULT_CONVERSATION_TITLE = 'New conversation';
-export const CONVERSATION_TITLE_MAX_CHARS = 80;
 
 export const deriveConversationTitle = (messages: readonly ChatMessage[]): string => {
     // A blank user placeholder (an added-but-untyped turn) must not rename the
@@ -547,11 +546,6 @@ export const deriveConversationTitle = (messages: readonly ChatMessage[]): strin
         (message) => message.role === 'user' && message.content.trim().length > 0
     );
     const firstLine = (firstUser?.content.trim().split('\n', 1)[0] ?? '').trim();
-    const title = firstLine || DEFAULT_CONVERSATION_TITLE;
 
-    // The harness caps a session title at 200 chars; the UI's own cap of 80 is
-    // the tighter bound, so the value is always acceptable on both transports.
-    return title.length > CONVERSATION_TITLE_MAX_CHARS
-        ? `${title.slice(0, CONVERSATION_TITLE_MAX_CHARS - 3)}...`
-        : title;
+    return firstLine || DEFAULT_CONVERSATION_TITLE;
 };
