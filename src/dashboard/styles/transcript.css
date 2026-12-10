@@ -23,7 +23,9 @@
  *   .msg__text--edit         the same bubble while it is the contentEditable editor
  *   .msg__placeholder        the muted "Empty message — click to edit" hint inside
  *                            an empty, editable bubble (issue 0002)
- *   .msg__jump .msg__actions .msg__ghost   the strip's icon-button groups
+ *   .msg__jump .msg__mid .msg__actions .msg__ghost   the strip's icon-button
+ *                            groups (scroll chevrons / centered regenerate /
+ *                            copy+fork)
  *   .msg__preload            T3 System-block preload-source toggle (shared by the
  *                            draft and persisted system headers; data-armed /
  *                            data-preloaded drive its accent states)
@@ -423,9 +425,28 @@
 }
 
 .station .msg__jump,
-.station .msg__actions {
+.station .msg__actions,
+.station .msg__mid {
     display: flex;
     gap: 2px;
+}
+
+/* The strip has three slots: jump (left), regenerate (middle), actions (right).
+   Both side slots grow by the SAME amount, so the middle slot is centered in
+   the strip no matter how many buttons either side happens to render (the fork
+   control disappears in ONLINE mode; the jump pair disappears without a target). */
+.station .msg__jump {
+    flex: 1;
+}
+
+.station .msg__mid {
+    flex: 0 0 auto;
+    justify-content: center;
+}
+
+.station .msg__actions {
+    flex: 1;
+    justify-content: flex-end;
 }
 
 .station .msg__ghost {

@@ -625,10 +625,10 @@ export function MessageTurn({
                 />
             ) : null}
 
-            {/* Trailing controls: the section chevrons (left edge) and copy/fork
-                (glued right). The strip is the turn's LAST child, so its natural
-                slot is flush with the turn's bottom edge — the invariant
-                `controlsShouldFloat` measures against. */}
+            {/* Trailing controls: the section chevrons (left edge), regenerate
+                (centered), and copy/fork (glued right). The strip is the turn's
+                LAST child, so its natural slot is flush with the turn's bottom
+                edge — the invariant `controlsShouldFloat` measures against. */}
             {controlsVisible ? (
                 <div
                     ref={stripRef}
@@ -664,6 +664,34 @@ export function MessageTurn({
                             </>
                         ) : null}
                     </span>
+                    {/* W3: replace-only regeneration — assistant replies only.
+                        The target must exist and be an assistant row, so the
+                        control simply is not rendered for user/system turns;
+                        `chat.message.regenerate` re-checks programmatically. It
+                        sits in the strip's own middle slot (centered between the
+                        section chevrons and copy/fork), greys out under the same
+                        one-edit/save rules, and its command is refused while any
+                        generation is in flight. */}
+                    {role === 'assistant' ? (
+                        <span className="msg__mid">
+                            <button
+                                type="button"
+                                className="msg__ghost"
+                                disabled={greyed}
+                                aria-label="Regenerate message"
+                                title="Regenerate message"
+                                data-testid={`regenerate-message-${index}`}
+                                onClick={() =>
+                                    instance.execute<number, Promise<void>>(
+                                        CHAT_MESSAGE_REGENERATE_COMMAND,
+                                        index
+                                    )
+                                }
+                            >
+                                <RefreshIcon size={14} />
+                            </button>
+                        </span>
+                    ) : null}
                     <span className="msg__actions" role="group" aria-label="Message actions">
                         <button
                             type="button"
@@ -681,31 +709,6 @@ export function MessageTurn({
                         >
                             {messageCopy.copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
                         </button>
-                        {/* W3: replace-only regeneration — assistant replies only.
-                            The target must exist and be an assistant row, so the
-                            control simply is not rendered for user/system turns;
-                            `chat.message.regenerate` re-checks programmatically. It
-                            lives in this expanded strip with copy/fork, greys out
-                            under the same one-edit/save rules, and its command is
-                            refused while any generation is in flight. */}
-                        {role === 'assistant' ? (
-                            <button
-                                type="button"
-                                className="msg__ghost"
-                                disabled={greyed}
-                                aria-label="Regenerate message"
-                                title="Regenerate message"
-                                data-testid={`regenerate-message-${index}`}
-                                onClick={() =>
-                                    instance.execute<number, Promise<void>>(
-                                        CHAT_MESSAGE_REGENERATE_COMMAND,
-                                        index
-                                    )
-                                }
-                            >
-                                <RefreshIcon size={14} />
-                            </button>
-                        ) : null}
                         {/* Forking spans the persisted interval from this message;
                             a system prompt has no interval to fork.
                             ONLINE hides it too: the harness server cannot seed a new
