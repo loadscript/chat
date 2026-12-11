@@ -173,7 +173,7 @@ describe('the online server URL', () => {
         expect(within(field).getByText(SERVER_URL_LABEL).textContent).toBe(SERVER_URL_LABEL);
         expect(input.value).toBe(DEFAULT_HARNESS_API_ROOT);
         expect(input.placeholder).toBe(SERVER_URL_PLACEHOLDER);
-        expect(input.getAttribute('aria-label')).toBe('Online server URL');
+        expect(input.getAttribute('aria-label')).toBe('Chat server URL');
         expect(view.read<string>(CHAT_HARNESS_BASE_STATE)).toBe(DEFAULT_HARNESS_API_ROOT);
         expect(view.callsOf(CHAT_HARNESS_BASE_SET_COMMAND)).toEqual([]);
     });
@@ -182,20 +182,20 @@ describe('the online server URL', () => {
         const view = renderWithHarness(<StationSettings />, ONLINE);
         const input = screen.getByTestId('harness-base-input') as HTMLInputElement;
 
-        fireEvent.change(input, { target: { value: 'http://chat.lan:5181/v1/harness' } });
+        fireEvent.change(input, { target: { value: 'http://chat.lan:5182/v1/harness' } });
 
         // The harness client validates a COMPLETE root, so a half-typed value is not
         // persisted per keystroke.
-        expect(input.value).toBe('http://chat.lan:5181/v1/harness');
+        expect(input.value).toBe('http://chat.lan:5182/v1/harness');
         expect(view.callsOf(CHAT_HARNESS_BASE_SET_COMMAND)).toEqual([]);
 
         fireEvent.blur(input);
 
         expect(view.callsOf(CHAT_HARNESS_BASE_SET_COMMAND)).toEqual([
-            'http://chat.lan:5181/v1/harness'
+            'http://chat.lan:5182/v1/harness'
         ]);
         expect(view.read<string>(CHAT_HARNESS_BASE_STATE)).toBe(
-            'http://chat.lan:5181/v1/harness'
+            'http://chat.lan:5182/v1/harness'
         );
     });
 
@@ -203,12 +203,12 @@ describe('the online server URL', () => {
         const view = renderWithHarness(<StationSettings />, ONLINE);
         const input = screen.getByTestId('harness-base-input');
 
-        fireEvent.change(input, { target: { value: 'http://enter.lan:5181/v1/harness' } });
+        fireEvent.change(input, { target: { value: 'http://enter.lan:5182/v1/harness' } });
         fireEvent.keyDown(input, { key: 'Enter' });
         fireEvent.blur(input);
 
         expect(view.callsOf(CHAT_HARNESS_BASE_SET_COMMAND)).toEqual([
-            'http://enter.lan:5181/v1/harness'
+            'http://enter.lan:5182/v1/harness'
         ]);
     });
 
@@ -216,11 +216,11 @@ describe('the online server URL', () => {
         const view = renderWithHarness(<StationSettings />, ONLINE);
 
         act(() =>
-            view.write<string>(CHAT_HARNESS_BASE_STATE, 'http://saved.lan:5181/v1/harness')
+            view.write<string>(CHAT_HARNESS_BASE_STATE, 'http://saved.lan:5182/v1/harness')
         );
 
         expect((screen.getByTestId('harness-base-input') as HTMLInputElement).value).toBe(
-            'http://saved.lan:5181/v1/harness'
+            'http://saved.lan:5182/v1/harness'
         );
         expect(view.callsOf(CHAT_HARNESS_BASE_SET_COMMAND)).toEqual([]);
     });

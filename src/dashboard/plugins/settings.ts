@@ -1,9 +1,10 @@
 // SETTINGS plugin: the three configuration commands the settings surface drives.
 //
 // WHAT THIS PLUGIN IS (and why it is so small): the online/offline switch, the
-// online harness server URL, and the single offline provider base are the whole
+// online CHAT SERVER URL, and the single offline provider base are the whole
 // assistant configuration (api/offline.ts `AssistantSettings` for the mode/base
-// pair; the harness client's own setting for the online root). The CELLS already exist — the chat core
+// pair; the CHAT-OWNED `chat-assistant:api-root` setting for the online root —
+// `api/chat-root.ts`, never the generic harness key). The CELLS already exist — the chat core
 // registers `chat.mode` / `chat.providerBase`, seeds both from localStorage
 // (plugins/core.ts:360-367) and owns everything that FOLLOWS a write through its
 // own cell subscriptions:
@@ -31,7 +32,7 @@
 // NO REACT, NO JSX, NO DOM. Every persisted byte goes through api/offline.ts.
 import type { DashboardPlugin } from '@rightless/dashboards';
 import type { ChatRuntime } from '../runtime';
-import { configureHarnessApiRoot, harnessApiRoot } from '../../api/harness';
+import { configureHarnessApiRoot, harnessApiRootSetting } from '../../api/harness';
 import { loadAssistantSettings, saveAssistantSettings } from '../../api/offline';
 import {
     CHAT_ACTIVITY_SERVICE,
@@ -81,11 +82,36 @@ export const modeNotice = (mode: ChatMode): string | null =>
         : null;
 
 /**
- * The online server URL is resolved ONCE per page load by the harness client,
- * so a saved edit cannot re-point the open station. Say so plainly instead of
+ * The online CHAT server URL is pinned once per page load by the bootstrap, so a
+ * saved edit cannot re-point the open station. Say so plainly instead of
  * pretending the next request already dials the new host.
  */
-export const SERVER_URL_SAVED_NOTICE = 'Server URL saved. Reload the page to connect to that server.';
+export const SERVER_URL_SAVED_NOTICE = 'Chat server URL saved. Reload the page to connect to that server.';
+
+/**
+ * The blank-commit counterpart of `SERVER_URL_SAVED_NOTICE`. A blank commit is a
+ * RESET, never a save: the command removes `chat-assistant:api-root` only (the
+ * generic key is never touched) and returns the setting to automatic resolution.
+ * Used when the root a reload would resolve is the root this page already dials,
+ * so the notice must not claim a reload the operator does not need.
+ */
+export const SERVER_URL_RESET_NOTICE = 'Chat server URL reset to automatic.';
+
+/**
+ * The reset sentence for the case where the post-reload automatic root DIFFERS
+ * from the pinned one (e.g. removing a LAN override on a static host falls back
+ * to the LAN default): the reset is persisted now, but only a reload dials it.
+ */
+export const SERVER_URL_RESET_RELOAD_NOTICE =
+    'Chat server URL reset to automatic. Reload the page to connect to the automatic server.';
+
+/**
+ * A blank commit with no stored override has nothing to clear: the page has been
+ * resolving automatically all along. Say that instead of reusing the save notice
+ * ("Chat server URL saved") or announcing a reload that changes nothing.
+ */
+export const SERVER_URL_ALREADY_AUTOMATIC_NOTICE =
+    'No chat server URL is saved; this page already uses the automatic server.';
 
 /**
  * Persist one settings snapshot in the canonical single-base form
@@ -248,24 +274,37 @@ export function createSettingsPlugin(): DashboardPlugin {
             });
 
             // ——— `chat.harnessBase.set` ————————————————————————————————————————————
-            // The ONLINE server URL. It is persisted through the harness client's own
-            // setting (`underload-harness-app:api-root`), which outranks the compiled
-            // default on the next load; the current page cannot be re-pointed because
-            // every request URL and the socket URL were built from the root resolved at
-            // module load. A successful save therefore announces the reload it needs.
+            // The ONLINE CHAT SERVER URL. It is persisted through the chat-owned
+            // setting (`chat-assistant:api-root`) — never the generic
+            // `underload-harness-app:api-root` — and outranks the compiled default
+            // on the next load; the current page cannot be re-pointed because the
+            // transport was pinned once at bootstrap. A successful SAVE announces
+            // the reload it needs; a BLANK commit is a RESET and announces the
+            // automatic root instead of pretending something was saved.
             api.command<string, string>(CHAT_HARNESS_BASE_SET_COMMAND, (raw) => {
                 const next = typeof raw === 'string' ? raw.trim() : '';
                 const current = cells.harnessBase.get();
                 // Unchanged value: no storage write and no notice.
                 if (next === current) return current;
 
-                let saved: string;
+                // Read BEFORE the write so the notice can distinguish a real reset
+                // (a chat-owned override is removed) from a blank commit on a page
+                // that has been resolving automatically all along. Only the CHAT
+                // key exists for this check; the generic key is never consulted.
+                const hadOverride = harnessApiRootSetting().length > 0;
+                let result: ReturnType<typeof configureHarnessApiRoot>;
 
                 try {
-                    // Validation, normalization and persistence are the harness client's
-                    // own rules (a loopback/relative root stays relative, a trailing slash
-                    // is stripped, a scheme other than http(s) is refused).
-                    saved = configureHarnessApiRoot(next).saved;
+                    // Validation, normalization and persistence are the CHAT root's
+                    // own rules (a loopback/relative root stays relative, a trailing
+                    // slash is stripped, a scheme other than http(s) is refused) and
+                    // write only `chat-assistant:api-root`. The returned
+                    // `reloadRequired` compares the pinned root with the root a
+                    // reload would ACTUALLY resolve after this write (query >
+                    // saved > compiled > own-origin > default), so neither a
+                    // query-shadowed save nor a clear that lands on the current
+                    // root is misreported.
+                    result = configureHarnessApiRoot(next);
                 } catch (error) {
                     const message = messageOf(error);
                     cells.error.set(message);
@@ -275,15 +314,34 @@ export function createSettingsPlugin(): DashboardPlugin {
                     return current;
                 }
 
+                const saved = result.saved;
                 cells.harnessBase.set(saved);
 
-                // The effective root is the module-load value. A save that differs from
-                // it (including clearing an override back to the default) only takes
-                // effect after a reload.
-                if (saved !== harnessApiRoot()) {
-                    const notice: NoticeEvent = { message: SERVER_URL_SAVED_NOTICE };
-                    api.emit(CHAT_NOTICE_EVENT, notice);
+                if (saved.length > 0) {
+                    // SAVE: the wording and the reload gate are unchanged for the
+                    // normal case (no query override); `reloadRequired` only
+                    // suppresses the claim where the next load cannot change root.
+                    if (result.reloadRequired) {
+                        const notice: NoticeEvent = { message: SERVER_URL_SAVED_NOTICE };
+                        api.emit(CHAT_NOTICE_EVENT, notice);
+                    }
+
+                    return saved;
                 }
+
+                // RESET (saved is ''): the key is gone and the next load resolves
+                // automatically. Tell the operator which state they are in and
+                // mention a reload only when it can actually change the dialed root.
+                let message: string;
+                if (result.reloadRequired) {
+                    message = SERVER_URL_RESET_RELOAD_NOTICE;
+                } else if (hadOverride) {
+                    message = SERVER_URL_RESET_NOTICE;
+                } else {
+                    message = SERVER_URL_ALREADY_AUTOMATIC_NOTICE;
+                }
+                const notice: NoticeEvent = { message };
+                api.emit(CHAT_NOTICE_EVENT, notice);
 
                 return saved;
             });

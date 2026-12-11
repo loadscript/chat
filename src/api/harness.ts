@@ -19,13 +19,20 @@
 //      thread + paged transcript + usage fold; a model change = one entry-agent
 //      resolve + one `agent_models` PATCH).
 //
-// API ROOT (R2 "same origin"): the harness client resolves its own root once at
-// module load — saved setting, injected config, build-time env, else the
-// canonical relative `/v1/harness` on THIS page's origin. Served by our own
-// server (`@underload/chat/src/server/main.ts`) or by the Vite dev proxy (`vite.config.ts`), the
-// relative root is exactly what we want, so no configuration is required for the
-// normal deployment. `configureHarnessApiRoot` below is the documented override
-// path (it writes the harness client's own persisted setting).
+// API ROOT (S-T4): the Chat UI owns its root. `./chat-root-bootstrap` is imported
+// FIRST below; it resolves the chat-only precedence (`?chatApiRoot=` -> saved
+// `chat-assistant:api-root` -> `VITE_CHAT_API` -> own-origin `/v1/harness` on
+// ports 4500/5182 -> LAN `http://192.168.50.109:5182/v1/harness`) and pins it
+// through `@loadscript/harness`'s `pinApiRoot` BEFORE any request or static-host
+// probe. Every REST helper, the regenerate SSE URL and `streamSocketUrl` follow
+// that one live binding. The generic harness ladder (`?apiRoot=`, the generic
+// storage key, `VITE_HARNESS_API`, injected/meta config and the Pages :5000
+// candidates) is deliberately NOT consulted and is never migrated or deleted;
+// that would point this UI at a different server/store. The server on :5182 is
+// the chat-built wrapper (chat preset + preload plugin + regenerate shaper), not
+// the generic standalone harness on :5181. `configureHarnessApiRoot` below is
+// the documented override path; it writes ONLY the CHAT key and reports a reload
+// when the root a reload resolves actually differs from the pinned one.
 //
 // CONTRACT TYPES: the wire types are NOT re-declared here (that is how drift is
 // born). They are derived from the exported functions themselves with
@@ -36,6 +43,9 @@
 // generated stream module (`src/shared/harness-stream.ts` is not reachable from
 // `@underload/harness/shared`, whose barrel re-exports origin/attachments/
 // agent-results only).
+// SIDE-EFFECT FIRST: import order is the pin guarantee. This module is a direct
+// import target for embedders/tests, so the pin cannot live only in `main.tsx`.
+import './chat-root-bootstrap';
 import {
     API_ROOT,
     cancelSession,
@@ -66,8 +76,6 @@ import {
     listTools,
     listTranscriptMessages,
     putTranscriptDocument,
-    saveApiRootSetting,
-    storedApiRoot,
     submitTask,
     apiUrl,
     updateSession,
@@ -79,6 +87,13 @@ import {
 } from '@loadscript/harness';
 import type { Page } from '@loadscript/harness';
 
+// The Chat-owned root storage (S-T4). The settings surface and `ChatAssistantApp`
+// `baseUrl` write THIS key, never the generic `underload-harness-app:api-root`.
+// `resolveChatApiRoot` is imported for the reload oracle below: after a write it
+// resolves exactly the root the NEXT page load will pin (query > saved >
+// compiled > own-origin > default), including the sources that outrank the key
+// this call just changed.
+import { chatApiRootStored, resolveChatApiRoot, saveChatApiRootSetting } from './chat-root';
 import {
     copyChatAttachment,
     deriveConversationTitle,
@@ -127,43 +142,61 @@ export type HarnessGlobalConfig = Awaited<ReturnType<typeof getGlobalConfig>>;
 export const HARNESS_CHAT_PRESET = 'chat';
 
 // The REST root, for log lines and for a host that wants to point a tool at the
-// same API this UI dials. `API_ROOT` is a LIVE binding of the harness client
-// (it moves to the winning candidate only on a static Pages deployment), so this
-// is read through a function rather than captured at import.
+// same API this UI dials. `API_ROOT` is a LIVE binding of the harness client, but
+// the chat bootstrap has already pinned it and cleared the generic probe chain,
+// so on this page it does not move again; this is read through a function anyway
+// so a caller never captures a stale copy.
 export const harnessApiRoot = (): string => API_ROOT;
 
 // A readable absolute form of the same root (for the settings surface).
 export const harnessApiUrl = (route = ''): string => apiUrl(route);
 
 // The socket URL the stream client dials (re-exported so the stream module and
-// any diagnostics panel build it from one place).
+// any diagnostics panel build it from one place). It follows the pinned CHAT root
+// exactly like the REST helpers do.
 export { streamSocketUrl } from '@loadscript/harness';
 
 /**
- * Point this browser at a different harness API root (the `ChatAssistantApp`
+ * Point this browser at a different CHAT server root (the `ChatAssistantApp`
  * `baseUrl` prop, and the settings surface's advanced override).
  *
- * The harness client resolves its root ONCE per page load (its `API_ROOT` live
- * binding), because every request URL and the socket URL are built from it — so
- * a newly written value takes effect on the next load, which is why the result
- * says so instead of pretending the switch is instant. `null`/blank clears the
- * setting and returns the page to the automatic same-origin root.
+ * The transport is pinned for the CURRENT page load; this call only persists the
+ * override under the CHAT-OWNED key (`chat-assistant:api-root`) for the NEXT
+ * load, which is why the result says a reload is required instead of pretending
+ * the switch is instant. The generic `underload-harness-app:api-root` key is
+ * neither read nor written. `null`/blank clears the chat key and returns the
+ * next load to automatic chat resolution.
+ *
+ * `reloadRequired` compares the CURRENT pinned root with the root a reload would
+ * resolve AFTER this write — not merely `saved` against `effective`. The two
+ * differ in both directions the settings surface must not misreport:
+ *   - a saved value can be shadowed by `?chatApiRoot=`, so a different stored key
+ *     changes nothing on the next load;
+ *   - clearing an override can land back on the very root this page already
+ *     dials (e.g. the stored override was `/v1/harness` on the :4500 page), so no
+ *     reload is needed even though the stored key was removed.
  */
 export const configureHarnessApiRoot = (value: string | null | undefined): {
     /** The root persisted by this call (normalized), or '' when cleared. */
     saved: string;
     /** The root the CURRENT page dials until it reloads. */
     effective: string;
-    /** True when `saved` and `effective` differ, i.e. a reload is required. */
+    /** True when the root a reload would resolve differs from `effective`. */
     reloadRequired: boolean;
 } => {
-    const saved = saveApiRootSetting(value) ?? '';
+    const saved = saveChatApiRootSetting(value) ?? '';
 
-    return { saved, effective: API_ROOT, reloadRequired: saved.length > 0 && saved !== API_ROOT };
+    // The storage write above is the post-action state, so `resolveChatApiRoot`
+    // now answers the NEXT load's root through the full chat precedence (an
+    // explicit `?chatApiRoot=` still outranks the saved key). Comparing it to the
+    // pinned root is the only truthful reload oracle.
+    const nextRoot = resolveChatApiRoot();
+
+    return { saved, effective: API_ROOT, reloadRequired: nextRoot !== API_ROOT };
 };
 
-/** The persisted override exactly as this browser stored it ('' = automatic). */
-export const harnessApiRootSetting = (): string => storedApiRoot() ?? '';
+/** The persisted override exactly as this browser stored it under the CHAT key ('' = automatic). */
+export const harnessApiRootSetting = (): string => chatApiRootStored() ?? '';
 
 // ---------------------------------------------------------------------------
 // Projections: harness wire rows -> this package's view model

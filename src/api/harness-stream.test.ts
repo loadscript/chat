@@ -236,8 +236,10 @@ describe('connecting and subscribing', () => {
 
         expect(sockets).toHaveLength(1);
         // A root-relative path upgrades on the PAGE origin, scheme-matched: the
-        // packaged server and the dev proxy are both same-origin by design.
-        expect(window.location.origin).toBe('http://localhost:3000');
+        // packaged server and the dev proxy are both same-origin by design. The
+        // suite runs as the chat dev origin (:4500, vitest.config.ts), which is one
+        // of the two origins the chat root resolver treats as same-origin.
+        expect(window.location.origin).toBe('http://localhost:4500');
         expect(HARNESS_WS_SUBPROTOCOL).toBe('harness.v1');
     });
 

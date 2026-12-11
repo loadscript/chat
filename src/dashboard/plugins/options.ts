@@ -8,22 +8,21 @@
 // the array from it. That keeps `chat.ts` a fixed export while still letting a
 // test point the transport at its own doubles.
 //
-// WHAT CHANGED IN THE HARNESS REBUILD (R1/R2): the two absolute LAN endpoints
-// this file used to resolve are gone.
+// WHAT CHANGED IN THE HARNESS REBUILD (R1/R2) and the root correction (S-T4): the
+// two absolute LAN endpoints this file used to resolve are gone.
 //
 //   old `baseUrl`    -> `{lan}/v1/chat-assistant/conversation`  (deleted API)
 //   old `providerUrl`-> `{lan}:8800/providers/private/v1`       (online relay)
 //
-// Online mode now dials ONE same-origin root — `/v1/harness` on whatever host
-// served this page — and the harness client resolves it at module load (saved
-// setting -> injected config -> build-time env -> the canonical relative root).
-// So `baseUrl` is no longer a per-request string: it is the DECLARED root, which
-// this package persists through the harness client's own setting
-// (`configureHarnessApiRoot` in ../api/harness.ts) and reports to the settings
-// surface. A reload makes a changed root take effect, because every request URL
-// and the socket URL are built from the single resolved value — that is a
-// property of the harness client, and this file states it rather than fighting
-// it with a second URL join.
+// Online mode now dials the CHAT server's own `/v1/harness` wrapper (default LAN
+// `http://192.168.50.109:5182/v1/harness`; same origin on the dev server / chat
+// listener). The chat-owned root module (../../api/chat-root.ts) resolves it once
+// and the bootstrap pins it into `@loadscript/harness` before requests, so `baseUrl`
+// is a DECLARED root this package persists through the chat key
+// (`configureHarnessApiRoot` in ../../api/harness.ts) and reports to the settings
+// surface. A reload makes a changed root take effect, because every request URL,
+// the regenerate SSE URL and the socket URL are built from one pinned value.
+// The generic harness ladder and the server on :5181 are never consulted.
 //
 // `providerUrl` keeps its OLD meaning but its scope shrank to what it is now:
 // the base OFFLINE mode streams through when the operator has configured

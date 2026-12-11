@@ -54,6 +54,22 @@ export type {
     ConversationStatus,
     ConversationSummary
 } from './api/conversation';
+export {
+    CHAT_API_PATH,
+    CHAT_API_ROOT_QUERY_PARAM,
+    CHAT_API_ROOT_STORAGE_KEY,
+    CHAT_DEV_SERVER_PORT,
+    CHAT_SERVER_PORT,
+    DEFAULT_CHAT_API_ROOT,
+    chatApiRootCompiled,
+    chatApiRootStored,
+    clearChatApiRootSetting,
+    isChatOwnOrigin,
+    normalizeChatApiRoot,
+    resolveChatApiRoot,
+    saveChatApiRootSetting
+} from './api/chat-root';
+// Deprecated public alias: the SAME chat default, kept for existing importers.
 export { DEFAULT_HARNESS_API_ROOT } from './api/defaults';
 export {
     HARNESS_CHAT_PRESET,

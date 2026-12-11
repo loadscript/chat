@@ -42,7 +42,7 @@
 // provider base), so the field belongs to the mode it configures, mirroring the
 // provider field's rule.
 import { useEffect, useRef, useState } from 'react';
-import { DEFAULT_HARNESS_API_ROOT } from '../../api/defaults';
+import { DEFAULT_CHAT_API_ROOT } from '../../api/chat-root';
 import {
     CHAT_HARNESS_BASE_SET_COMMAND,
     CHAT_HARNESS_BASE_STATE,
@@ -83,12 +83,15 @@ export const PROVIDER_BASE_LABEL = 'Provider base URL';
 export const PROVIDER_BASE_PLACEHOLDER = 'http://192.168.50.109:8800/providers/private/v1';
 
 /**
- * The ONLINE server field. The compiled default is the chat server's LAN mount
- * (`api/defaults.ts`), not the generic harness chain on port 5000; the saved
- * override always wins on the next load.
+ * The ONLINE field is the CHAT server URL: the `@underload/chat` listener
+ * (default port 5182) that serves the chat-built `/v1/harness` wrapper — the
+ * chat preset, preload plugin and regenerate shaper. It is not the generic
+ * standalone harness on :5181 and not the generic Pages gateway on :5000. The
+ * placeholder is the compiled LAN chat default; a saved override wins on the
+ * next load.
  */
-export const SERVER_URL_LABEL = 'Server URL';
-export const SERVER_URL_PLACEHOLDER = DEFAULT_HARNESS_API_ROOT;
+export const SERVER_URL_LABEL = 'Chat server URL';
+export const SERVER_URL_PLACEHOLDER = DEFAULT_CHAT_API_ROOT;
 
 export function StationSettings() {
     const instance = useWorkbench();
@@ -144,11 +147,11 @@ export function StationSettings() {
                 />
             </SettingsField>
 
-            {/* The online-only configuration: the harness API ROOT (the chat
-                server). The field shows the persisted override when there is one,
-                and the effective compiled root otherwise. A save is persisted by the
-                command and takes effect on the next load, because the harness client
-                resolves every REST/socket URL from one root at module load. */}
+            {/* The online-only configuration: the CHAT SERVER URL. The field shows
+                the saved override when there is one, and the effective pinned root
+                otherwise. A save is persisted under `chat-assistant:api-root` and
+                takes effect on the next load, because the transport is pinned once
+                per page for every REST/SSE/socket URL. */}
             {offline ? (
                 /* The offline-only configuration: ONE base URL, because the standard
                    OpenAI-compatible routes derive beneath it (api/offline.ts:50-68).
@@ -170,7 +173,7 @@ export function StationSettings() {
                 <SettingsField label={SERVER_URL_LABEL} testId="harness-base-field">
                     <SettingsInput
                         testId="harness-base-input"
-                        ariaLabel="Online server URL"
+                        ariaLabel="Chat server URL"
                         placeholder={SERVER_URL_PLACEHOLDER}
                         value={serverValue}
                         onChange={changeServer}

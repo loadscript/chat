@@ -708,7 +708,8 @@ export const CHAT_PRELOAD_SERVICE = 'chat.preloads';
 //   chat.mode.set            ChatMode          -> void
 //   chat.providerBase.set    string            -> void
 //   chat.harnessBase.set     string            -> string            normalized saved root
-//                                                 ('' = cleared; takes effect on reload)
+//                                                 ('' = cleared; a reload is needed
+//                                                 only when the resolved root changes)
 //   chat.notice.dismiss      number|void       -> number            rows left in the strip
 // Added by T5 (voice): the two voice handlers are ASYNC at the seam —
 // chat.voice.start hands back a Promise<void> (the Web Speech pre-check resolves

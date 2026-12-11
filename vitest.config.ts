@@ -28,6 +28,17 @@ export default defineConfig({
     },
     test: {
         environment: 'jsdom',
+        // The suite runs as the CHAT DEV ORIGIN (:4500): the bootstrap then resolves
+        // the real same-origin relative root (`/v1/harness`) for every existing
+        // client test, exactly as `yarn dev` does (vite.config.ts proxies it to
+        // :5182). Tests that need another page origin (static host, :5182,
+        // custom domain, generic query/env/meta) stub `location` and reset modules
+        // themselves — see src/api/chat-root*.test.ts.
+        environmentOptions: {
+            jsdom: {
+                url: 'http://localhost:4500/'
+            }
+        },
         globals: true,
         include: ['src/**/*.{test,spec}.{ts,tsx}'],
         passWithNoTests: true,

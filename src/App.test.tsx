@@ -9,8 +9,9 @@
  * is that the shipped ENTRY renders the workstation: the station mounts, the three
  * regions show the REAL surfaces, and nothing placeholder-shaped survives.
  *
- * WHY `fetch` IS DOUBLED: App renders ChatAssistantApp with the deployment defaults
- * (src/api/config.ts pins the LAN storage + provider origins), and the composed
+ * WHY `fetch` IS DOUBLED: App renders ChatAssistantApp at the automatic CHAT
+ * server root (src/api/chat-root.ts; the suite runs as the :4500 dev origin, so
+ * the harness transport is pinned to the relative `/v1/harness`), and the composed
  * graph fires two reads one microtask after setup — the tracked-conversation list
  * and the model catalog (plugins/sessions.ts:354, plugins/source.ts:838). In this
  * environment those hosts are unreachable, so every route is answered locally and

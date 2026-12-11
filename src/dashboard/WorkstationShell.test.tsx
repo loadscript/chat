@@ -413,9 +413,9 @@ describe('ChatAssistantApp', () => {
 
         const view = render(
             <StrictMode>
-                {/* The full-endpoint form (harness.ts:33, :35): the props keep their
-                    pre-rebuild meaning, and a bare origin here would repoint the
-                    conversation routes at the storage root. */}
+                {/* The full-endpoint form: baseUrl is the CHAT server root (the
+                    harness mount), not a bare provider origin; the props keep their
+                    pre-rebuild names. */}
                 <ChatAssistantApp baseUrl={TEST_BASE_URL} providerUrl={TEST_PROVIDER_URL} />
             </StrictMode>
         );

@@ -16,7 +16,9 @@
 // values, the exact request URLs, the exact notice text.
 import { dashboard } from '@rightless/dashboards';
 import type { Dashboard, DashboardPlugin } from '@rightless/dashboards';
+import { pinApiRoot } from '@loadscript/harness';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CHAT_API_ROOT_STORAGE_KEY } from '../../api/chat-root';
 import { harnessApiRootSetting } from '../../api/harness';
 import { upsertLocalConversation } from '../../api/offline';
 import {
@@ -58,7 +60,14 @@ import {
     type FetchDouble,
 } from './harness';
 import { createCorePlugin } from './core';
-import { createSettingsPlugin, SERVER_URL_SAVED_NOTICE, SETTINGS_PERSIST_FAILED } from './settings';
+import {
+    createSettingsPlugin,
+    SERVER_URL_ALREADY_AUTOMATIC_NOTICE,
+    SERVER_URL_RESET_NOTICE,
+    SERVER_URL_RESET_RELOAD_NOTICE,
+    SERVER_URL_SAVED_NOTICE,
+    SETTINGS_PERSIST_FAILED
+} from './settings';
 
 // ——— shared fixtures ——————————————————————————————————————————————————————————
 
@@ -329,39 +338,105 @@ describe('chat.harnessBase.set — the command contract', () => {
         vi.restoreAllMocks();
     });
 
-    it('persists a complete root, updates the cell, and announces the reload', () => {
+    it('persists a complete chat root, updates the cell, and announces the reload', () => {
         instance = composeUnit(cancelCalls);
         const events = recordEvents(instance, [CHAT_NOTICE_EVENT]);
+        // A stale GENERIC key is present: the command must not touch it.
+        window.localStorage.setItem('underload-harness-app:api-root', 'http://generic.test:5181/v1/harness');
 
         const saved = instance.execute<string>(
             CHAT_HARNESS_BASE_SET_COMMAND,
-            'http://chat.lan:5181/v1/harness/'
+            'http://chat.lan:5182/v1/harness/'
         );
 
-        // The harness client's own normalization strips the trailing slash.
-        expect(saved).toBe('http://chat.lan:5181/v1/harness');
-        expect(harnessApiRootSetting()).toBe('http://chat.lan:5181/v1/harness');
+        // The CHAT root's normalization strips the trailing slash.
+        expect(saved).toBe('http://chat.lan:5182/v1/harness');
+        expect(harnessApiRootSetting()).toBe('http://chat.lan:5182/v1/harness');
+        expect(window.localStorage.getItem(CHAT_API_ROOT_STORAGE_KEY)).toBe(
+            'http://chat.lan:5182/v1/harness'
+        );
+        // The generic harness key is independent and left byte-identical.
+        expect(window.localStorage.getItem('underload-harness-app:api-root')).toBe(
+            'http://generic.test:5181/v1/harness'
+        );
         expect(instance.state<string>(CHAT_HARNESS_BASE_STATE).get()).toBe(
-            'http://chat.lan:5181/v1/harness'
+            'http://chat.lan:5182/v1/harness'
         );
         expect(payloadsOf(events, CHAT_NOTICE_EVENT)).toEqual([
             { message: SERVER_URL_SAVED_NOTICE } satisfies NoticeEvent
         ]);
     });
 
-    it('clears the saved root and announces the reload to the compiled default', () => {
+    it('clears the saved chat root and reports a reset without a reload the :4500 page does not need', () => {
+        // The generic key is another UI's configuration; it must survive both the
+        // save and the clear byte-identical.
+        window.localStorage.setItem('underload-harness-app:api-root', 'http://generic.test:5181/v1/harness');
         instance = composeUnit(cancelCalls);
-        instance.execute<string>(CHAT_HARNESS_BASE_SET_COMMAND, 'http://chat.lan:5181/v1/harness');
+        instance.execute<string>(CHAT_HARNESS_BASE_SET_COMMAND, 'http://chat.lan:5182/v1/harness');
         const events = recordEvents(instance, [CHAT_NOTICE_EVENT]);
 
         const saved = instance.execute<string>(CHAT_HARNESS_BASE_SET_COMMAND, '');
 
         expect(saved).toBe('');
         expect(harnessApiRootSetting()).toBe('');
+        expect(window.localStorage.getItem(CHAT_API_ROOT_STORAGE_KEY)).toBeNull();
+        expect(instance.state<string>(CHAT_HARNESS_BASE_STATE).get()).toBe('');
+        // On the :4500 suite page the automatic root IS the pinned /v1/harness
+        // root, so a reload cannot change the dialed server: reset, no reload
+        // claim, and above all never the "saved" sentence.
+        expect(payloadsOf(events, CHAT_NOTICE_EVENT)).toEqual([
+            { message: SERVER_URL_RESET_NOTICE } satisfies NoticeEvent
+        ]);
+        expect(window.localStorage.getItem('underload-harness-app:api-root')).toBe(
+            'http://generic.test:5181/v1/harness'
+        );
+    });
+
+    it('reports the automatic state, not a save, for a blank commit with no stored override', () => {
+        window.localStorage.setItem('underload-harness-app:api-root', 'http://generic.test:5181/v1/harness');
+        instance = composeUnit(cancelCalls);
+        const events = recordEvents(instance, [CHAT_NOTICE_EVENT]);
+
+        // The cell was seeded with the pinned root (no stored override); a blank
+        // commit clears nothing but returns the field to automatic.
+        const saved = instance.execute<string>(CHAT_HARNESS_BASE_SET_COMMAND, '');
+
+        expect(saved).toBe('');
+        expect(harnessApiRootSetting()).toBe('');
+        expect(window.localStorage.getItem(CHAT_API_ROOT_STORAGE_KEY)).toBeNull();
         expect(instance.state<string>(CHAT_HARNESS_BASE_STATE).get()).toBe('');
         expect(payloadsOf(events, CHAT_NOTICE_EVENT)).toEqual([
-            { message: SERVER_URL_SAVED_NOTICE } satisfies NoticeEvent
+            { message: SERVER_URL_ALREADY_AUTOMATIC_NOTICE } satisfies NoticeEvent
         ]);
+        expect(window.localStorage.getItem('underload-harness-app:api-root')).toBe(
+            'http://generic.test:5181/v1/harness'
+        );
+    });
+
+    it('announces the reload when clearing changes the root the next load resolves', () => {
+        // Model a page the stored override actually pinned: the clear then makes
+        // the next load resolve the page's own-origin /v1/harness instead, which
+        // IS a different server, so the reset notice must require the reload.
+        const pinned = pinApiRoot('http://chat.lan:5182/v1/harness');
+
+        try {
+            window.localStorage.setItem(CHAT_API_ROOT_STORAGE_KEY, pinned);
+            instance = composeUnit(cancelCalls);
+            const events = recordEvents(instance, [CHAT_NOTICE_EVENT]);
+
+            const saved = instance.execute<string>(CHAT_HARNESS_BASE_SET_COMMAND, '');
+
+            expect(saved).toBe('');
+            expect(harnessApiRootSetting()).toBe('');
+            expect(window.localStorage.getItem(CHAT_API_ROOT_STORAGE_KEY)).toBeNull();
+            expect(instance.state<string>(CHAT_HARNESS_BASE_STATE).get()).toBe('');
+            expect(payloadsOf(events, CHAT_NOTICE_EVENT)).toEqual([
+                { message: SERVER_URL_RESET_RELOAD_NOTICE } satisfies NoticeEvent
+            ]);
+        } finally {
+            // The transport pin is module-global; restore it for the rest of the file.
+            pinApiRoot('/v1/harness');
+        }
     });
 
     it('reports an invalid root without changing the stored value or the cell', () => {

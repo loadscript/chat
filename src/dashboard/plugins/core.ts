@@ -388,9 +388,10 @@ export function createCorePlugin(options: ChatPluginOptions = {}): DashboardPlug
                 CHAT_PROVIDER_BASE_STATE,
                 settings.providerBase
             );
-            // The ONLINE server root the settings surface edits. The persisted
-            // override wins; with none, the effective root is shown (the compiled
-            // LAN default in production, the page origin in dev).
+            // The ONLINE CHAT SERVER root the settings surface edits. The saved
+            // chat-owned override wins; with none, the pinned effective root is shown
+            // (the LAN chat listener on 5182 in production, the page origin on the
+            // dev server / chat listener).
             const harnessBase: DashboardState<string> = api.state<string>(
                 CHAT_HARNESS_BASE_STATE,
                 harnessApiRootSetting() || harnessApiRoot()

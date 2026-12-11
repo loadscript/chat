@@ -1,12 +1,11 @@
 // Storybook story for the public application shell (src/App.tsx) — T6 rewrite.
 //
 // WHY THE STORY NO LONGER RENDERS `<App />` BLIND: App is
-// `<ChatAssistantApp />` at the DEPLOYMENT defaults, i.e. the LAN storage origin
-// (http://192.168.50.109:5000) and the LAN provider origin (:8800) from
-// src/api/config.ts. A story has to render anywhere — CI, an off-network laptop, a
-// sandboxed iframe — so the canvas drives the SAME shell with the origins the
-// component and plugin tests use (plugins/harness.ts:33-35): hosts that never
-// resolve. Both mount reads (the tracked-conversation list in
+// `<ChatAssistantApp />` at the AUTOMATIC chat root (the LAN chat listener on
+// :5182 or the page's own /v1/harness). A story has to render anywhere — CI, an
+// off-network laptop, a sandboxed iframe — so the canvas drives the SAME shell
+// with the non-resolving hosts the component and plugin tests use
+// (plugins/harness.ts:53-67). Both mount reads (the tracked-conversation list in
 // plugins/sessions.ts:354 and the model catalog in plugins/source.ts:838) then fail
 // into the stage's non-modal error strip, which is a valid rendered state — nothing
 // network-dependent is asserted. The station itself is composed locally, is
@@ -31,7 +30,7 @@ import { UI_LABEL } from './version';
 // The two non-resolving endpoints, spelled out rather than imported from
 // plugins/harness.ts: that module pulls `vi` from vitest, and a story bundle has no
 // business carrying the test runner.
-const STORY_BASE_URL = 'http://storage.test/v1/chat-assistant/conversation';
+const STORY_BASE_URL = 'http://chat.invalid:5182/v1/harness';
 const STORY_PROVIDER_URL = 'http://provider.test/providers/private/v1';
 
 // Viewport-sized positioning context for the station. `.station` is 100dvh and

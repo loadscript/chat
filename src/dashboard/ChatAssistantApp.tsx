@@ -57,20 +57,24 @@ import { WorkbenchProvider } from './workbench';
 
 export type ChatAssistantAppProps = {
     /**
-     * The HARNESS API ROOT this UI dials — the REBUILT meaning of the unchanged
-     * prop name (decision 3). Accepts the same forms the harness client accepts:
+     * The CHAT SERVER URL this UI dials — the REBUILT meaning of the unchanged
+     * prop name (decision 3). Accepts the same forms the chat root accepts:
      * a rooted path (`/v1/harness`) or an absolute `http(s)://host/v1/harness`.
      *
-     * OMITTED is the normal case and means "same origin as this page": the chat
-     * server (`@underload/chat/src/server/main.ts`) serves the API, the stream and the built UI
-     * from one listener, and the Vite dev proxy forwards `/v1/harness` (http +
-     * ws) to it, so the SPA needs no configuration in dev or in production.
+     * OMITTED is the normal case and means "automatic chat resolution": saved
+     * chat override -> `VITE_CHAT_API` -> `/v1/harness` on the Chat dev server
+     * (:4500) or chat listener (:5182) -> LAN
+     * `http://192.168.50.109:5182/v1/harness`. The chat server serves the wrapped
+     * API, the stream and the built UI from one listener, so the SPA needs no
+     * configuration in dev or in production. This is the chat-built wrapper on
+     * 5182, NOT the generic standalone harness on 5181.
      *
-     * A DECLARED root is persisted through the harness client's own setting
-     * (`configureHarnessApiRoot`, api/harness.ts) because that client resolves one
-     * root per page load — every REST URL and the socket URL are built from it.
-     * A change therefore takes effect on the next reload, which is the honest
-     * contract rather than a per-request re-point the old client could do.
+     * A DECLARED root is persisted through the CHAT-OWNED setting
+     * (`chat-assistant:api-root`; `configureHarnessApiRoot`, api/harness.ts)
+     * because the transport is pinned once per page load — every REST URL, the
+     * regenerate SSE URL and the socket URL follow it. A change therefore takes
+     * effect on the next reload, which is the honest contract rather than a
+     * per-request re-point the old client could do.
      */
     baseUrl?: string;
     /**

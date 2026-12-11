@@ -679,6 +679,19 @@ describe('conversation store — online mode', () => {
         ]);
     });
 
+    it('persists a declared baseUrl in the CHAT key only', () => {
+        // The generic key is a DIFFERENT app's setting and must not be touched by
+        // ChatAssistantApp's baseUrl path (which this store construction performs).
+        window.localStorage.setItem('underload-harness-app:api-root', 'http://generic.test:5181/v1/harness');
+
+        onlineStore();
+
+        expect(window.localStorage.getItem('chat-assistant:api-root')).toBe('/v1/harness');
+        expect(window.localStorage.getItem('underload-harness-app:api-root')).toBe(
+            'http://generic.test:5181/v1/harness'
+        );
+    });
+
     it('surfaces the server error message for a failed canonical read', async () => {
         installHarnessRoutes([
             {

@@ -28,9 +28,11 @@
 // `chat.agent.set` command are registered ONCE, by the plugins that own them.
 import { dashboard, type Dashboard, type DashboardPlugin } from '@rightless/dashboards';
 // The public `baseUrl`/`providerUrl` props do NOT mean the same thing since the
-// rebuild: `baseUrl` is the HARNESS API ROOT, where '' means "automatic, same origin"
-// (api/harness.ts `configureHarnessApiRoot`), because the packaged server serves the
-// API, the stream and the UI from one listener. `providerUrl` stays a provider BASE:
+// rebuild: `baseUrl` is the CHAT SERVER root, where '' means "automatic chat
+// resolution" (api/chat-root.ts + api/harness.ts `configureHarnessApiRoot`; the
+// default is the LAN chat listener's /v1/harness on 5182), because the packaged
+// chat server serves the wrapped API, the stream and the UI from one listener.
+// `providerUrl` stays a provider BASE:
 // the OFFLINE transport derives '{base}/models' and '{base}/chat/completions' from it
 // (api/provider.ts), so a bare origin there is still the recorded "No models available"
 // bug. Online, the provider lives server-side (@underload/chat/src/server/config.ts) and this option is
@@ -44,9 +46,9 @@ import { EXTRA_PLUGINS } from './plugins/extras';
 
 export type ChatDashboardOptions = {
     /**
-     * The harness API ROOT ('' = automatic, same origin). Threaded into the
-     * `chat.conversations` service, which persists a declared value through the
-     * harness client's own setting (see ChatAssistantAppProps.baseUrl).
+     * The CHAT SERVER API root ('' = automatic chat resolution). Threaded into the
+     * `chat.conversations` service, which persists a declared value under the
+     * chat-owned `chat-assistant:api-root` key (see ChatAssistantAppProps.baseUrl).
      */
     baseUrl?: string;
     /**

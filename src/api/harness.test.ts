@@ -11,6 +11,7 @@
 // the derived title. Where the harness contract splits a read (session + thread
 // + transcript + usage), the test pins the ORDER of the calls too, because a
 // re-ordered assembly is how a UI ends up showing a stale transcript.
+import { pinApiRoot } from '@loadscript/harness';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     configureHarnessApiRoot,
@@ -1452,30 +1453,77 @@ describe('the hidden preload source wrappers (T2)', () => {
     });
 });
 
-describe('the API root declaration', () => {
-    it('defaults to the canonical relative root on this origin', () => {
-        // No saved setting, no query, no Pages host: the harness client's own
-        // fallback, which is what makes the packaged server and the dev proxy work
-        // with zero configuration.
+describe('the Chat API root declaration', () => {
+    it('dials the chat same-origin root on the chat dev origin (:4500)', () => {
+        // The suite page is the chat dev origin (vitest.config.ts), so the
+        // bootstrap resolves the relative /v1/harness root: the sole page origin
+        // this UI serves itself. `?chatApiRoot=`, the saved chat key and
+        // VITE_CHAT_API are all absent here.
+        expect(window.location.origin).toBe('http://localhost:4500');
         expect(harnessApiRoot()).toBe(ROOT);
         expect(harnessApiRootSetting()).toBe('');
     });
 
-    it('persists a declared root and says whether a reload is required', () => {
-        expect(configureHarnessApiRoot('http://other.test:5181/v1/harness')).toEqual({
-            saved: 'http://other.test:5181/v1/harness',
+    it('persists a declared root in the CHAT key only and says whether a reload is required', () => {
+        // A generic harness value must survive the chat write untouched.
+        window.localStorage.setItem('underload-harness-app:api-root', 'http://generic.test:5181/v1/harness');
+
+        expect(configureHarnessApiRoot('http://other.test:5182/v1/harness')).toEqual({
+            saved: 'http://other.test:5182/v1/harness',
             effective: ROOT,
             reloadRequired: true
         });
-        expect(harnessApiRootSetting()).toBe('http://other.test:5181/v1/harness');
+        expect(harnessApiRootSetting()).toBe('http://other.test:5182/v1/harness');
+        expect(window.localStorage.getItem('chat-assistant:api-root')).toBe(
+            'http://other.test:5182/v1/harness'
+        );
+        // The generic key is independent: not migrated, not deleted, not copied.
         expect(window.localStorage.getItem('underload-harness-app:api-root')).toBe(
-            'http://other.test:5181/v1/harness'
+            'http://generic.test:5181/v1/harness'
         );
 
-        // Clearing returns the page to the automatic root, and the CURRENT page
-        // already dials it, so no reload is claimed.
+        // Clearing returns the next load to automatic chat resolution; the
+        // CURRENT page still dials the automatic root, so no reload is claimed.
         expect(configureHarnessApiRoot('')).toEqual({ saved: '', effective: ROOT, reloadRequired: false });
         expect(harnessApiRootSetting()).toBe('');
+        expect(window.localStorage.getItem('chat-assistant:api-root')).toBeNull();
+        expect(window.localStorage.getItem('underload-harness-app:api-root')).toBe(
+            'http://generic.test:5181/v1/harness'
+        );
+    });
+
+    it('reports a reload when clearing the override this page was pinned to', () => {
+        // Model the static-host case: the stored override IS the pinned root, so
+        // clearing it makes the next load resolve the page's own-origin
+        // /v1/harness — a DIFFERENT server, hence a real reload requirement.
+        const pinned = pinApiRoot('http://chat.lan:5182/v1/harness');
+
+        try {
+            window.localStorage.setItem(
+                'underload-harness-app:api-root',
+                'http://generic.test:5181/v1/harness'
+            );
+            expect(configureHarnessApiRoot(pinned)).toEqual({
+                saved: pinned,
+                effective: pinned,
+                reloadRequired: false
+            });
+
+            expect(configureHarnessApiRoot('')).toEqual({
+                saved: '',
+                effective: pinned,
+                reloadRequired: true
+            });
+            expect(harnessApiRootSetting()).toBe('');
+            expect(window.localStorage.getItem('chat-assistant:api-root')).toBeNull();
+            // Still the OTHER UI's setting, byte-identical.
+            expect(window.localStorage.getItem('underload-harness-app:api-root')).toBe(
+                'http://generic.test:5181/v1/harness'
+            );
+        } finally {
+            // The pin is module-global; restore the suite's :4500 own-origin root.
+            pinApiRoot(ROOT);
+        }
     });
 
     it('normalizes a trailing slash before storing it', () => {

@@ -7,6 +7,9 @@
 //   conversation    - the TRANSPORT-NEUTRAL conversation model (message/record/
 //                     summary shapes, the tracked-id cache, the title rule, the
 //                     poll cadence). Both transports speak it; neither owns it.
+//   chat-root       - the CHAT-OWNED API root (query/storage/env/own-origin/LAN
+//                     precedence, normalization, save/clear) and the bootstrap
+//                     that pins it before requests (S-T4).
 //   harness         - the typed wrapper over `@loadscript/harness`: same
 //                     origin by default, plus the wire -> view-model projections.
 //   harness-stream  - this package's own `harness.v1` WebSocket client (live
@@ -20,6 +23,8 @@
 //                     projected transcript index.
 //   speech          - the Web Speech wrapper for the composer's voice toggle.
 export * from './conversation';
+export * from './chat-root';
+export * from './chat-root-bootstrap';
 export * from './harness';
 export * from './harness-stream';
 export * from './offline';

@@ -37,6 +37,7 @@
 // resolves a promise.
 import { vi } from 'vitest';
 import { API_ROOT_STORAGE_KEY } from '@loadscript/harness';
+import { CHAT_API_ROOT_STORAGE_KEY } from '../../api/chat-root';
 import { createChatDashboard, type ChatDashboardOptions } from '../composition';
 import type { Dashboard } from '@rightless/dashboards';
 import type { StreamSocket } from '../../api/harness-stream';
@@ -1946,9 +1947,12 @@ const ALL_KEYS = [
     OFFLINE_STORAGE_KEY,
     // T2: the hidden preload bindings (both namespaces in one versioned document).
     PRELOAD_SOURCES_STORAGE_KEY,
-    // The online server URL lives in the HARNESS client's own setting, not the
-    // assistant settings object; a test that seeds or edits it must not leak the
-    // root into the next test.
+    // The ONLINE CHAT SERVER URL lives in the CHAT-owned setting
+    // (`chat-assistant:api-root`, src/api/chat-root.ts), not the assistant
+    // settings object; a test that seeds or edits it must not leak the root into
+    // the next test. The GENERIC harness key is cleared too, so a test can prove
+    // this UI ignores it without inheriting one from a previous case.
+    CHAT_API_ROOT_STORAGE_KEY,
     API_ROOT_STORAGE_KEY
 ];
 
