@@ -163,6 +163,25 @@ export type ConversationStatus = 'pending' | 'complete' | 'error';
 export type ConversationRecord = {
     conversationId: string;
     title: string;
+    /**
+     * The conversation's LAST-USED (current) provider model — a lifecycle fact,
+     * NOT a locked choice and NOT the frozen definition's default.
+     *
+     * Online it is the live entry-agent model (`SessionSummary.model`, "the model
+     * the entry agent runs now"): a normal send PATCHes it in the pre-submit
+     * handshake (services/provider.ts), and a successful regenerate with another
+     * model records the pick afterwards through the SAME metadata PATCH
+     * (plugins/source.ts -> `setHarnessConversationModel`; api/regenerate.ts is a
+     * one-shot preview that never writes the session). Online `replace` is
+     * transcript-only and never moves this field.
+     * Offline it is the model the last successful create/append/replace recorded.
+     *
+     * It is also the reuse seam for a host such as comfy-dashboard: a conversation
+     * with no pick of its own can adopt this value, while selecting a conversation
+     * does NOT have to adopt it (the global remembered-model rule in
+     * plugins/sessions.ts owns that policy). A blank value is the offline default
+     * of a record that has not carried a model yet, never an error.
+     */
     model: string;
     status: ConversationStatus;
     messageCount: number;
@@ -204,6 +223,10 @@ export type ConversationPostResponse = {
 // Body of a whole-history replacement. Online this becomes the PER-THREAD
 // transcript document PUT (`PUT /sessions/{id}/threads/{tid}/transcript`, with a
 // `title` PATCH alongside it); offline it stays the local record rewrite.
+// `model`, when nonblank, is recorded by the OFFLINE implementation as the
+// conversation's last-used model (a local record field). ONLINE the field is
+// IGNORED: the online last-used model is entry-agent metadata written through
+// `setHarnessConversationModel`, never through this projected document (N-T6).
 export type ConversationPutRequest = {
     messages: ChatMessage[];
     model?: string;
@@ -222,7 +245,9 @@ export type ConversationGetResponse = {
 };
 
 // Compact sidebar row (message bodies deliberately excluded, so restoring the
-// history stays cheap on both transports).
+// history stays cheap on both transports). `model` keeps the record's meaning:
+// the conversation's LAST-USED/current model (see ConversationRecord.model), so
+// a list read is enough for a host to reuse it without opening the transcript.
 export type ConversationSummary = Pick<
     ConversationRecord,
     'conversationId' | 'title' | 'model' | 'status' | 'messageCount' | 'createdAt' | 'updatedAt'

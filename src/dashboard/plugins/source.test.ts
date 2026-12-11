@@ -54,6 +54,7 @@ import {
     type ChatSession,
     type NoticeEvent
 } from '../contract';
+import { createConversationStore } from '../services/conversations';
 import type { ConversationStore } from '../services/conversations';
 import type { ProviderClient } from '../services/provider';
 import {
@@ -620,6 +621,90 @@ describe('chat source — the send pipeline', () => {
         expect(payloadsOf(events, CHAT_TRANSCRIPT_UPDATED_EVENT)).toEqual([
             { sessionId: 'conv-1', turnCount: 2 }
         ]);
+    });
+
+    it('an ONLINE completed send leaves its picked model readable by another client', async () => {
+        // N-T3 EVIDENCE: the normal send path is unchanged. Its pre-submit handshake
+        // is the ONE model write, and the canonical record it settles on carries that
+        // model — so a second client of the same server reads/lists the same value
+        // without any regenerate-specific field.
+        const transport = installHarness({
+            records: [],
+            createdIds: ['conv-1'],
+            models: ['alpha/flash', 'beta/new'],
+            reply: 'Hello there'
+        });
+        instance = createTestChat({ pollIntervalMs: 5_000 });
+        const cells = instance.service<ChatCells>(CHAT_CELLS_SERVICE);
+        await vi.waitFor(() => expect(cells.model.get()).toBe('alpha/flash'));
+        await vi.waitFor(() => expect(cells.status.get()).toBe('idle'));
+
+        cells.model.set('beta/new');
+        cells.draft.set('Hello there');
+        await instance.execute<void, Promise<void>>(CHAT_MESSAGE_SEND_COMMAND);
+
+        // Exactly ONE model write: the handshake PATCH. The settle's `append` is a
+        // canonical re-read online and must not repeat it.
+        expect(
+            transport
+                .calls()
+                .filter((call) => call.method === 'PATCH')
+                .map((call) => [call.url, call.body])
+        ).toEqual([
+            ['/v1/harness/sessions/conv-1', { agent_models: { instruct: 'beta/new' } }]
+        ]);
+
+        // ANOTHER client (a fresh store) sees the last-used model through the record
+        // read and the sidebar listing.
+        const other = createConversationStore('online', {});
+        expect((await other.read('conv-1')).model).toBe('beta/new');
+        expect((await other.list(['conv-1'])).map((row) => row.model)).toEqual(['beta/new']);
+    });
+
+    it('an OFFLINE completed send records its picked model for later readers', async () => {
+        // The offline transport has no server-side session: the local record IS the
+        // durable value, written by the append the settle already performs.
+        seedSettings('offline', TEST_PROVIDER_URL);
+        const transport = installHarness({
+            records: [],
+            models: ['alpha/flash', 'beta/new'],
+            reply: 'Hello there'
+        });
+        instance = createTestChat({ pollIntervalMs: 5_000 });
+        const cells = instance.service<ChatCells>(CHAT_CELLS_SERVICE);
+        await vi.waitFor(() => expect(cells.models.get()).toEqual(['alpha/flash', 'beta/new']));
+        await vi.waitFor(() => expect(cells.model.get()).toBe('alpha/flash'));
+        await vi.waitFor(() => expect(cells.status.get()).toBe('idle'));
+
+        cells.model.set('beta/new');
+        cells.draft.set('Hello there');
+        await instance.execute<void, Promise<void>>(CHAT_MESSAGE_SEND_COMMAND);
+
+        expect(transport.callsFor('/chat/completions')[0].body).toEqual({
+            model: 'beta/new',
+            stream: true,
+            stream_options: { include_usage: true },
+            messages: [{ role: 'user', content: 'Hello there' }]
+        });
+        const [row] = cells.sessions.get();
+        expect(row).toMatchObject({
+            title: 'Hello there',
+            model: 'beta/new',
+            status: 'complete',
+            messageCount: 2
+        });
+
+        // The durable local record, and a fresh offline store reading it.
+        const persisted = (await getLocalConversation(row.conversationId)).conversation;
+        expect(persisted.model).toBe('beta/new');
+        expect(persisted.status).toBe('complete');
+        expect(persisted.messages).toEqual([
+            { role: 'user', content: 'Hello there' },
+            { role: 'assistant', content: 'Hello there', model: 'beta/new' }
+        ]);
+        const other = createConversationStore('offline', {});
+        expect((await other.read(row.conversationId)).model).toBe('beta/new');
+        expect((await other.list([])).map((entry) => entry.model)).toEqual(['beta/new']);
     });
 
     /** The fixed clock the harness double stamps a new session with. */

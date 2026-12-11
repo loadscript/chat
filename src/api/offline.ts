@@ -514,6 +514,12 @@ export const appendToLocalConversation = async (
 // over the first-line derivation; an explicit model overrides the recorded
 // one; usage is a lifetime aggregate (omitted usage keeps the stored total,
 // supplied usage accumulates onto it).
+//
+// MODEL SEMANTICS (N-T3): the recorded `model` is the conversation's last-used
+// model, not a locked choice. An absent `model` field INHERITS the stored value
+// (a transcript-only rewrite — edit/delete/rename — must never forget the model
+// the conversation last ran), while a nonblank one is what a successful
+// regenerate-with-another-model states so every later reader sees that pick.
 export const replaceLocalConversationMessages = async (
     conversationId: string,
     request: ConversationPutRequest

@@ -39,6 +39,7 @@ import type {
     HarnessRegenerationOptions,
     HarnessRegenerationResult
 } from '../../api/regenerate';
+import type { HarnessTranscriptMessage } from '../../api/harness';
 import {
     deleteLocalConversation,
     getLocalConversation,
@@ -49,10 +50,12 @@ import {
     CONVERSATION_MISSING_WHILE_REGENERATING,
     OFFLINE_BASE_REQUIRED
 } from './source';
+import { createConversationStore } from '../services/conversations';
 import {
     createTestChat,
     errorResponse,
     installHarness,
+    jsonResponse,
     payloadsOf,
     recordEvents,
     recordFixture,
@@ -371,6 +374,224 @@ describe('chat source — regenerate online (W3)', () => {
         // No client-side history write online: the regenerate route owns the raw
         // transcript, and `ConversationStore.replace` is a lossy whole-PUT.
         expect(transport!.calls().filter((call) => call.method === 'PUT')).toEqual([]);
+        // N-T3: an unchanged pick writes no model either — `alpha/flash` already is
+        // the conversation's last-used model.
+        expect(transport!.calls().filter((call) => call.method === 'PATCH')).toEqual([]);
+    });
+
+    it('saves only the entry-agent model after a successful regeneration and never rewrites the raw transcript', async () => {
+        // The raw transcript the server's regenerate route committed: a completed
+        // tool call/result pair, reasoning and durable message ids — exactly the
+        // metadata a projected `ChatMessage` has no field for. A model save that
+        // went through `store.replace` would PUT the PROJECTION of this document
+        // and irreversibly drop all of it.
+        const raw: HarnessTranscriptMessage[] = [
+            { role: 'user', content: 'Question one', messageId: 'msg-1' },
+            {
+                role: 'assistant',
+                content: 'NEW ANSWER',
+                reasoning: 'I should answer directly',
+                reasoningIncluded: false,
+                toolCalls: [{ id: 'call-1', name: 'read', arguments: '{"path":"a.txt"}' }],
+                messageId: 'msg-2'
+            },
+            {
+                role: 'tool',
+                content: 'file body',
+                toolCallId: 'call-1',
+                name: 'read',
+                messageId: 'msg-3'
+            },
+            { role: 'user', content: 'Question two', messageId: 'msg-4' },
+            { role: 'assistant', content: 'Later answer', reasoning: 'final thought', messageId: 'msg-5' }
+        ];
+        // A JSON copy of the seed: the assertion below proves no request rewrote it.
+        const rawSnapshot: unknown = JSON.parse(JSON.stringify(raw));
+        // The canonical reads answer this RAW document; the pane's transcript is its
+        // projection (the tool row is dropped and no reasoning/toolCalls/messageId
+        // is copied onto a `ChatMessage`).
+        const { cells } = await openOnline(ONLINE_MIDDLE, ONLINE_MIDDLE, [
+            {
+                match: (url, method) =>
+                    method === 'GET' && url.includes('/transcript/messages'),
+                reply: () =>
+                    jsonResponse(200, {
+                        items: raw,
+                        next_cursor: null,
+                        revision: 1,
+                        limit: 100,
+                        thread_id: 'thread-1',
+                        agent: 'instruct',
+                        transcript_state: 'ok',
+                        total: raw.length
+                    })
+            }
+        ]);
+        const { pending, options } = captureRegeneration();
+        // The picker moved to a model this conversation has not run yet: exactly the
+        // "regenerate with another model" gap.
+        cells.model.set('beta/new');
+
+        const run = instance!.execute<number, Promise<void>>(
+            CHAT_MESSAGE_REGENERATE_COMMAND,
+            1
+        );
+        await vi.waitFor(() => expect(cells.regeneratingIndex.get()).toBe(1));
+        await vi.waitFor(() => expect(regenerateMock).toHaveBeenCalledTimes(1));
+        expect(options().model).toBe('beta/new');
+
+        pending.resolve({ content: 'NEW ANSWER', aborted: false, revision: 2 });
+        await run;
+
+        // N-T6: the model save is EXACTLY one entry-agent metadata PATCH — the same
+        // write the send handshake uses. There is NO transcript PUT at all: the
+        // route's raw document (tool row, toolCalls, reasoning, messageIds) stays
+        // canonical, and the client only reads it for the record.
+        const writes = transport!
+            .calls()
+            .filter((call) => call.method === 'PUT' || call.method === 'PATCH')
+            .map((call) => [call.method, call.url, call.body]);
+        expect(writes).toEqual([
+            [
+                'PATCH',
+                '/v1/harness/sessions/conv-1',
+                { agent_models: { instruct: 'beta/new' } }
+            ]
+        ]);
+        expect(transport!.calls().filter((call) => call.method === 'PUT')).toEqual([]);
+        // The model save is a PURE metadata PATCH: the entry identity was warmed in
+        // parallel with the generation, so the four calls immediately before it are
+        // the canonical adoption read (session, threads, transcript, usage) — no
+        // definition read and no transcript-document revision read for the save.
+        const callLog = transport!.calls().map((call) => `${call.method} ${call.url}`);
+        const patchIndex = callLog.indexOf('PATCH /v1/harness/sessions/conv-1');
+        expect(callLog.slice(patchIndex - 4, patchIndex + 1)).toEqual([
+            'GET /v1/harness/sessions/conv-1',
+            'GET /v1/harness/sessions/conv-1/threads?limit=100',
+            'GET /v1/harness/sessions/conv-1/threads/thread-1/transcript/messages?limit=100',
+            'GET /v1/harness/sessions/conv-1/usage',
+            'PATCH /v1/harness/sessions/conv-1'
+        ]);
+        // The refresh after the PATCH is a read-only canonical re-read: no second
+        // definition resolve, no transcript write.
+        expect(callLog.slice(patchIndex + 1, patchIndex + 5)).toEqual([
+            'GET /v1/harness/sessions/conv-1',
+            'GET /v1/harness/sessions/conv-1/threads?limit=100',
+            'GET /v1/harness/sessions/conv-1/threads/thread-1/transcript/messages?limit=100',
+            'GET /v1/harness/sessions/conv-1/usage'
+        ]);
+        // The raw seed is byte-identical: nothing rewrote the transcript document.
+        expect(raw).toEqual(rawSnapshot);
+
+        // The pane adopted the PROJECTION of the server's committed document (the
+        // tool row is invisible to the three-role surface, and the assistant row
+        // carries no reasoning/toolCalls).
+        expect(cells.transcript.get()).toEqual([
+            { role: 'user', content: 'Question one' },
+            { role: 'assistant', content: 'NEW ANSWER' },
+            { role: 'user', content: 'Question two' },
+            { role: 'assistant', content: 'Later answer' }
+        ]);
+        // The only transcript requests are the two canonical record reads: the
+        // adoption read after `done`, then the refresh read after the model PATCH.
+        // No write exists, so no `if_revision` (transcript document) read precedes
+        // one either.
+        expect(
+            transport!
+                .calls()
+                .filter((call) => call.method === 'GET' && call.url.includes('/transcript/messages'))
+                .map((call) => call.url)
+        ).toEqual([
+            '/v1/harness/sessions/conv-1/threads/thread-1/transcript/messages?limit=100',
+            '/v1/harness/sessions/conv-1/threads/thread-1/transcript/messages?limit=100'
+        ]);
+
+        // The refreshed canonical record (and therefore the sidebar summary) states
+        // the saved model.
+        expect(cells.sessions.get().map((row) => row.model)).toEqual(['beta/new']);
+        expect(cells.regeneratingIndex.get()).toBe(null);
+        expect(cells.status.get()).toBe('idle');
+
+        // ANOTHER client of the same server (a fresh store) reads and lists the
+        // conversation's model: the last-used model is now `beta/new`, and its own
+        // canonical read still projects the SAME raw document.
+        const other = createConversationStore('online', {});
+        expect((await other.read('conv-1')).model).toBe('beta/new');
+        expect((await other.list(['conv-1'])).map((row) => row.model)).toEqual(['beta/new']);
+        expect(raw).toEqual(rawSnapshot);
+    });
+
+    it('does not repeat the model PATCH on the next send after a changed-model regeneration', async () => {
+        // N-T6 cache seam: the regenerate saved `beta/new` through its own PATCH and
+        // reported it to the provider client (`rememberModel`). The next normal send
+        // of the SAME pick must therefore cost no second write; only the regenerate's
+        // one PATCH may appear in the log.
+        const regenerated: readonly ChatMessage[] = [
+            { role: 'user', content: 'Question one' },
+            { role: 'assistant', content: 'NEW ANSWER' },
+            { role: 'user', content: 'Question two' },
+            { role: 'assistant', content: 'Later answer' }
+        ];
+        const { cells } = await openOnline(ONLINE_MIDDLE, regenerated);
+        const { pending } = captureRegeneration();
+        cells.model.set('beta/new');
+
+        const run = instance!.execute<number, Promise<void>>(
+            CHAT_MESSAGE_REGENERATE_COMMAND,
+            1
+        );
+        await vi.waitFor(() => expect(cells.regeneratingIndex.get()).toBe(1));
+        pending.resolve({ content: 'NEW ANSWER', aborted: false, revision: 2 });
+        await run;
+
+        // A normal send with the same pick: the handshake finds the cached model.
+        cells.draft.set('Question three');
+        await instance!.execute<void, Promise<void>>(CHAT_MESSAGE_SEND_COMMAND);
+
+        expect(
+            transport!
+                .calls()
+                .filter((call) => call.method === 'PATCH')
+                .map((call) => [call.url, call.body])
+        ).toEqual([
+            [
+                '/v1/harness/sessions/conv-1',
+                { agent_models: { instruct: 'beta/new' } }
+            ]
+        ]);
+        // The send still ran: one task submitted and the canonical record adopted.
+        expect(transport!.callsFor('/tasks')).toHaveLength(1);
+        expect(cells.status.get()).toBe('idle');
+        expect(cells.draft.get()).toBe('');
+    });
+
+    it('does not mark another model used when the regeneration never completes', async () => {
+        const { cells } = await openOnline();
+        cells.model.set('beta/new');
+
+        // A FAILED regeneration.
+        regenerateMock.mockImplementation(() => Promise.reject(new Error('regenerate failed')));
+        await instance!.execute<number, Promise<void>>(CHAT_MESSAGE_REGENERATE_COMMAND, 1);
+        expect(cells.error.get()).toBe('regenerate failed');
+
+        // A CANCELLED regeneration of the same surface.
+        const { pending } = captureRegeneration();
+        const run = instance!.execute<number, Promise<void>>(
+            CHAT_MESSAGE_REGENERATE_COMMAND,
+            1
+        );
+        await vi.waitFor(() => expect(cells.regeneratingIndex.get()).toBe(1));
+        expect(instance!.execute<void, boolean>(CHAT_MESSAGE_CANCEL_COMMAND)).toBe(true);
+        pending.resolve({ content: 'PARTIAL', aborted: true, revision: 0 });
+        await run;
+
+        // Neither operation completed, so the conversation still records the model
+        // it actually ran last: `alpha/flash`. No write of any kind was issued.
+        expect(transport!.recordOf('conv-1')?.model).toBe('alpha/flash');
+        expect(cells.sessions.get().map((row) => row.model)).toEqual(['alpha/flash']);
+        expect(
+            transport!.calls().filter((call) => call.method === 'PUT' || call.method === 'PATCH')
+        ).toEqual([]);
     });
 
     it('regenerates the LAST assistant block too', async () => {
@@ -674,6 +895,9 @@ describe('chat source — regenerate offline (W3)', () => {
 
         const persisted = await getLocalConversation('conv-1');
         expect(persisted.conversation.messages).toEqual(expected);
+        // N-T3: the successful regeneration states the pick it ran, so the record's
+        // last-used model stays exactly that model (here the unchanged pick).
+        expect(persisted.conversation.model).toBe('alpha/flash');
         expect(cells.regeneratingIndex.get()).toBe(null);
         expect(cells.streaming.get()).toBe('');
         expect(cells.status.get()).toBe('idle');
@@ -683,6 +907,48 @@ describe('chat source — regenerate offline (W3)', () => {
         expect(cells.attachments.get()).toBe(ATTACHMENTS);
         // The local history write is a store operation, never a network PUT.
         expect(transport!.calls().filter((call) => call.method === 'PUT')).toEqual([]);
+    });
+
+    it('records the picked model on a successful regeneration and keeps the record conventions', async () => {
+        const cells = await openOffline();
+        // The picker moved to another model: the gap this change closes.
+        cells.model.set('beta/new');
+
+        await instance!.execute<number, Promise<void>>(CHAT_MESSAGE_REGENERATE_COMMAND, 1);
+
+        // The generation itself ran on the pick (one-shot provider request).
+        expect(transport!.callsFor('/chat/completions')[0].body).toEqual({
+            model: 'beta/new',
+            stream: true,
+            stream_options: { include_usage: true },
+            messages: [{ role: 'user', content: 'Question one' }]
+        });
+
+        const expected: readonly ChatMessage[] = [
+            { role: 'user', content: 'Question one' },
+            { role: 'assistant', content: 'NEW ANSWER', model: 'beta/new' },
+            { role: 'user', content: 'Question two' },
+            { role: 'assistant', content: 'Later answer', model: 'alpha/flash' }
+        ];
+        expect(cells.transcript.get()).toEqual(expected);
+        // The sidebar row is the canonical record, so it reports the new model too.
+        expect(cells.sessions.get().map((row) => row.model)).toEqual(['beta/new']);
+
+        // The persisted record: the model follows the pick, while the transcript,
+        // status, title and usage conventions are the ones a history rewrite always
+        // has (a completed replace settles the record and keeps the stored usage).
+        const persisted = (await getLocalConversation('conv-1')).conversation;
+        expect(persisted.conversationId).toBe('conv-1');
+        expect(persisted.title).toBe('Question one');
+        expect(persisted.model).toBe('beta/new');
+        expect(persisted.status).toBe('complete');
+        expect(persisted.messageCount).toBe(4);
+        expect(persisted.messages).toEqual(expected);
+        expect(persisted.createdAt).toBe('2026-11-07T00:00:00.000Z');
+        expect(persisted.usage).toBeUndefined();
+        expect(persisted.error).toBeUndefined();
+        // A fresh offline store (the other reader in this browser) sees it.
+        expect((await createConversationStore('offline', {}).read('conv-1')).model).toBe('beta/new');
     });
 
     it('regenerates the LAST assistant block too', async () => {

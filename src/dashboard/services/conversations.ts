@@ -37,7 +37,13 @@
 //      PUT with an optimistic-lock revision, plus a separate title PATCH. Both
 //      happen here, and the canonical record is re-read afterwards, because the
 //      harness answers a write with a RECEIPT rather than the document (the
-//      stream is its update plane).
+//      stream is its update plane). N-T6: an online replace is a TRANSCRIPT-ONLY
+//      document write. The conversation's LAST-USED model is entry-agent metadata
+//      there and is written separately (`setHarnessConversationModel`, called by
+//      the send handshake and by a successful regenerate that used another
+//      model); a projected whole-PUT must never be a model-save vehicle because
+//      the projection drops tool rows, toolCalls, reasoning and message ids.
+//      OFFLINE a replace still records a stated `model` in the local record.
 //
 // TRACKED IDS: the browser-owned cache in ../../api/conversation.ts (key
 // `chat-assistant:tracked-conversations`, unchanged from the pre-rebuild build).
@@ -94,7 +100,6 @@ import {
     readHarnessSystemPrompt,
     renameHarnessConversation,
     selectConversationThread,
-    setHarnessConversationModel,
     writeHarnessSystemPrompt,
     writeHarnessTranscript,
     readHarnessTranscriptRevision
@@ -115,6 +120,12 @@ export interface ConversationStore {
     create(input: ConversationPostRequest): Promise<ConversationRecord>;
     read(id: string): Promise<ConversationRecord>;
     append(id: string, input: ConversationPostRequest): Promise<ConversationRecord>;
+    // N-T6: OFFLINE a nonblank `input.model` is recorded as the conversation's
+    // LAST-USED model (the local record field). ONLINE the call is transcript-only:
+    // the last-used model is entry-agent metadata (`setHarnessConversationModel`,
+    // written by the send handshake and by a successful regenerate), so an online
+    // replace IGNORES `model` and never PATCHes it — a projected whole-PUT is not
+    // a safe model-save vehicle.
     replace(id: string, input: ConversationPutRequest): Promise<ConversationRecord>;
     remove(id: string): Promise<void>;
     // The browser's tracked ids for THIS store's transport (R3 sidecar; the
@@ -321,8 +332,16 @@ export function createConversationStore(
                 await writeHarnessTranscript(id, thread.id, input.messages, revision);
             }
 
-            // The canonical re-read: the harness answers a write with a receipt,
-            // and the graph consumes a record.
+            // N-T6: an online replace is a TRANSCRIPT-ONLY write. `input.model` is
+            // deliberately not consumed here: the projected document written above
+            // has no field for tool rows, toolCalls, reasoning or durable message
+            // ids, so treating this PUT as a model-save vehicle would let a lossy
+            // history rewrite publish a pick. The online last-used model is
+            // entry-agent metadata (`setHarnessConversationModel`) and is written by
+            // the callers that own it (the send handshake; a successful regenerate
+            // with another model). The canonical re-read below is the store's
+            // ordinary read convention; the harness answers a write with a receipt,
+            // so the graph consumes a record.
             const record = await readHarnessConversation(id);
 
             return input.title !== undefined && input.title.trim().length > 0
@@ -364,8 +383,3 @@ export function createConversationStore(
               })
     };
 }
-
-// Re-exported for the send pipeline, which needs the model of a session to stay
-// in step with the picker (the harness routes by the session's agent model, not
-// by a per-request field).
-export { setHarnessConversationModel };

@@ -109,6 +109,18 @@ export interface ProviderClient {
     catalog(): Promise<string[]>;
     labels(): Promise<string[]>;
     stream(request: ProviderStreamRequest): Promise<ProviderStreamResult>;
+    /**
+     * ONLINE-ONLY (N-T6): record that this session's entry-agent model is ALREADY
+     * `model` server-side, so the next `stream()` with the same pick does not
+     * repeat the model PATCH. The online client keeps a per-session "last applied"
+     * map for exactly that suppression; the regenerate flow applies a successful
+     * model pick itself (`setHarnessConversationModel`, plugins/source.ts), so it
+     * reports the write here instead of letting the map go stale.
+     *
+     * The OFFLINE client omits it: every offline request carries `model` in its
+     * body, so there is no per-session model cache to keep in step.
+     */
+    rememberModel?(sessionId: string, model: string): void;
 }
 
 // Readable, actionable failure for a blank provider base. The shipped UI never
@@ -342,6 +354,16 @@ export function createHarnessProviderClient(options: HarnessProviderOptions = {}
         catalog: fetchCatalog,
 
         labels: async (): Promise<string[]> => (await fetchCatalog()).map(modelDisplayLabel),
+
+        // N-T6: keep `stream()`'s per-session "model last applied" map (the
+        // PATCH-suppression cache declared above) in step with a write another
+        // flow made. The online regenerate persists a successful pick through
+        // `setHarnessConversationModel` and reports it here, so the next send of
+        // the same pick does not repeat the PATCH. A blank id is not a model the
+        // handshake could ever send, so it is ignored rather than cached.
+        rememberModel: (sessionId: string, model: string): void => {
+            if (model.length > 0) models.set(sessionId, model);
+        },
 
         stream: (request: ProviderStreamRequest): Promise<ProviderStreamResult> => {
             if (request.signal?.aborted) return Promise.resolve({ content: '', aborted: true });

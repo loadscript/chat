@@ -35,7 +35,12 @@ import {
     type ChatMessage,
     type ConversationRecord
 } from '../../api/conversation';
-import { listHarnessThreads, selectConversationThread } from '../../api/harness';
+import {
+    entryAgentId,
+    listHarnessThreads,
+    selectConversationThread,
+    setHarnessConversationModel
+} from '../../api/harness';
 import { regenerateHarnessMessage } from '../../api/regenerate';
 import { agentPrefixMessages } from '../../agents';
 import {
@@ -1415,7 +1420,14 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                             throw new Error(CONVERSATION_CHANGED_WHILE_REGENERATING);
                         }
                         const record = await store.replace(startSessionId, {
-                            messages: [...messages]
+                            messages: [...messages],
+                            // N-T3: the regeneration ran on `chosenModel`, so the
+                            // conversation's last-used model follows the pick. The
+                            // local store already inherits the stored model when
+                            // this is absent; stating it is what makes a successful
+                            // regenerate-with-another-model durable for every
+                            // reader (a failed/cancelled run never reaches here).
+                            model: chosenModel
                         });
 
                         if (alive && epoch.namespaceCurrent(guard) && runtime.isActive(key)) {
@@ -1433,6 +1445,25 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                             );
                         }
                     } else {
+                        // N-T6: the model save below must be a PURE entry-agent
+                        // metadata PATCH. The entry identity is the `agent_models` key,
+                        // and `setHarnessConversationModel` resolves it from the frozen
+                        // definition (cached per session by api/harness.ts `entryAgentId`).
+                        // Start that resolve NOW — in parallel with the thread roster and
+                        // the generation — whenever the pick is not the model the sidebar
+                        // currently records, so a successful changed-model run reaches the
+                        // save with the identity already cached and issues NO definition
+                        // read for it. Best-effort: a failed warm only makes the save pay
+                        // its own resolve, exactly as before; it can never fail this run.
+                        const summaryModel =
+                            cells.sessions
+                                .get()
+                                .find((row) => row.conversationId === startSessionId)?.model ?? '';
+                        const entryWarm =
+                            chosenModel.length > 0 && summaryModel !== chosenModel
+                                ? entryAgentId(startSessionId).catch(() => undefined)
+                                : Promise.resolve(undefined);
+
                         const roster = await listHarnessThreads(startSessionId);
                         const thread = selectConversationThread(roster.items);
                         if (thread === null) {
@@ -1484,7 +1515,54 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
 
                         settledText = result.content;
                         try {
-                            const record = await store.read(startSessionId);
+                            // N-T6: the ONE history adoption on the online path is the
+                            // canonical READ below. The server's regenerate route already
+                            // committed the replacement (its raw rows, tool calls,
+                            // reasoning and durable message ids are its document), so this
+                            // client must never PUT a transcript back: an online
+                            // whole-history PUT is a PROJECTED document
+                            // (`transcriptFromMessages`), and it would irreversibly drop
+                            // every row/toolCalls/reasoning/messageId the projection has no
+                            // field for.
+                            let record = await store.read(startSessionId);
+                            // N-T6: the regenerate route's `model` is a ONE-SHOT preview
+                            // swap; it never moves the session's entry model. A successful
+                            // regeneration with another model therefore has to record the
+                            // operator's pick as the conversation's LAST-USED model — and
+                            // the only correct online write for that is the same
+                            // entry-agent metadata PATCH a normal send uses
+                            // (`setHarnessConversationModel`: `PATCH /sessions/{id}`
+                            // `{agent_models}`). It is model metadata only: no transcript
+                            // document, no revision read, no client-side projection.
+                            //
+                            // ONLY a differing pick writes: an unchanged pick must not
+                            // re-PATCH a model the conversation already records, and a
+                            // failed or cancelled run never reaches this block (the
+                            // cancel branch returns above; a failure lands in the outer
+                            // catch), so a model the run did not use can never be
+                            // marked last-used.
+                            if (chosenModel.length > 0 && record.model !== chosenModel) {
+                                // Settle the warm started before the generation (normally
+                                // already resolved while the stream ran), so the helper
+                                // below finds the entry identity cached and this save is
+                                // exactly the one metadata PATCH.
+                                await entryWarm;
+                                await setHarnessConversationModel(startSessionId, chosenModel);
+                                // The model PATCH did reach the server, so keep the online
+                                // provider client's per-session "last applied" cache in
+                                // step even if the refresh read below fails: the next
+                                // normal send of the same pick then costs no extra PATCH.
+                                // (The `models` map in services/provider.ts's online
+                                // client is that cache.)
+                                client.rememberModel?.(startSessionId, chosenModel);
+                                // Refresh the canonical record through the store after the
+                                // metadata write, so `record.model` (and the sidebar
+                                // summary derived from it) states the model the PATCH just
+                                // made current. This is the store's ordinary read/list
+                                // convention: the harness answers a write with a receipt,
+                                // not the document.
+                                record = await store.read(startSessionId);
+                            }
                             if (alive && epoch.namespaceCurrent(guard) && runtime.isActive(key)) {
                                 const messages: readonly ChatMessage[] = Object.freeze([
                                     ...record.messages
@@ -1503,9 +1581,16 @@ export function createSourcePlugin(options: ChatPluginOptions = {}): DashboardPl
                                 );
                             }
                         } catch (reason) {
-                            // `done` landed but the follow-up read failed: apply the
-                            // streamed result to the target locally and surface the
-                            // read failure after the completed event.
+                            // `done` landed but the follow-up read failed — or the
+                            // N-T6 model metadata write/re-read did: apply the streamed
+                            // result to the target locally and surface the failure after
+                            // the completed event. Three honest states:
+                            //   * the FIRST read failed or the PATCH itself failed: the
+                            //     last-used model is unchanged;
+                            //   * the PATCH succeeded and only the refresh read failed:
+                            //     the server already records the new model, while the
+                            //     sidebar summary keeps the previous one until the next
+                            //     canonical read (the failure is reported, never hidden).
                             const message = readableFailure(reason);
                             if (alive && epoch.namespaceCurrent(guard) && runtime.isActive(key)) {
                                 const replacement = replacementOf(

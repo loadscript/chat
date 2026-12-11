@@ -352,6 +352,94 @@ describe('conversation store — online mode', () => {
         });
     });
 
+    it('keeps an online replace transcript-only: a stated model writes no entry-agent PATCH', async () => {
+        const id = 'conversation-model';
+
+        // N-T6: the online last-used model is entry-agent METADATA, written only
+        // through `setHarnessConversationModel` (the send handshake / a successful
+        // regenerate). A `replace` is the projected transcript document, and it must
+        // never publish a model: the projection drops tool rows, toolCalls,
+        // reasoning and message ids, so a lossy history rewrite is not a safe
+        // model-save vehicle. The routes below deliberately have NO
+        // `/definition` read and NO session PATCH — an implementation that consumed
+        // `model` would throw on the unrouted request, and the call log pins it too.
+        installHarnessRoutes([
+            { path: `${BASE_URL}/sessions/${id}`, method: 'GET', reply: () => ok({ session: sessionRow(id) }) },
+            { path: `${BASE_URL}/sessions/${id}/threads`, method: 'GET', reply: () => ok(pageOf([threadRow()])) },
+            {
+                path: `${BASE_URL}/sessions/${id}/threads/thread-1/transcript/messages`,
+                method: 'GET',
+                reply: () => ok(TRANSCRIPT)
+            },
+            { path: `${BASE_URL}/sessions/${id}/usage`, method: 'GET', reply: () => error(500, 'usage is down') },
+            {
+                path: `${BASE_URL}/sessions/${id}/threads/thread-1/transcript`,
+                method: 'PUT',
+                reply: () =>
+                    ok({
+                        session_id: id,
+                        thread_id: 'thread-1',
+                        accepted_as: 'transcript',
+                        message_count: 2,
+                        revision: 5
+                    })
+            }
+        ]);
+
+        const replaced = await onlineStore().replace(id, {
+            messages: [...TRANSCRIPT.items],
+            // N-T6: accepted by the type (the OFFLINE record field) but IGNORED
+            // online. The returned record keeps the session's recorded model.
+            model: 'beta/new'
+        });
+
+        expect(replaced).toEqual({
+            conversationId: id,
+            title: 'Hello assistant',
+            model: 'test/model',
+            status: 'complete',
+            messageCount: 2,
+            messages: TRANSCRIPT.items,
+            createdAt: new Date(TS_A).toISOString(),
+            updatedAt: new Date(TS_B).toISOString()
+        });
+        // The exact walk: one transcript-document write, then the canonical re-read.
+        // No definition read and no session PATCH: `model` was not consumed.
+        expect(calls.map((call) => `${call.method} ${call.url.split('?')[0].slice(BASE_URL.length)}`)).toEqual([
+            'GET /sessions/conversation-model/threads',
+            'GET /sessions/conversation-model/threads/thread-1/transcript/messages',
+            'PUT /sessions/conversation-model/threads/thread-1/transcript',
+            'GET /sessions/conversation-model',
+            'GET /sessions/conversation-model/threads',
+            'GET /sessions/conversation-model/threads/thread-1/transcript/messages',
+            'GET /sessions/conversation-model/usage'
+        ]);
+        expect(calls.filter((call) => call.method === 'PATCH')).toEqual([]);
+        expect(calls.some((call) => call.url.endsWith('/definition'))).toBe(false);
+        // The transcript PUT body is still exactly the projected history (no model).
+        expect(calls[2].body).toEqual({
+            messages: [
+                { role: 'user', content: 'Hello assistant' },
+                { role: 'assistant', content: 'Hello user' }
+            ],
+            if_revision: 4
+        });
+    });
+
+    it('never touches the recorded last-used model on a transcript-only replace', async () => {
+        installHealthy();
+
+        const replaced = await onlineStore().replace('conversation-1', {
+            messages: [{ role: 'user', content: 'Edited question' }]
+        });
+
+        // The absent model means "inherit": no entry-agent PATCH, no definition
+        // read, and the canonical record still states the model it had.
+        expect(replaced.model).toBe('test/model');
+        expect(calls.filter((call) => call.method === 'PATCH')).toEqual([]);
+        expect(calls.some((call) => call.url.endsWith('/definition'))).toBe(false);
+    });
+
     it('bootstraps a host thread before the first transcript write on an empty session', async () => {
         const id = 'conversation-empty';
         let threadCreated = false;
@@ -698,6 +786,37 @@ describe('conversation store — offline mode', () => {
             updatedAt: '2026-08-06T00:00:00.000Z',
             usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 }
         });
+        expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it('a stated model becomes the recorded last-used model; an absent one inherits it', async () => {
+        const store = offlineStore();
+        const created = await store.create({ systemPrompt: 'Be brief', model: 'test/model' });
+
+        // What a successful regenerate-with-another-model states: the pick overrides
+        // the recorded model while the transcript rewrite stays local.
+        const replaced = await store.replace(created.conversationId, {
+            messages: [{ role: 'user', content: 'Regenerated question' }],
+            model: 'beta/new'
+        });
+
+        expect(replaced).toEqual({
+            conversationId: created.conversationId,
+            title: 'Regenerated question',
+            model: 'beta/new',
+            status: 'complete',
+            messageCount: 1,
+            messages: [{ role: 'user', content: 'Regenerated question' }],
+            createdAt: '2026-08-06T00:00:00.000Z',
+            updatedAt: '2026-08-06T00:00:00.000Z'
+        });
+
+        // A later transcript-only replace (edit/delete/rename) inherits it: the
+        // last-used model is not forgotten by a history rewrite.
+        const edited = await store.replace(created.conversationId, {
+            messages: [{ role: 'user', content: 'Edited again' }]
+        });
+        expect(edited.model).toBe('beta/new');
         expect(fetch).not.toHaveBeenCalled();
     });
 

@@ -73,6 +73,17 @@ export type HarnessRegenerationOptions = {
      * longer matches, the request is refused before it is sent.
      */
     expectedContent?: string;
+    /**
+     * The model for THIS one preview generation. The route swaps it onto a
+     * history-free sibling brain and never writes it to the session, so it is not
+     * a "last-used model" statement by itself: after a successful regeneration the
+     * CALLER publishes the pick through the entry-agent metadata PATCH the send
+     * handshake already uses (`plugins/source.ts -> setHarnessConversationModel`,
+     * N-T6). It deliberately never goes through `store.replace`: an online replace
+     * is a projected whole-transcript PUT and would drop the raw tool/reasoning
+     * rows this route just committed. An empty string is omitted, the same "absent
+     * means inherit" convention as the session model PATCH.
+     */
     model?: string;
     signal?: AbortSignal;
     onDelta?: (accumulated: string) => void;

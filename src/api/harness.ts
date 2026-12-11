@@ -765,6 +765,15 @@ export const renameHarnessConversation = (sessionId: string, title: string): Pro
  * because `entry` is the member an unfocused turn actually runs and the key
  * `PATCH` addresses — never a rank (any number of members may share Rank A, and
  * the entry may hold any letter) and never a literal name.
+ *
+ * SEMANTICS (N-T3, corrected by N-T6): this moves the conversation's
+ * LAST-USED/current model, not a locked definition default — `SessionSummary.model`
+ * is documented as "the model the entry agent runs now", so every reader/list
+ * observes the change. The send pipeline calls it before a submit when the pick
+ * differs; plugins/source.ts calls it after a successful ONLINE regenerate that
+ * used another model. It is metadata-only on purpose: a regenerate's
+ * transcript write is the server's own raw document, and the client must never
+ * re-send that history through the projected whole-PUT just to publish a model.
  */
 export const setHarnessConversationModel = async (sessionId: string, model: string): Promise<void> => {
     const agentId = await entryAgentId(sessionId);
