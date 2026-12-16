@@ -531,8 +531,8 @@ describe('the document hint agrees with the dark-only boot (T5)', () => {
 
         // The mobile status-bar tint still names the ink surface, so the two cannot drift
         // apart silently if the default palette changes (tokens.css `.station`).
-        expect(markup).toContain('name="theme-color" content="#15171a"');
-        expect(declarationsOf('tokens.css')).toContain('--surface: #15171a');
+        expect(markup).toContain('name="theme-color" content="#0e1220"');
+        expect(declarationsOf('tokens.css')).toContain('--surface: #0e1220');
     });
 });
 
@@ -543,18 +543,18 @@ describe('the ink palette wires accessibility semantics into the sheet', () => {
         // produce them (and the role twins stay visible for the next reader).
         const tokens = declarationsOf('tokens.css');
         for (const declaration of [
-            '--surface: #15171a',
-            '--raised: #1f2226',
-            '--line: #34373c',
-            '--line-strong: #70767d',
-            '--text: #f1f3f5',
-            '--muted: #b3b8bf',
-            '--accent: #9cc3e5',
-            '--warn: #f0c674',
-            '--user: #9cc3e5',
-            '--assistant: #d0d5db',
-            '--system: #b3b8bf',
-            '--danger: #f2a0a0'
+            '--surface: #0e1220',
+            '--raised: #171c31',
+            '--line: #2b3354',
+            '--line-strong: #707eaf',
+            '--text: #eef2ff',
+            '--muted: #a5b0d6',
+            '--accent: #67b7ff',
+            '--warn: #ffca63',
+            '--user: #67b7ff',
+            '--assistant: #c792ff',
+            '--system: #a5b0d6',
+            '--danger: #ff7a9c'
         ]) {
             expect(tokens).toContain(declaration);
         }

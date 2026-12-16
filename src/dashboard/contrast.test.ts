@@ -140,54 +140,54 @@ describe('the dark palette clears its contrast floor and stays dark', () => {
     // non-text 3:1, status text on its own tint 5.5:1).
     const pairs: Array<[string, Channels, Channels, number, number]> = [
         // Primary/near-white text on every surface it is painted on.
-        ['--text on --surface', text, surface, 16.14, 7],
-        ['--text on --raised', text, raised, 14.36, 7],
-        ['--text on --accent-soft', text, tints.accentSoft, 9.94, 7],
-        ['--text on .btn.is-active (24%)', text, tints.active24, 9.5, 7],
-        ['--text on preload picker (10%)', text, tints.pick10, 13.35, 7],
-        ['--text on warn 14% tint', text, tints.warn14, 11.81, 7],
-        ['--text on danger 12% tint', text, tints.danger12, 13.03, 7],
+        ['--text on --surface', text, surface, 16.68, 7],
+        ['--text on --raised', text, raised, 15.06, 7],
+        ['--text on --accent-soft', text, tints.accentSoft, 10.95, 7],
+        ['--text on .btn.is-active (24%)', text, tints.active24, 10.37, 7],
+        ['--text on preload picker (10%)', text, tints.pick10, 14.12, 7],
+        ['--text on warn 14% tint', text, tints.warn14, 12.37, 7],
+        ['--text on danger 12% tint', text, tints.danger12, 14.13, 7],
 
         // Secondary/placeholder text: .field::placeholder and .composer__input::placeholder
         // both paint --muted, so every surface those fields can sit on is covered here.
-        ['--muted (placeholder) on --surface', muted, surface, 9, 4.5],
-        ['--muted (placeholder) on --raised', muted, raised, 8, 4.5],
-        ['--muted on --accent-soft', muted, tints.accentSoft, 5.54, 4.5],
-        ['--muted on preload picker (10%)', muted, tints.pick10, 7.44, 4.5],
-        ['--muted on warn 16% tint', muted, tints.warn16, 6.29, 4.5],
-        ['--muted on danger 12% tint', muted, tints.danger12, 7.26, 4.5],
-        ['--muted on system 6% tint', muted, tints.system6, 8.11, 4.5],
+        ['--muted (placeholder) on --surface', muted, surface, 8.69, 4.5],
+        ['--muted (placeholder) on --raised', muted, raised, 7.84, 4.5],
+        ['--muted on --accent-soft', muted, tints.accentSoft, 5.7, 4.5],
+        ['--muted on preload picker (10%)', muted, tints.pick10, 7.35, 4.5],
+        ['--muted on warn 16% tint', muted, tints.warn16, 6.14, 4.5],
+        ['--muted on danger 12% tint', muted, tints.danger12, 7.36, 4.5],
+        ['--muted on system 6% tint', muted, tints.system6, 7.96, 4.5],
 
         // Accent: text, icons and the focus ring. The ring is drawn on every one of
         // these surfaces, so it must clear 3:1 everywhere (all rows here also clear
         // the 4.5:1 normal-text floor, which the accent-as-label use needs).
-        ['--accent on --surface', accent, surface, 9.71, 4.5],
-        ['--accent on --raised', accent, raised, 8.63, 4.5],
-        ['--accent on --accent-soft', accent, tints.accentSoft, 5.98, 4.5],
-        ['--accent on .btn.is-active (24%)', accent, tints.active24, 5.71, 4.5],
-        ['--accent on preload picker (10%)', accent, tints.pick10, 8.03, 4.5],
-        ['--accent on warn 14% tint', accent, tints.warn14, 7.1, 4.5],
-        ['--accent on warn 16% tint', accent, tints.warn16, 6.79, 4.5],
-        ['--accent on danger 12% tint', accent, tints.danger12, 7.83, 4.5],
-        ['--accent on system 6% tint', accent, tints.system6, 8.74, 4.5],
+        ['--accent on --surface', accent, surface, 8.7, 4.5],
+        ['--accent on --raised', accent, raised, 7.85, 4.5],
+        ['--accent on --accent-soft', accent, tints.accentSoft, 5.71, 4.5],
+        ['--accent on .btn.is-active (24%)', accent, tints.active24, 5.41, 4.5],
+        ['--accent on preload picker (10%)', accent, tints.pick10, 7.36, 4.5],
+        ['--accent on warn 14% tint', accent, tints.warn14, 6.45, 4.5],
+        ['--accent on warn 16% tint', accent, tints.warn16, 6.15, 4.5],
+        ['--accent on danger 12% tint', accent, tints.danger12, 7.37, 4.5],
+        ['--accent on system 6% tint', accent, tints.system6, 7.98, 4.5],
 
         // Role rails / status text.
-        ['--assistant on --surface', assistant, surface, 12.16, 4.5],
-        ['--assistant on --raised', assistant, raised, 10.82, 4.5],
-        ['--assistant on --accent-soft', assistant, tints.accentSoft, 7.49, 4.5],
-        ['--danger on --surface', danger, surface, 8.82, 4.5],
-        ['--danger on danger 12% tint', danger, tints.danger12, 7.11, 5.5],
-        ['--warn on --surface', warn, surface, 11.15, 4.5],
-        ['--warn on warn 14% tint', warn, tints.warn14, 8.16, 5.5],
-        ['--warn on warn 16% tint', warn, tints.warn16, 7.79, 5.5],
+        ['--assistant on --surface', assistant, surface, 7.98, 4.5],
+        ['--assistant on --raised', assistant, raised, 7.21, 4.5],
+        ['--assistant on --accent-soft', assistant, tints.accentSoft, 5.24, 4.5],
+        ['--danger on --surface', danger, surface, 7.56, 4.5],
+        ['--danger on danger 12% tint', danger, tints.danger12, 6.41, 5.5],
+        ['--warn on --surface', warn, surface, 12.33, 4.5],
+        ['--warn on warn 14% tint', warn, tints.warn14, 9.14, 5.5],
+        ['--warn on warn 16% tint', warn, tints.warn16, 8.71, 5.5],
 
         // Meaningful non-text: the control/icon boundary token. Only surfaces where
         // --line-strong is actually used as a control boundary are pinned; selected
         // tinted rows take --accent for the frame (its accent-soft row is above).
-        ['--line-strong on --surface', lineStrong, surface, 3.91, 3],
-        ['--line-strong on --raised', lineStrong, raised, 3.48, 3],
-        ['--line-strong on preload picker (10%)', lineStrong, tints.pick10, 3.24, 3],
-        ['--line-strong on danger 12% tint', lineStrong, tints.danger12, 3.16, 3]
+        ['--line-strong on --surface', lineStrong, surface, 4.7, 3],
+        ['--line-strong on --raised', lineStrong, raised, 4.24, 3],
+        ['--line-strong on preload picker (10%)', lineStrong, tints.pick10, 3.98, 3],
+        ['--line-strong on danger 12% tint', lineStrong, tints.danger12, 3.98, 3]
     ];
 
     it.each(pairs)('%s', (label, fg, bg, ratio, floor) => {
@@ -209,14 +209,14 @@ describe('the dark palette clears its contrast floor and stays dark', () => {
         // below the non-text floor; control boundaries use --line-strong above. This
         // test exists so a future "just darken --line" sweep does not turn every
         // hairline into chrome, and so nobody cites these values as conformance.
-        expect(round(contrast(line, surface))).toBe(1.5);
-        expect(round(contrast(line, raised))).toBe(1.34);
+        expect(round(contrast(line, surface))).toBe(1.51);
+        expect(round(contrast(line, raised))).toBe(1.37);
         expect(contrast(line, surface)).toBeLessThan(3);
         expect(contrast(line, raised)).toBeLessThan(3);
     });
 
     it('still reads as a dark theme, not a washed-out midtone', () => {
-        // Absolute ceiling: the neutral graphite surface is 0.0085. Crossing 0.05
+        // Absolute ceiling: the midnight-indigo surface is 0.0063. Crossing 0.05
         // means the base is a midtone and "dark theme" is a lie.
         expect(round(luminance(surface))).toBeLessThan(0.05);
 
