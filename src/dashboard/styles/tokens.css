@@ -15,30 +15,35 @@
  */
 
 .station {
-    /* Ink: the default dark workstation skin — neutral graphite surfaces with
-       near-white primary text and a restrained steel-blue accent. Still a dark
-       theme (see contrast.test.ts, which pins --surface luminance < 0.05).
-       --line is the quiet DECORATIVE separator (below 3:1 by design); controls
-       that must read as controls take --line-strong instead. */
-    --surface: #15171a;
-    --raised: #1f2226;
-    --line: #34373c;
-    --line-strong: #70767d;
-    --text: #f1f3f5;
-    --muted: #b3b8bf;
-    --accent: #9cc3e5;
-    --warn: #f0c674;
+    /* Ink: the default dark workstation skin — deep midnight-indigo surfaces
+       (vibrant, cooler than the old graphite) with near-white primary text and
+       an electric azure accent. The role set is a full saturated spectrum:
+       azure user/accent, violet assistant, amber warn and rose danger, so every
+       role rail and status token has its own hue instead of sharing a muted
+       grey. Still a dark theme (see contrast.test.ts, which pins --surface
+       luminance < 0.05). --line is the quiet DECORATIVE separator (below 3:1 by
+       design); controls that must read as controls take --line-strong instead. */
+    --surface: #0e1220;
+    --raised: #171c31;
+    --line: #2b3354;
+    --line-strong: #707eaf;
+    --text: #eef2ff;
+    --muted: #a5b0d6;
+    --accent: #67b7ff;
+    --warn: #ffca63;
 
     /* Chat role rails: the turn border/label colour per message role, so a
        transcript never invents its own palette. --user mirrors --accent and
-       --system mirrors --muted on purpose; keep the twins identical. */
-    --user: #9cc3e5;
-    --assistant: #d0d5db;
-    --system: #b3b8bf;
-    --danger: #f2a0a0;
-    /* Tinted accent fill for active rows and the streaming rail. 22% (was 16%)
-       so the fill still separates from the neutral --surface while keeping --text
-       and --accent above their contrast floors (contrast.test.ts). */
+       --system mirrors --muted on purpose; keep the twins identical. --assistant
+       is its own violet (not a neutral grey) so an assistant turn is visually
+       distinct from a user turn at a glance. */
+    --user: #67b7ff;
+    --assistant: #c792ff;
+    --system: #a5b0d6;
+    --danger: #ff7a9c;
+    /* Tinted accent fill for active rows and the streaming rail. 22% so the fill
+       still separates from the indigo --surface while keeping --text and --accent
+       above their contrast floors (contrast.test.ts). */
     --accent-soft: color-mix(in srgb, var(--accent) 22%, var(--surface));
 
     /* Metrics. Density flips these two pairs and nothing else, so a compact
@@ -58,23 +63,25 @@
     color-scheme: dark;
 }
 
-/* Slate: the light variant. Only colours change — every rule reads the tokens. */
+/* Slate: the light variant. Only colours change — every rule reads the tokens.
+   The same saturated role family as Ink, retuned for paper: royal-blue accent,
+   violet assistant, amber warn and rose danger on a cool porcelain surface. */
 .station[data-theme='slate'] {
-    --surface: #f2f6f7;
+    --surface: #f4f7ff;
     --raised: #ffffff;
-    --line: #d3e0e3;
+    --line: #d3dbf0;
     /* The light twin of the control-boundary token: decorative --line stays quiet,
        while fields and buttons keep a >=3:1 frame against both light surfaces. */
-    --line-strong: #6f8087;
-    --text: #12262c;
-    --muted: #5b7680;
-    --accent: #0f766e;
+    --line-strong: #5a6b9e;
+    --text: #101526;
+    --muted: #566184;
+    --accent: #2451d6;
     --warn: #b45309;
 
-    --user: #0f766e;
-    --assistant: #64748b;
-    --system: #5b7680;
-    --danger: #b91c1c;
+    --user: #2451d6;
+    --assistant: #7c3aed;
+    --system: #566184;
+    --danger: #d11a48;
     --accent-soft: color-mix(in srgb, var(--accent) 10%, var(--surface));
 
     color-scheme: light;

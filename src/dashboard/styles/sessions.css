@@ -68,7 +68,7 @@
     /* SKIN-LOCAL TOKEN (declared here because it is used nowhere else): the drawer
        scrim wash. tokens.css has no overlay entry, and the acceptance rule for this
        file is "tokens only, plus skin-local vars declared in this file". */
-    --rail-scrim: rgba(5, 14, 18, 0.62);
+    --rail-scrim: rgba(4, 8, 20, 0.66);
 }
 
 /* NO `.rail__bar` / `.rail__label`: the rail's head line ("Rail") named the layout slot
@@ -502,5 +502,5 @@
    block): a scrim that only dims the dark surface reads as solid black over the
    light one, so the two themes need two washes. */
 .station[data-theme='slate'] .rail {
-    --rail-scrim: rgba(18, 38, 44, 0.35);
+    --rail-scrim: rgba(16, 21, 38, 0.36);
 }

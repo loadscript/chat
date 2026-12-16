@@ -22,11 +22,13 @@
  * COLOUR: layout colours come from tokens.css (`--text`, `--muted`, `--accent`,
  * `--line`, `--raised`, `--surface`, `--warn`, `--danger`), exactly like the rest
  * of the skin. The wrapper also owns a small `--md-*` local palette (code well,
- * syntax tokens) so the DARK base and the `.station[data-theme='slate']` light
- * override are one declaration pair, not a second stylesheet. The syntax palette
- * has no semantic counterpart in the skin's role tokens; the light values are
- * darker counterparts tuned for the light code well, and the dark values are the
- * ones the harness sheet ships.
+ * syntax tokens, heading hues) so the DARK base and the `.station[data-theme='slate']`
+ * light override are one declaration pair, not a second stylesheet. The syntax
+ * palette is a saturated multi-hue set tuned for the code wells (every value clears
+ * 4.5:1 on its well), and headings get their own hue-coded hierarchy: azure h1,
+ * violet h2, teal h3, with markers, links, code, quotes, tables and rules picking
+ * up the same spectrum so a rendered reply reads as colourful Markdown instead of
+ * monochrome body text with highlights.
  *
  * T2 CODE-COPY CONTROL: the button lives OUTSIDE the vertically scrolling `<pre>`
  * (the block is `overflow-x:hidden; overflow-y:auto`), floats at the well's
@@ -51,32 +53,39 @@
     font-size: 13px;
     line-height: 1.65;
 
-    /* DARK (ink) defaults for the code well and the syntax palette. Slate overrides
-       below; every use site reads one of these variables, so a theme flip cannot
-       leave a dark code well on a light reply. */
+    /* DARK (ink) defaults for the code well, syntax palette and heading hues.
+       Slate overrides below; every use site reads one of these variables, so a
+       theme flip cannot leave a dark code well on a light reply. */
     --md-code-well: color-mix(in srgb, var(--surface) 58%, #000);
-    --md-code-edge: color-mix(in srgb, var(--accent) 34%, var(--line));
-    --md-code-glow: color-mix(in srgb, var(--accent) 8%, transparent);
+    --md-code-edge: color-mix(in srgb, var(--accent) 55%, var(--line));
+    --md-code-glow: color-mix(in srgb, var(--accent) 14%, transparent);
 
     --md-syntax-comment: var(--muted);
     --md-syntax-punctuation: var(--assistant);
     --md-syntax-deletion: var(--danger);
-    --md-syntax-builtin: #7fdbca;
-    --md-syntax-keyword: #c792ea;
-    --md-syntax-string: #a5d6a7;
-    --md-syntax-number: #f2b880;
-    --md-syntax-title: #82aaff;
-    --md-syntax-attr: #ffcb6b;
-    --md-syntax-meta: #9ab2be;
+    --md-syntax-builtin: #5eead4;
+    --md-syntax-keyword: #d8a4ff;
+    --md-syntax-string: #8ee8a4;
+    --md-syntax-number: #ffb07c;
+    --md-syntax-title: #6cb6ff;
+    --md-syntax-attr: #ffd166;
+    --md-syntax-meta: #7fd8ea;
+
+    /* Hue-coded headings: azure h1, violet h2, teal h3. Each clears 4.5:1 on
+       --surface, --raised and --accent-soft (the bubble's surfaces). */
+    --md-heading-1: var(--accent);
+    --md-heading-2: var(--assistant);
+    --md-heading-3: #5eead4;
 }
 
 /* Slate is the light variant. These values are deliberately darker than the ink
    palette (the code well is light now) and still use role tokens where one exists:
-   comments/muted text, deletion/danger, punctuation/assistant. */
+   comments/muted text, deletion/danger, punctuation/assistant, headings 1/2. Every
+   syntax value below clears 4.5:1 on the light code well. */
 .station[data-theme='slate'] .msg__markdown {
     --md-code-well: color-mix(in srgb, var(--surface) 86%, var(--line));
-    --md-code-edge: color-mix(in srgb, var(--accent) 28%, var(--line));
-    --md-code-glow: color-mix(in srgb, var(--accent) 6%, transparent);
+    --md-code-edge: color-mix(in srgb, var(--accent) 50%, var(--line));
+    --md-code-glow: color-mix(in srgb, var(--accent) 8%, transparent);
 
     --md-syntax-comment: var(--muted);
     --md-syntax-punctuation: var(--assistant);
@@ -86,8 +95,12 @@
     --md-syntax-string: #15803d;
     --md-syntax-number: #b45309;
     --md-syntax-title: #1d4ed8;
-    --md-syntax-attr: #a16207;
-    --md-syntax-meta: #475569;
+    --md-syntax-attr: #945a00;
+    --md-syntax-meta: #0e7490;
+
+    --md-heading-1: var(--accent);
+    --md-heading-2: var(--assistant);
+    --md-heading-3: #0f766e;
 }
 
 /* The first block must not add height above the bubble's own padding, and the last
@@ -105,7 +118,7 @@
 /* Selection follows the accent, so a copied passage reads as "this surface", not
    as the browser default blue inside the dark well. */
 .station .msg__markdown ::selection {
-    background: color-mix(in srgb, var(--accent) 30%, transparent);
+    background: color-mix(in srgb, var(--accent) 35%, transparent);
     color: var(--text);
 }
 
@@ -140,13 +153,13 @@
     font-weight: 700;
 }
 
-/* Nested bullets are connectors, not headings: a quieter marker keeps the outer
-   list's accent as the hierarchy cue. Ordered-list numbers stay accent. */
+/* Nested bullets take the assistant's violet so a sub-list reads as its own
+   colour layer while the outer list keeps the azure accent. */
 .station .msg__markdown ul ul li::marker,
 .station .msg__markdown ul ol li::marker,
 .station .msg__markdown ol ul li::marker,
 .station .msg__markdown ol ol li::marker {
-    color: var(--muted);
+    color: var(--md-heading-2);
 }
 
 /* A `tight` list's paragraphs still carry a margin in the emitted HTML; inside a
@@ -174,10 +187,11 @@
 
 /* ——— Headings —————————————————————————————————————————————————————————— */
 
-/* The heading scale is deliberately short (three readable steps, then a muted
+/* The heading scale is deliberately short (three readable steps, then an
    uppercase label) because replies are prose with sections, not documentation
-   sites. The accent rules under h1/h2 are the visual hierarchy cue; no colour is
-   applied to the whole heading, so long headings stay legible. */
+   sites. Each step carries its own hue (azure -> violet -> teal) and the h1/h2
+   underline tints with the heading's own currentColor, so the hierarchy reads
+   as colour first and size second while long headings stay legible. */
 .station .msg__markdown h1,
 .station .msg__markdown h2,
 .station .msg__markdown h3,
@@ -195,20 +209,23 @@
 .station .msg__markdown h1,
 .station .msg__markdown h2 {
     padding-bottom: 6px;
-    border-bottom: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line));
+    border-bottom: 1px solid color-mix(in srgb, currentColor 40%, var(--line));
 }
 
 .station .msg__markdown h1 {
     padding-bottom: 8px;
     border-bottom-width: 2px;
+    color: var(--md-heading-1);
     font-size: 18px;
 }
 
 .station .msg__markdown h2 {
+    color: var(--md-heading-2);
     font-size: 16px;
 }
 
 .station .msg__markdown h3 {
+    color: var(--md-heading-3);
     font-size: 14px;
 }
 
@@ -216,7 +233,7 @@
 .station .msg__markdown h5,
 .station .msg__markdown h6 {
     font-size: 12px;
-    color: var(--muted);
+    color: color-mix(in srgb, var(--md-heading-2) 50%, var(--muted));
     letter-spacing: 0.08em;
     text-transform: uppercase;
 }
@@ -234,7 +251,10 @@
     font-weight: 700;
 }
 
+/* Emphasis takes a light lavender tint so italic prose carries some of the
+   assistant hue without the contrast loss of a fully coloured paragraph. */
 .station .msg__markdown em {
+    color: color-mix(in srgb, var(--text) 68%, var(--assistant));
     font-style: italic;
 }
 
@@ -247,7 +267,7 @@
 .station .msg__markdown mark {
     padding: 0 2px;
     border-radius: 2px;
-    background: color-mix(in srgb, var(--warn) 32%, transparent);
+    background: color-mix(in srgb, var(--warn) 38%, transparent);
     color: var(--text);
 }
 
@@ -256,13 +276,13 @@
     border-radius: 2px;
     color: var(--accent);
     text-decoration: underline;
-    text-decoration-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    text-decoration-color: color-mix(in srgb, var(--accent) 60%, transparent);
     text-underline-offset: 2px;
     transition: background-color 120ms ease, color 120ms ease;
 }
 
 .station .msg__markdown a:hover {
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
     color: color-mix(in srgb, var(--accent) 78%, var(--text));
     text-decoration-color: var(--accent);
 }
@@ -272,6 +292,7 @@
     outline-offset: 2px;
 }
 
+/* The rule is the spectrum itself: azure fading into the assistant violet. */
 .station .msg__markdown hr {
     height: 1px;
     margin: 16px 0;
@@ -279,7 +300,8 @@
     background: linear-gradient(
         90deg,
         transparent,
-        color-mix(in srgb, var(--accent) 42%, var(--line)),
+        color-mix(in srgb, var(--md-heading-1) 55%, var(--line)),
+        color-mix(in srgb, var(--md-heading-2) 55%, var(--line)),
         transparent
     );
 }
@@ -292,20 +314,20 @@
     border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
     background: linear-gradient(
         100deg,
-        color-mix(in srgb, var(--accent) 9%, var(--surface)),
+        color-mix(in srgb, var(--accent) 14%, var(--surface)),
         color-mix(in srgb, var(--surface) 92%, transparent)
     );
-    color: color-mix(in srgb, var(--text) 76%, var(--muted));
+    color: color-mix(in srgb, var(--text) 82%, var(--accent));
 }
 
 .station .msg__markdown blockquote > :last-child {
     margin-bottom: 0;
 }
 
-/* A quote inside a quote fades its rail so nesting reads as depth rather than as
-   the same tint twice. */
+/* A quote inside a quote switches its rail to the assistant violet and fades its
+   background, so nesting reads as depth as well as a colour shift. */
 .station .msg__markdown blockquote blockquote {
-    border-left-color: var(--line);
+    border-left-color: var(--md-heading-2);
     background: color-mix(in srgb, var(--surface) 82%, transparent);
 }
 
@@ -341,9 +363,9 @@
    fenced block, whose `.code-block` owns the container styling. */
 .station .msg__markdown :not(pre) > code {
     padding: 1px 5px;
-    border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--line));
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line));
     border-radius: 4px;
-    background: color-mix(in srgb, var(--accent) 10%, var(--raised));
+    background: color-mix(in srgb, var(--accent) 12%, var(--raised));
     color: var(--accent);
     font-family: var(--font);
     font-size: 0.92em;
@@ -446,7 +468,7 @@
     max-width: calc(100% - 34px);
     margin: 0 0 7px;
     overflow: hidden;
-    color: color-mix(in srgb, var(--accent) 72%, var(--muted));
+    color: var(--accent);
     font-family: var(--font);
     font-size: 10px;
     font-weight: 700;
@@ -554,8 +576,8 @@
     position: sticky;
     top: 0;
     z-index: 1;
-    background: color-mix(in srgb, var(--accent) 12%, var(--raised));
-    color: var(--text);
+    background: color-mix(in srgb, var(--accent) 14%, var(--raised));
+    color: var(--md-heading-1);
     font-weight: 700;
     white-space: nowrap;
 }
@@ -566,7 +588,7 @@
 }
 
 .station .msg__markdown tbody tr:hover {
-    background: color-mix(in srgb, var(--accent) 8%, transparent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 /* ——— highlight.js token palette ————————————————————————————————————————

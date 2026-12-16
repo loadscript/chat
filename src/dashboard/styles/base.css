@@ -466,7 +466,7 @@
            to `.rail` and unreachable from the inspector column, so the aside gets
            its own entry with the same two values; the per-theme pair is required
            for the reason documented at sessions.css:401-406. */
-        --aside-scrim: rgba(5, 14, 18, 0.62);
+        --aside-scrim: rgba(4, 8, 20, 0.66);
         /* A phone is compact-by-layout for the shell's own metrics: the column gaps
            and the drawer padding shrink, and every rule that already reads these
            tokens follows (a custom property resolves at the point of USE, so this
@@ -487,7 +487,7 @@
     }
 
     .station[data-theme='slate'] {
-        --aside-scrim: rgba(18, 38, 44, 0.35);
+        --aside-scrim: rgba(16, 21, 38, 0.36);
     }
 
     .station__grid {

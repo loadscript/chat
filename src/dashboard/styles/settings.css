@@ -56,11 +56,11 @@
    that per-theme pair for the reason documented at sessions.css:401-406 — one wash
    cannot read as "dimmed" over both the dark and the light palette. */
 .station {
-    --dialog-scrim: rgba(5, 14, 18, 0.62);
+    --dialog-scrim: rgba(4, 8, 20, 0.66);
 }
 
 .station[data-theme='slate'] {
-    --dialog-scrim: rgba(18, 38, 44, 0.35);
+    --dialog-scrim: rgba(16, 21, 38, 0.36);
 }
 
 /* ——— Column —————————————————————————————————————————————————──────────────── */
