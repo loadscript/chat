@@ -1,5 +1,6 @@
-// Vitest configuration uses jsdom because the package contains a React chat UI.
+// Vitest configuration uses happy-dom because the package contains a React chat UI.
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 
 // Mirror vite.config.ts's `__APP_VERSION__` / `__APP_BUILD_TIMESTAMP__` defines
@@ -27,7 +28,7 @@ export default defineConfig({
         __APP_BUILD_TIMESTAMP__: JSON.stringify(BUILD_TIMESTAMP)
     },
     test: {
-        environment: 'jsdom',
+        environment: 'happy-dom',
         // The suite runs as the CHAT DEV ORIGIN (:4500): the bootstrap then resolves
         // the real same-origin relative root (`/v1/harness`) for every existing
         // client test, exactly as `yarn dev` does (vite.config.ts proxies it to
@@ -35,11 +36,12 @@ export default defineConfig({
         // custom domain, generic query/env/meta) stub `location` and reset modules
         // themselves — see src/api/chat-root*.test.ts.
         environmentOptions: {
-            jsdom: {
+            happyDOM: {
                 url: 'http://localhost:4500/'
             }
         },
         globals: true,
+        setupFiles: [fileURLToPath(new URL('../../../vitest.setup.ts', import.meta.url))],
         include: ['src/**/*.{test,spec}.{ts,tsx}'],
         passWithNoTests: true,
         // Under a parallel turbo run this suite's React/streaming tests
